@@ -59,6 +59,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
   final List<GitCommandLog> _commandLogs = [];
   List<ExportedDeployFile> _exportedFiles = [];
+  late final List<_ArtifactItem> _allArtifacts;
+  final Set<String> _selectedArtifactKeys = {};
 
   @override
   void initState() {
@@ -66,6 +68,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     final defaultCommit =
         'hotfix: pase #${widget.ticket.numeroSolicitud} (${widget.ticket.tipoSolicitud})';
     _commitMsgCtrl = TextEditingController(text: defaultCommit);
+    _allArtifacts = _collectArtifacts();
+    _selectedArtifactKeys.addAll(_allArtifacts.map((a) => a.selectionKey));
     _initContext();
   }
 
@@ -119,7 +123,86 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
   String? _selectedCategoryFilter;
 
+  void _selectAllArtifacts() {
+    if (_executing) return;
+    setState(() {
+      _selectedArtifactKeys
+        ..clear()
+        ..addAll(_allArtifacts.map((a) => a.selectionKey));
+    });
+  }
+
+  void _deselectAllArtifacts() {
+    if (_executing) return;
+    setState(() {
+      _selectedArtifactKeys.clear();
+    });
+  }
+
+  void _toggleArtifactSelection(_ArtifactItem item, bool? selected) {
+    if (_executing) return;
+    setState(() {
+      if (selected ?? !_selectedArtifactKeys.contains(item.selectionKey)) {
+        _selectedArtifactKeys.add(item.selectionKey);
+      } else {
+        _selectedArtifactKeys.remove(item.selectionKey);
+      }
+    });
+  }
+
+  DeployTicket _buildFilteredTicket() {
+    List<String> filterStrings(List<String> source, String category) {
+      final result = <String>[];
+      var idx = 0;
+      for (final raw in source) {
+        final name = raw.trim();
+        if (name.isEmpty) continue;
+        final key = '$category::$idx::$name';
+        if (_selectedArtifactKeys.contains(key)) {
+          result.add(raw);
+        }
+        idx++;
+      }
+      return result;
+    }
+
+    List<DeployTicketScript> filterScripts(
+      List<DeployTicketScript> source,
+      String category,
+    ) {
+      final result = <DeployTicketScript>[];
+      var idx = 0;
+      for (final script in source) {
+        final name = script.nombre.trim();
+        if (name.isEmpty) continue;
+        final key = '$category::$idx::$name';
+        if (_selectedArtifactKeys.contains(key)) {
+          result.add(script);
+        }
+        idx++;
+      }
+      return result;
+    }
+
+    return widget.ticket.copyWith(
+      reglasNegocio: filterStrings(widget.ticket.reglasNegocio, 'RN'),
+      procedimientos: filterStrings(widget.ticket.procedimientos, 'PROC'),
+      paquetes: filterStrings(widget.ticket.paquetes, 'PCK'),
+      funciones: filterStrings(widget.ticket.funciones, 'FUN'),
+      sql: filterScripts(widget.ticket.sql, 'SQL'),
+      reverseSql: filterScripts(widget.ticket.reverseSql, 'RSQL'),
+      objetos: filterStrings(widget.ticket.objetos, 'OBJ'),
+      triggers: filterStrings(widget.ticket.triggers, 'TRG'),
+      bloqueLogico: filterScripts(widget.ticket.bloqueLogico, 'BLK'),
+    );
+  }
+
   Future<void> _executeGenerateAndPush() async {
+    if (_selectedArtifactKeys.isEmpty) {
+      AppToast.warning('Selecciona al menos un archivo para hacer push');
+      return;
+    }
+
     final commitMsg = _commitMsgCtrl.text.trim();
     if (commitMsg.isEmpty) {
       AppToast.error('El mensaje de commit es obligatorio');
@@ -170,8 +253,9 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     try {
       // 1. Generar scripts directamente en la carpeta local de scripts (sin .xlsx ni paseambientescript)
       final exporter = DeployTicketExporterService.instance;
+      final filteredTicket = _buildFilteredTicket();
       final exported = await exporter.exportarScriptsHotfix(
-        ticket: widget.ticket,
+        ticket: filteredTicket,
         targetDirectoryPath: _localPath,
         onProgress: (p) {
           if (mounted) {
@@ -305,6 +389,22 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       if (!pushRes.isSuccess) {
         throw Exception('Error en push remoto: ${pushRes.output}');
       }
+
+      // 5b. Generar archivos locales de publicación (.xlsx y auditoría) en <raíz>/publish
+      setState(
+        () => _stepStatus =
+            'Generando archivos de publicación en carpeta publish/...',
+      );
+      final publishDirPath = '$_localPath${Platform.pathSeparator}publish';
+      await exporter.generarPublishHotfix(
+        ticket: filteredTicket,
+        exportedScripts: exported,
+        publishDirectoryPath: publishDirPath,
+      );
+      await DeployTicketExporterService.saveExportRootDir(
+        _localPath,
+        ticketId: widget.ticket.id,
+      );
 
       // 6. Actualizar ticket en el servidor con los enlaces del hotfix
       setState(
@@ -497,17 +597,20 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                         color: cs.primary,
                                       ),
                                       const SizedBox(width: 6),
-                                      Text(
-                                        'Artefactos a generar y subir al servidor:',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 12,
-                                          color: isDark
-                                              ? Colors.white
-                                              : Colors.black87,
+                                      Expanded(
+                                        child: Text(
+                                          'Artefactos a generar y subir al servidor:',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 12,
+                                            color: isDark
+                                                ? Colors.white
+                                                : Colors.black87,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
                                         ),
                                       ),
-                                      const Spacer(),
+                                      const SizedBox(width: 6),
                                       Text(
                                         '(excluyendo .xlsx)',
                                         style: TextStyle(
@@ -660,11 +763,10 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                             ),
 
                             const SizedBox(height: 16),
-
-                            // Listado de archivos / scripts a subir con acceso a abrir en editor SQL
+                            // Selección de archivos a subir y acceso a abrir en editor SQL
                             Builder(
                               builder: (context) {
-                                final allArtifacts = _collectArtifacts();
+                                final allArtifacts = _allArtifacts;
                                 final categories = allArtifacts
                                     .map((a) => a.categoria)
                                     .toSet()
@@ -680,6 +782,13 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                                 _selectedCategoryFilter,
                                           )
                                           .toList();
+
+                                final allSelected =
+                                    allArtifacts.isNotEmpty &&
+                                    _selectedArtifactKeys.length ==
+                                        allArtifacts.length;
+                                final noneSelected =
+                                    _selectedArtifactKeys.isEmpty;
 
                                 return Container(
                                   padding: const EdgeInsets.all(12),
@@ -700,26 +809,76 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                             color: Colors.teal.shade400,
                                           ),
                                           const SizedBox(width: 6),
-                                          Text(
-                                            'Archivos / Scripts a subir (${allArtifacts.length}):',
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 12,
-                                              color: isDark
-                                                  ? Colors.white
-                                                  : Colors.black87,
+                                          Expanded(
+                                            child: Text(
+                                              'Archivos / Scripts a subir (${_selectedArtifactKeys.length}/${allArtifacts.length}):',
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 12,
+                                                color: isDark
+                                                    ? Colors.white
+                                                    : Colors.black87,
+                                              ),
+                                              overflow: TextOverflow.ellipsis,
                                             ),
                                           ),
-                                          const Spacer(),
-                                          Text(
-                                            'Clic para inspeccionar/editar',
-                                            style: TextStyle(
-                                              fontSize: 10.5,
-                                              color: isDark
-                                                  ? Colors.white54
-                                                  : Colors.black45,
+                                          if (allArtifacts.isNotEmpty) ...[
+                                            TextButton.icon(
+                                              onPressed:
+                                                  (_executing || allSelected)
+                                                  ? null
+                                                  : _selectAllArtifacts,
+                                              icon: const Icon(
+                                                Icons.done_all_rounded,
+                                                size: 14,
+                                              ),
+                                              label: const Text(
+                                                'Seleccionar todos',
+                                                style: TextStyle(fontSize: 11),
+                                              ),
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 4,
+                                                    ),
+                                                minimumSize: Size.zero,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                              ),
                                             ),
-                                          ),
+                                            const SizedBox(width: 4),
+                                            TextButton.icon(
+                                              onPressed:
+                                                  (_executing || noneSelected)
+                                                  ? null
+                                                  : _deselectAllArtifacts,
+                                              icon: const Icon(
+                                                Icons.remove_done_rounded,
+                                                size: 14,
+                                              ),
+                                              label: const Text(
+                                                'Deseleccionar todos',
+                                                style: TextStyle(fontSize: 11),
+                                              ),
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 4,
+                                                    ),
+                                                minimumSize: Size.zero,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                              ),
+                                            ),
+                                          ],
                                         ],
                                       ),
                                       if (categories.length > 1) ...[
@@ -813,19 +972,50 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                             itemBuilder: (context, idx) {
                                               final art =
                                                   filteredArtifacts[idx];
+                                              final isSelected =
+                                                  _selectedArtifactKeys
+                                                      .contains(
+                                                        art.selectionKey,
+                                                      );
                                               return InkWell(
-                                                onTap: () =>
-                                                    _openArtifactInEditor(art),
+                                                onTap: _executing
+                                                    ? null
+                                                    : () =>
+                                                          _toggleArtifactSelection(
+                                                            art,
+                                                            !isSelected,
+                                                          ),
                                                 borderRadius:
                                                     BorderRadius.circular(6),
                                                 child: Padding(
                                                   padding:
                                                       const EdgeInsets.symmetric(
-                                                        horizontal: 8,
-                                                        vertical: 6,
+                                                        horizontal: 4,
+                                                        vertical: 4,
                                                       ),
                                                   child: Row(
                                                     children: [
+                                                      SizedBox(
+                                                        width: 28,
+                                                        height: 28,
+                                                        child: Checkbox(
+                                                          value: isSelected,
+                                                          visualDensity:
+                                                              VisualDensity
+                                                                  .compact,
+                                                          materialTapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          onChanged: _executing
+                                                              ? null
+                                                              : (val) =>
+                                                                    _toggleArtifactSelection(
+                                                                      art,
+                                                                      val,
+                                                                    ),
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 4),
                                                       _badge(
                                                         art.categoria,
                                                         art.color,
@@ -834,12 +1024,24 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                                       Expanded(
                                                         child: Text(
                                                           art.nombre,
-                                                          style: const TextStyle(
+                                                          style: TextStyle(
                                                             fontSize: 11.5,
                                                             fontWeight:
                                                                 FontWeight.w600,
                                                             fontFamily:
                                                                 'Consolas, monospace',
+                                                            color: isSelected
+                                                                ? null
+                                                                : (isDark
+                                                                      ? Colors
+                                                                            .white38
+                                                                      : Colors
+                                                                            .black38),
+                                                            decoration:
+                                                                isSelected
+                                                                ? null
+                                                                : TextDecoration
+                                                                      .lineThrough,
                                                           ),
                                                           overflow: TextOverflow
                                                               .ellipsis,
@@ -1004,8 +1206,11 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                     top: BorderSide(color: borderColor, width: 0.8),
                   ),
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
                   children: [
                     OutlinedButton(
                       style: OutlinedButton.styleFrom(
@@ -1016,7 +1221,6 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                       onPressed: _executing ? null : () => _closeDialog(null),
                       child: const Text('Cancelar'),
                     ),
-                    const SizedBox(width: 12),
                     FilledButton.icon(
                       style: FilledButton.styleFrom(
                         backgroundColor: Colors.greenAccent.shade700,
@@ -1025,7 +1229,9 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),
-                      onPressed: _executing ? null : _executeGenerateAndPush,
+                      onPressed: (_executing || _selectedArtifactKeys.isEmpty)
+                          ? null
+                          : _executeGenerateAndPush,
                       icon: _executing
                           ? const SizedBox(
                               width: 16,
@@ -1212,72 +1418,47 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   List<_ArtifactItem> _collectArtifacts() {
     final list = <_ArtifactItem>[];
 
-    for (final rn in widget.ticket.reglasNegocio) {
-      if (rn.trim().isNotEmpty) {
-        list.add(_ArtifactItem(rn.trim(), 'RN', Colors.blue));
+    void addStrings(List<String> items, String category, MaterialColor color) {
+      var idx = 0;
+      for (final item in items) {
+        final name = item.trim();
+        if (name.isEmpty) continue;
+        list.add(_ArtifactItem(name, category, color, categoryIndex: idx));
+        idx++;
       }
     }
-    for (final proc in widget.ticket.procedimientos) {
-      if (proc.trim().isNotEmpty) {
-        list.add(_ArtifactItem(proc.trim(), 'PROC', Colors.deepOrange));
-      }
-    }
-    for (final pck in widget.ticket.paquetes) {
-      if (pck.trim().isNotEmpty) {
-        list.add(_ArtifactItem(pck.trim(), 'PCK', Colors.purple));
-      }
-    }
-    for (final fun in widget.ticket.funciones) {
-      if (fun.trim().isNotEmpty) {
-        list.add(_ArtifactItem(fun.trim(), 'FUN', Colors.teal));
-      }
-    }
-    for (final sql in widget.ticket.sql) {
-      if (sql.nombre.trim().isNotEmpty) {
+
+    void addScripts(
+      List<DeployTicketScript> items,
+      String category,
+      MaterialColor color,
+    ) {
+      var idx = 0;
+      for (final item in items) {
+        final name = item.nombre.trim();
+        if (name.isEmpty) continue;
         list.add(
           _ArtifactItem(
-            sql.nombre.trim(),
-            'SQL',
-            Colors.amber,
-            contenidoDirecto: sql.contenido,
+            name,
+            category,
+            color,
+            categoryIndex: idx,
+            contenidoDirecto: item.contenido,
           ),
         );
+        idx++;
       }
     }
-    for (final rsql in widget.ticket.reverseSql) {
-      if (rsql.nombre.trim().isNotEmpty) {
-        list.add(
-          _ArtifactItem(
-            rsql.nombre.trim(),
-            'RSQL',
-            Colors.deepOrange,
-            contenidoDirecto: rsql.contenido,
-          ),
-        );
-      }
-    }
-    for (final obj in widget.ticket.objetos) {
-      if (obj.trim().isNotEmpty) {
-        list.add(_ArtifactItem(obj.trim(), 'OBJ', Colors.indigo));
-      }
-    }
-    for (final trg in widget.ticket.triggers) {
-      if (trg.trim().isNotEmpty) {
-        list.add(_ArtifactItem(trg.trim(), 'TRG', Colors.cyan));
-      }
-    }
-    for (final blk in widget.ticket.bloqueLogico) {
-      if (blk.nombre.trim().isNotEmpty) {
-        list.add(
-          _ArtifactItem(
-            blk.nombre.trim(),
-            'BLK',
-            Colors.pink,
-            contenidoDirecto: blk.contenido,
-          ),
-        );
-      }
-    }
+
+    addStrings(widget.ticket.reglasNegocio, 'RN', Colors.blue);
+    addStrings(widget.ticket.procedimientos, 'PROC', Colors.deepOrange);
+    addStrings(widget.ticket.paquetes, 'PCK', Colors.purple);
+    addStrings(widget.ticket.funciones, 'FUN', Colors.teal);
+    addScripts(widget.ticket.sql, 'SQL', Colors.amber);
+    addScripts(widget.ticket.reverseSql, 'RSQL', Colors.deepOrange);
+    addStrings(widget.ticket.objetos, 'OBJ', Colors.indigo);
+    addStrings(widget.ticket.triggers, 'TRG', Colors.cyan);
+    addScripts(widget.ticket.bloqueLogico, 'BLK', Colors.pink);
 
     return list;
   }
@@ -1287,12 +1468,16 @@ class _ArtifactItem {
   final String nombre;
   final String categoria;
   final MaterialColor color;
+  final int categoryIndex;
   final String? contenidoDirecto;
 
   const _ArtifactItem(
     this.nombre,
     this.categoria,
     this.color, {
+    this.categoryIndex = 0,
     this.contenidoDirecto,
   });
+
+  String get selectionKey => '$categoria::$categoryIndex::$nombre';
 }

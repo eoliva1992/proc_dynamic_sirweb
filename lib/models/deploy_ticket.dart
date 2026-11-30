@@ -104,6 +104,7 @@ class DeployTicket {
   final List<String> noteIds;
   final String? database;
   final String? databaseDestino;
+  final String? hrEjecucion;
   final String? rutaDirectorioLocal;
   final String? rutaRepositorio;
   final String usuarioCrea;
@@ -130,6 +131,7 @@ class DeployTicket {
     this.noteIds = const [],
     this.database,
     this.databaseDestino,
+    this.hrEjecucion,
     this.rutaDirectorioLocal,
     this.rutaRepositorio,
     this.usuarioCrea = '',
@@ -166,6 +168,7 @@ class DeployTicket {
     List<String>? noteIds,
     String? database,
     String? databaseDestino,
+    String? hrEjecucion,
     String? rutaDirectorioLocal,
     String? rutaRepositorio,
     String? usuarioCrea,
@@ -192,6 +195,7 @@ class DeployTicket {
       noteIds: noteIds ?? this.noteIds,
       database: database ?? this.database,
       databaseDestino: databaseDestino ?? this.databaseDestino,
+      hrEjecucion: hrEjecucion ?? this.hrEjecucion,
       rutaDirectorioLocal: rutaDirectorioLocal ?? this.rutaDirectorioLocal,
       rutaRepositorio: rutaRepositorio ?? this.rutaRepositorio,
       usuarioCrea: usuarioCrea ?? this.usuarioCrea,
@@ -265,6 +269,7 @@ class DeployTicket {
       noteIds: parseStringList(json['noteIds'] ?? json['note_ids']),
       database: json['database']?.toString(),
       databaseDestino: json['databaseDestino']?.toString(),
+      hrEjecucion: (json['hrEjecucion'] ?? json['hr_ejecucion'])?.toString(),
       rutaDirectorioLocal: json['rutaDirectorioLocal']?.toString(),
       rutaRepositorio: json['rutaRepositorio']?.toString(),
       usuarioCrea: json['usuarioCrea']?.toString() ?? '',
@@ -305,6 +310,9 @@ class DeployTicket {
       'databaseDestino': databaseDestino?.trim().isEmpty ?? true
           ? null
           : databaseDestino!.trim(),
+      'hrEjecucion': hrEjecucion?.trim().isEmpty ?? true
+          ? null
+          : hrEjecucion!.trim(),
       'rutaDirectorioLocal': rutaDirectorioLocal?.trim().isEmpty ?? true
           ? null
           : rutaDirectorioLocal!.trim(),
@@ -329,6 +337,9 @@ class DeployTicket {
       'version': version,
       'autoriza': autoriza,
       'tipoSolicitud': tipoSolicitud,
+      'hrEjecucion': hrEjecucion?.trim().isEmpty ?? true
+          ? null
+          : hrEjecucion!.trim(),
       'numeroSolicitud': numeroSolicitud,
       'database': database ?? '',
       'databaseDestino': databaseDestino ?? '',

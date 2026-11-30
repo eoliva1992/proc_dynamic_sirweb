@@ -37,6 +37,7 @@ import '../widgets/schema_sidebar.dart';
 import '../widgets/schema_status_overlay.dart';
 import '../widgets/app_console.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/procedure_env_status_dialog.dart';
 import '../widgets/search_tab_view.dart';
 import '../widgets/simple_text_editor_page.dart';
 import '../widgets/source_tab_controller.dart';
@@ -2169,6 +2170,14 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
             subtitle: 'Diff del código entre ambientes',
           ),
         ),
+        const PopupMenuItem(
+          value: _EditorAction.envStatus,
+          child: _MenuRow(
+            icon: Icons.dns_outlined,
+            label: 'Estado en ambientes…',
+            subtitle: 'Ver y activar/desactivar en todos los ambientes',
+          ),
+        ),
         const PopupMenuDivider(),
         const PopupMenuItem(
           value: _EditorAction.backup,
@@ -2272,6 +2281,39 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
         } finally {
           if (mounted) setState(() => _suspendedTabs.remove(tab.tabId));
         }
+
+      case _EditorAction.envStatus:
+        await showProcedureEnvStatusDialog(
+          context,
+          cdProcedimiento: proc.cdProcedimiento,
+          initialAmbiente: tab.ambiente,
+          onStatusChanged: (ambiente, activo) {
+            if (!mounted) return;
+            final newSt = activo ? '1' : '0';
+            setState(() {
+              for (final t in _tabs) {
+                final tProc = t.procedimiento;
+                if (tProc != null &&
+                    tProc.cdProcedimiento == proc.cdProcedimiento &&
+                    t.ambiente == ambiente) {
+                  final updated = tProc.copyWith(stProcedimiento: newSt);
+                  t.procedimiento = updated;
+                  t.searchState.updateResult(updated);
+                }
+              }
+            });
+            final current = procedimientosProvider.procedimientoActual;
+            if (current != null &&
+                current.cdProcedimiento == proc.cdProcedimiento &&
+                procedimientosProvider.ambiente == ambiente) {
+              _syncingActiveTab = true;
+              procedimientosProvider.setProcedimientoActual(
+                current.copyWith(stProcedimiento: newSt),
+              );
+              _syncingActiveTab = false;
+            }
+          },
+        );
 
       case _EditorAction.backup:
         if (procedimientosProvider.cdUsuario.trim().isEmpty) {
@@ -3061,7 +3103,14 @@ class _AppBarWrapper extends StatelessWidget {
   }
 }
 
-enum _EditorAction { pasteDiff, transfer, compare, backup, restore }
+enum _EditorAction {
+  pasteDiff,
+  transfer,
+  compare,
+  envStatus,
+  backup,
+  restore,
+}
 
 class _MenuRow extends StatelessWidget {
   final IconData icon;
@@ -3082,17 +3131,19 @@ class _MenuRow extends StatelessWidget {
       children: [
         Icon(icon, size: 16, color: iconColor ?? cs.onSurfaceVariant),
         const SizedBox(width: 10),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(label, style: const TextStyle(fontSize: 13)),
-            if (subtitle != null)
-              Text(
-                subtitle!,
-                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-              ),
-          ],
+        Flexible(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(label, style: const TextStyle(fontSize: 13)),
+              if (subtitle != null)
+                Text(
+                  subtitle!,
+                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                ),
+            ],
+          ),
         ),
       ],
     );

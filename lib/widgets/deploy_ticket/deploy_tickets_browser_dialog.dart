@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
+import '../../services/deploy_ticket_exporter_service.dart';
 import '../../services/deploy_ticket_service.dart';
 import '../../services/note_service.dart';
 import '../ambiente_selector.dart';
@@ -15,6 +18,7 @@ import '../floating_window.dart';
 import '../notes/note_editor_window.dart';
 import 'create_hotfix_branch_dialog.dart';
 import 'create_ticket_folder_dialog.dart';
+import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_card_menu.dart';
 import 'deploy_ticket_editor_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
@@ -91,6 +95,8 @@ class _DeployTicketsBrowserDialogState
   bool _hasPrev = false;
 
   DeployTicket? _selectedTicket;
+  String? _lastTappedTicketKey;
+  DateTime? _lastTapTime;
 
   String _resolveDefaultUser() {
     final providerUser = procedimientosProvider.cdUsuario.trim();
@@ -417,6 +423,92 @@ class _DeployTicketsBrowserDialogState
     await DeployTicketExportProgressDialog.show(context, ticket: ticket);
   }
 
+  Future<void> _openTicketRootDirectory(DeployTicket ticket) async {
+    var dirPath = await DeployTicketExporterService.getExportRootDir(
+      ticket: ticket,
+      includeGlobalFallback: false,
+    );
+
+    final exists =
+        dirPath != null &&
+        dirPath.trim().isNotEmpty &&
+        Directory(dirPath.trim()).existsSync();
+
+    if (!exists) {
+      final fallbackDir = await DeployTicketExporterService.getExportRootDir(
+        ticket: ticket,
+      );
+      final initialDir =
+          (fallbackDir != null &&
+              fallbackDir.trim().isNotEmpty &&
+              Directory(fallbackDir.trim()).existsSync())
+          ? fallbackDir.trim()
+          : null;
+
+      final picked = await FilePicker.getDirectoryPath(
+        dialogTitle:
+            'Selecciona o registra el directorio raíz destino para #${ticket.numeroSolicitud}',
+        initialDirectory: initialDir,
+      );
+      if (picked == null || picked.trim().isEmpty) return;
+
+      dirPath = picked.trim();
+      await DeployTicketExporterService.saveExportRootDir(
+        dirPath,
+        ticketId: ticket.id,
+      );
+
+      // Si el ticket ya estaba creado sin rutaDirectorioLocal, registrarla también en el ticket
+      if (ticket.isPersisted &&
+          (ticket.rutaDirectorioLocal == null ||
+              ticket.rutaDirectorioLocal!.trim().isEmpty)) {
+        try {
+          final updated = ticket.copyWith(
+            rutaDirectorioLocal: dirPath,
+            usuarioActualiza: _resolveDefaultUser(),
+          );
+          final saved = await DeployTicketService.instance.save(updated);
+          if (mounted) {
+            setState(() {
+              final idx = _items.indexWhere((it) => it.id == saved.id);
+              if (idx != -1) {
+                _items[idx] = saved;
+              }
+              if (_selectedTicket?.id == saved.id) {
+                _selectedTicket = saved;
+              }
+            });
+          }
+          AppToast.success(
+            'Directorio raíz registrado en el ticket ${saved.numeroSolicitud}',
+          );
+        } catch (e) {
+          debugPrint(
+            'No se pudo actualizar rutaDirectorioLocal en el ticket: $e',
+          );
+        }
+      }
+    }
+
+    final resolved = dirPath.trim();
+    if (!Directory(resolved).existsSync()) {
+      AppToast.warning('El directorio no existe en disco: $resolved');
+      return;
+    }
+
+    try {
+      if (Platform.isWindows) {
+        await Process.run('explorer.exe', [resolved]);
+      } else if (Platform.isMacOS) {
+        await Process.run('open', [resolved]);
+      } else if (Platform.isLinux) {
+        await Process.run('xdg-open', [resolved]);
+      }
+    } catch (e) {
+      AppToast.error('No se pudo abrir el directorio: $e');
+    }
+  }
+
   Future<void> _saveReverseSqlFromArtifact(
     DeployTicket ticket,
     String originalItemName,
@@ -545,6 +637,88 @@ class _DeployTicketsBrowserDialogState
     final text = ticket.toIndexTxt();
     Clipboard.setData(ClipboardData(text: text));
     AppToast.success('Formato index.txt copiado al portapapeles');
+  }
+
+  void _copyTicketNumber(DeployTicket ticket) {
+    final numSol = ticket.numeroSolicitud.trim();
+    if (numSol.isEmpty) {
+      AppToast.warning('El ticket no tiene un número de solicitud');
+      return;
+    }
+    Clipboard.setData(ClipboardData(text: numSol));
+    AppToast.success('Número de ticket "$numSol" copiado al portapapeles');
+  }
+
+  void _handleTicketTap(DeployTicket ticket) {
+    final now = DateTime.now();
+    final key = ticket.id.isNotEmpty
+        ? ticket.id
+        : '${ticket.numeroSolicitud}_${ticket.tipoSolicitud}';
+    final isDoubleTap =
+        _lastTappedTicketKey == key &&
+        _lastTapTime != null &&
+        now.difference(_lastTapTime!) <= const Duration(milliseconds: 350);
+
+    setState(() {
+      _selectedTicket = ticket;
+      _inspectorOpen = true;
+    });
+
+    if (isDoubleTap) {
+      _lastTappedTicketKey = null;
+      _lastTapTime = null;
+      _openEditDialog(ticket);
+    } else {
+      _lastTappedTicketKey = key;
+      _lastTapTime = now;
+    }
+  }
+
+  Widget _buildCopyableTicketNumber(
+    DeployTicket ticket, {
+    double fontSize = 13.5,
+  }) {
+    final hasNumber = ticket.numeroSolicitud.trim().isNotEmpty;
+    final label = hasNumber ? ticket.numeroSolicitud : '(Sin número)';
+    if (!hasNumber) {
+      return Text(
+        label,
+        style: TextStyle(fontWeight: FontWeight.bold, fontSize: fontSize),
+        overflow: TextOverflow.ellipsis,
+      );
+    }
+
+    return Tooltip(
+      message: 'Clic para copiar número de ticket',
+      child: InkWell(
+        onTap: () => _copyTicketNumber(ticket),
+        borderRadius: BorderRadius.circular(4),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: fontSize,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                Icons.copy_rounded,
+                size: fontSize - 1.5,
+                color: Colors.grey.shade500,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _openTicketUrl(String? rawUrl) async {
@@ -1473,6 +1647,13 @@ class _DeployTicketsBrowserDialogState
               _savePreference(_prefKeyInspectorOpen, _inspectorOpen);
             },
           ),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'Configurar Header, Footer y Comandos de Scripts (.sql)',
+            icon: const Icon(Icons.tune_rounded, size: 18),
+            style: IconButton.styleFrom(visualDensity: VisualDensity.compact),
+            onPressed: () => DeployScriptConfigDialog.show(context),
+          ),
         ],
       ),
     );
@@ -1495,122 +1676,88 @@ class _DeployTicketsBrowserDialogState
         ? AmbienteSelector.colorForAmbiente(value)
         : (hasValue ? cs.primary : (isDark ? Colors.white60 : Colors.black54));
 
-    return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 7),
-      decoration: BoxDecoration(
-        color: inputBg,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(
-          color: hasValue ? cs.primary.withValues(alpha: 0.6) : divColor,
-          width: 0.8,
-        ),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String?>(
-          value: value,
-          isDense: true,
-          isExpanded: true,
-          icon: Icon(
-            Icons.keyboard_arrow_down_rounded,
-            size: 16,
-            color: isDark ? Colors.white54 : Colors.black45,
-          ),
-          hint: Row(
-            children: [
-              Icon(
-                prefixIcon,
-                size: 13,
-                color: isDark ? Colors.white38 : Colors.black38,
+    return MenuAnchor(
+      menuChildren: items.map((item) {
+        final selected = item == value;
+        if (item == null) {
+          return MenuItemButton(
+            trailingIcon: selected
+                ? Icon(Icons.check_rounded, size: 14, color: cs.primary)
+                : null,
+            onPressed: () => onChanged(null),
+            child: Text(
+              'Todos ($label)',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontStyle: FontStyle.italic,
+                color: isDark ? Colors.white54 : Colors.black54,
               ),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
+            ),
+          );
+        }
+
+        final badgeColor = isAmbiente
+            ? AmbienteSelector.colorForAmbiente(item)
+            : cs.primary;
+
+        return MenuItemButton(
+          leadingIcon: Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: badgeColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          trailingIcon: selected
+              ? Icon(Icons.check_rounded, size: 14, color: cs.primary)
+              : null,
+          onPressed: () => onChanged(item),
+          child: Text(
+            item,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: isDark ? Colors.white : const Color(0xFF1F2328),
+            ),
+          ),
+        );
+      }).toList(),
+      builder: (context, menu, _) {
+        return InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: () => menu.isOpen ? menu.close() : menu.open(),
+          child: Container(
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 7),
+            decoration: BoxDecoration(
+              color: inputBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: hasValue ? cs.primary.withValues(alpha: 0.6) : divColor,
+                width: 0.8,
+              ),
+            ),
+            child: Row(
+              children: [
+                if (!hasValue) ...[
+                  Icon(
+                    prefixIcon,
+                    size: 13,
                     color: isDark ? Colors.white38 : Colors.black38,
                   ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          items: items.map((item) {
-            if (item == null) {
-              return DropdownMenuItem<String?>(
-                value: null,
-                child: Text(
-                  'Todos ($label)',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontStyle: FontStyle.italic,
-                    color: isDark ? Colors.white54 : Colors.black54,
-                  ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              );
-            }
-
-            final badgeColor = isAmbiente
-                ? AmbienteSelector.colorForAmbiente(item)
-                : cs.primary;
-
-            return DropdownMenuItem<String?>(
-              value: item,
-              child: Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: badgeColor,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                   Expanded(
                     child: Text(
-                      item,
+                      label,
                       style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: isDark ? Colors.white : const Color(0xFF1F2328),
+                        fontSize: 11,
+                        color: isDark ? Colors.white38 : Colors.black38,
                       ),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                ],
-              ),
-            );
-          }).toList(),
-          selectedItemBuilder: (context) {
-            return items.map((item) {
-              if (item == null) {
-                return Row(
-                  children: [
-                    Icon(
-                      prefixIcon,
-                      size: 13,
-                      color: isDark ? Colors.white38 : Colors.black38,
-                    ),
-                    const SizedBox(width: 5),
-                    Expanded(
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: isDark ? Colors.white38 : Colors.black38,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                );
-              }
-
-              return Row(
-                children: [
+                ] else ...[
                   Container(
                     width: 7,
                     height: 7,
@@ -1622,7 +1769,7 @@ class _DeployTicketsBrowserDialogState
                   const SizedBox(width: 5),
                   Expanded(
                     child: Text(
-                      item,
+                      value,
                       style: TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
@@ -1632,12 +1779,16 @@ class _DeployTicketsBrowserDialogState
                     ),
                   ),
                 ],
-              );
-            }).toList();
-          },
-          onChanged: onChanged,
-        ),
-      ),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 16,
+                  color: isDark ? Colors.white54 : Colors.black45,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1801,15 +1952,7 @@ class _DeployTicketsBrowserDialogState
           ),
           title: Row(
             children: [
-              Text(
-                ticket.numeroSolicitud.isNotEmpty
-                    ? ticket.numeroSolicitud
-                    : '(Sin número)',
-                style: const TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13.5,
-                ),
-              ),
+              Flexible(child: _buildCopyableTicketNumber(ticket)),
               const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -1841,135 +1984,156 @@ class _DeployTicketsBrowserDialogState
           ),
           subtitle: Padding(
             padding: const EdgeInsets.only(top: 4.0),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.person_outline,
-                  size: 13,
-                  color: Colors.grey.shade500,
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  'Autoriza: ${ticket.autoriza.isNotEmpty ? ticket.autoriza : '-'}',
-                  style: const TextStyle(fontSize: 11.5),
-                ),
-                const SizedBox(width: 14),
-                Icon(
-                  Icons.layers_outlined,
-                  size: 13,
-                  color: Colors.grey.shade500,
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  '${_countArtifacts(ticket)} artefactos',
-                  style: const TextStyle(fontSize: 11.5),
-                ),
-                if (ticket.fechaCreacion != null) ...[
-                  const SizedBox(width: 14),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
                   Icon(
-                    Icons.calendar_today_outlined,
-                    size: 12,
+                    Icons.person_outline,
+                    size: 13,
                     color: Colors.grey.shade500,
                   ),
                   const SizedBox(width: 4),
                   Text(
-                    ticket.fechaCreacion!.toLocal().toString().split(' ').first,
-                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    'Autoriza: ${ticket.autoriza.isNotEmpty ? ticket.autoriza : '-'}',
+                    style: const TextStyle(fontSize: 11.5),
                   ),
+                  const SizedBox(width: 14),
+                  Icon(
+                    Icons.layers_outlined,
+                    size: 13,
+                    color: Colors.grey.shade500,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '${_countArtifacts(ticket)} artefactos',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  if (ticket.fechaCreacion != null) ...[
+                    const SizedBox(width: 14),
+                    Icon(
+                      Icons.calendar_today_outlined,
+                      size: 12,
+                      color: Colors.grey.shade500,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      ticket.fechaCreacion!
+                          .toLocal()
+                          .toString()
+                          .split(' ')
+                          .first,
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                  ],
                 ],
+              ),
+            ),
+          ),
+          trailing: IconButtonTheme(
+            data: IconButtonThemeData(
+              style: IconButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.all(4),
+                minimumSize: const Size(28, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (ticket.url != null && ticket.url!.trim().isNotEmpty)
+                  IconButton(
+                    tooltip: 'Abrir enlace del ticket (URL)',
+                    icon: const Icon(
+                      Icons.open_in_new_rounded,
+                      size: 16,
+                      color: Colors.cyan,
+                    ),
+                    onPressed: () => _openTicketUrl(ticket.url),
+                  ),
+                IconButton(
+                  tooltip: 'Crear / Enlazar Hotfix en Git',
+                  icon: Icon(
+                    Icons.bolt_rounded,
+                    size: 16,
+                    color: Colors.amber.shade700,
+                  ),
+                  onPressed: () => _createHotfixBranch(ticket),
+                ),
+                if (_canPushTicket(ticket))
+                  IconButton(
+                    tooltip: 'Generar Scripts y Realizar Push',
+                    icon: Icon(
+                      Icons.rocket_launch_rounded,
+                      size: 16,
+                      color: Colors.greenAccent.shade700,
+                    ),
+                    onPressed: () => _pushHotfix(ticket),
+                  )
+                else
+                  IconButton(
+                    tooltip:
+                        'Push deshabilitado: configure rutas del repositorio primero',
+                    icon: Icon(
+                      Icons.rocket_launch_outlined,
+                      size: 16,
+                      color: isDark ? Colors.white24 : Colors.black26,
+                    ),
+                    onPressed: () => AppToast.info(
+                      'Para hacer push, primero crea o enlaza el hotfix y configura la ruta local y remota.',
+                    ),
+                  ),
+                IconButton(
+                  tooltip: 'Exportar pase de producción',
+                  icon: const Icon(
+                    Icons.file_download_outlined,
+                    size: 16,
+                    color: Colors.blueAccent,
+                  ),
+                  onPressed: () => _exportDeployProduction(ticket),
+                ),
+                IconButton(
+                  tooltip: 'Abrir directorio raíz destino',
+                  icon: Icon(
+                    Icons.folder_open_rounded,
+                    size: 16,
+                    color: Colors.amber.shade600,
+                  ),
+                  onPressed: () => _openTicketRootDirectory(ticket),
+                ),
+                IconButton(
+                  tooltip: 'Copiar index.txt',
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  onPressed: () => _copyTicketIndexTxt(ticket),
+                ),
+                IconButton(
+                  tooltip: 'Editar ticket',
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  onPressed: () => _openEditDialog(ticket),
+                ),
+                Builder(
+                  builder: (context) {
+                    final canDelete = _canDeleteTicket(ticket);
+                    return IconButton(
+                      tooltip: canDelete
+                          ? 'Eliminar ticket'
+                          : 'Solo el creador (${ticket.usuarioCrea}) puede eliminarlo',
+                      icon: Icon(
+                        Icons.delete_outline_rounded,
+                        size: 16,
+                        color: canDelete
+                            ? Colors.redAccent
+                            : Colors.grey.shade500,
+                      ),
+                      onPressed: () => _confirmDelete(ticket),
+                    );
+                  },
+                ),
               ],
             ),
           ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (ticket.url != null && ticket.url!.trim().isNotEmpty)
-                IconButton(
-                  tooltip: 'Abrir enlace del ticket (URL)',
-                  icon: const Icon(
-                    Icons.open_in_new_rounded,
-                    size: 16,
-                    color: Colors.cyan,
-                  ),
-                  onPressed: () => _openTicketUrl(ticket.url),
-                ),
-              IconButton(
-                tooltip: 'Crear / Enlazar Hotfix en Git',
-                icon: Icon(
-                  Icons.bolt_rounded,
-                  size: 16,
-                  color: Colors.amber.shade700,
-                ),
-                onPressed: () => _createHotfixBranch(ticket),
-              ),
-              if (_canPushTicket(ticket))
-                IconButton(
-                  tooltip: 'Generar Scripts y Realizar Push',
-                  icon: Icon(
-                    Icons.rocket_launch_rounded,
-                    size: 16,
-                    color: Colors.greenAccent.shade700,
-                  ),
-                  onPressed: () => _pushHotfix(ticket),
-                )
-              else
-                IconButton(
-                  tooltip:
-                      'Push deshabilitado: configure rutas del repositorio primero',
-                  icon: Icon(
-                    Icons.rocket_launch_outlined,
-                    size: 16,
-                    color: isDark ? Colors.white24 : Colors.black26,
-                  ),
-                  onPressed: () => AppToast.info(
-                    'Para hacer push, primero crea o enlaza el hotfix y configura la ruta local y remota.',
-                  ),
-                ),
-              IconButton(
-                tooltip: 'Exportar pase de producción',
-                icon: const Icon(
-                  Icons.file_download_outlined,
-                  size: 16,
-                  color: Colors.blueAccent,
-                ),
-                onPressed: () => _exportDeployProduction(ticket),
-              ),
-              IconButton(
-                tooltip: 'Copiar index.txt',
-                icon: const Icon(Icons.copy_rounded, size: 16),
-                onPressed: () => _copyTicketIndexTxt(ticket),
-              ),
-              IconButton(
-                tooltip: 'Editar ticket',
-                icon: const Icon(Icons.edit_outlined, size: 16),
-                onPressed: () => _openEditDialog(ticket),
-              ),
-              Builder(
-                builder: (context) {
-                  final canDelete = _canDeleteTicket(ticket);
-                  return IconButton(
-                    tooltip: canDelete
-                        ? 'Eliminar ticket'
-                        : 'Solo el creador (${ticket.usuarioCrea}) puede eliminarlo',
-                    icon: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 16,
-                      color: canDelete
-                          ? Colors.redAccent
-                          : Colors.grey.shade500,
-                    ),
-                    onPressed: () => _confirmDelete(ticket),
-                  );
-                },
-              ),
-            ],
-          ),
-          onTap: () {
-            setState(() {
-              _selectedTicket = ticket;
-              _inspectorOpen = true;
-            });
-          },
+          onTap: () => _handleTicketTap(ticket),
         );
       },
     );
@@ -2003,12 +2167,7 @@ class _DeployTicketsBrowserDialogState
           ),
           child: InkWell(
             borderRadius: BorderRadius.circular(10),
-            onTap: () {
-              setState(() {
-                _selectedTicket = ticket;
-                _inspectorOpen = true;
-              });
-            },
+            onTap: () => _handleTicketTap(ticket),
             child: Padding(
               padding: const EdgeInsets.all(12),
               child: Column(
@@ -2030,20 +2189,14 @@ class _DeployTicketsBrowserDialogState
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          ticket.numeroSolicitud.isNotEmpty
-                              ? ticket.numeroSolicitud
-                              : '(Sin número)',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13.5,
-                          ),
-                          overflow: TextOverflow.ellipsis,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: _buildCopyableTicketNumber(ticket),
                         ),
                       ),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
+                          horizontal: 6,
                           vertical: 1.5,
                         ),
                         decoration: BoxDecoration(
@@ -2118,6 +2271,7 @@ class _DeployTicketsBrowserDialogState
                         onPushHotfix: () => _pushHotfix(ticket),
                         onExport: () => _exportDeployProduction(ticket),
                         onCreateFolder: () => _createTicketFolder(ticket),
+                        onOpenRootDir: () => _openTicketRootDirectory(ticket),
                         onCopyIndex: () => _copyTicketIndexTxt(ticket),
                       ),
                       if (ticket.url != null && ticket.url!.trim().isNotEmpty)
@@ -2233,21 +2387,12 @@ class _DeployTicketsBrowserDialogState
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        t.numeroSolicitud.isNotEmpty
-                            ? t.numeroSolicitud
-                            : '(Sin número)',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 15,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                      _buildCopyableTicketNumber(t, fontSize: 15),
                       Text(
                         '${t.tipoSolicitud} · v${t.version}',
-                        style: TextStyle(
+                        style: const TextStyle(
                           fontSize: 11,
-                          color: Colors.grey.shade400,
+                          color: Colors.grey,
                         ),
                       ),
                     ],
@@ -3020,26 +3165,63 @@ class _DeployTicketsBrowserDialogState
                 'Filas: ',
                 style: TextStyle(fontSize: 11.5, color: Colors.grey),
               ),
-              DropdownButton<int>(
-                value: _pageSize,
-                isDense: true,
-                underline: const SizedBox.shrink(),
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.bold,
-                  color: isDark ? Colors.white : Colors.black87,
-                ),
-                items: const [
-                  DropdownMenuItem(value: 25, child: Text('25')),
-                  DropdownMenuItem(value: 50, child: Text('50')),
-                  DropdownMenuItem(value: 100, child: Text('100')),
+              MenuAnchor(
+                menuChildren: [
+                  for (final option in const [25, 50, 100])
+                    MenuItemButton(
+                      trailingIcon: option == _pageSize
+                          ? Icon(
+                              Icons.check_rounded,
+                              size: 14,
+                              color: cs.primary,
+                            )
+                          : null,
+                      onPressed: () {
+                        if (option != _pageSize) {
+                          setState(() => _pageSize = option);
+                          _fetchTickets(resetPage: true);
+                        }
+                      },
+                      child: Text(
+                        '$option',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: option == _pageSize
+                              ? FontWeight.bold
+                              : FontWeight.normal,
+                        ),
+                      ),
+                    ),
                 ],
-                onChanged: (val) {
-                  if (val != null && val != _pageSize) {
-                    setState(() => _pageSize = val);
-                    _fetchTickets(resetPage: true);
-                  }
-                },
+                builder: (context, menu, _) => InkWell(
+                  borderRadius: BorderRadius.circular(4),
+                  onTap: () => menu.isOpen ? menu.close() : menu.open(),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$_pageSize',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.bold,
+                            color: isDark ? Colors.white : Colors.black87,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          Icons.arrow_drop_down_rounded,
+                          size: 18,
+                          color: isDark ? Colors.white70 : Colors.black54,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ],
           ),

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
+import '../../services/deploy_ticket_exporter_service.dart';
 import '../../services/deploy_ticket_service.dart';
 import '../../services/note_service.dart';
 import '../ambiente_selector.dart';
@@ -17,6 +18,7 @@ import '../floating_window.dart';
 import '../notes/note_editor_window.dart';
 import 'artifact_list_editor.dart';
 import 'create_ticket_folder_dialog.dart';
+import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
 import 'link_existing_notes_dialog.dart';
 import 'reverse_sql_config_dialog.dart';
@@ -88,6 +90,8 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   late TextEditingController _autorizaCtrl;
   late TextEditingController _urlCtrl;
   late TextEditingController _versionCtrl;
+  late TextEditingController _hrEjecucionCtrl;
+  late TextEditingController _rutaDirectorioLocalCtrl;
 
   // Listas de artefactos
   List<String> _reglasNegocio = [];
@@ -133,6 +137,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     _autorizaCtrl = TextEditingController(text: t?.autoriza ?? '');
     _urlCtrl = TextEditingController(text: t?.url ?? '');
     _versionCtrl = TextEditingController(text: (t?.version ?? 1).toString());
+    _hrEjecucionCtrl = TextEditingController(text: t?.hrEjecucion ?? '');
+    _rutaDirectorioLocalCtrl = TextEditingController(
+      text: t?.rutaDirectorioLocal ?? '',
+    );
 
     _reglasNegocio = List<String>.from(t?.reglasNegocio ?? []);
     _procedimientos = List<String>.from(t?.procedimientos ?? []);
@@ -224,8 +232,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     _tipoSolCtrl.dispose();
     _tipoSolFocusNode.dispose();
     _autorizaCtrl.dispose();
+    _rutaDirectorioLocalCtrl.dispose();
     _urlCtrl.dispose();
     _versionCtrl.dispose();
+    _hrEjecucionCtrl.dispose();
     super.dispose();
   }
 
@@ -301,6 +311,13 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       databaseDestino: _selectedDbd?.trim().isEmpty ?? true
           ? null
           : _selectedDbd!.trim(),
+      hrEjecucion: _hrEjecucionCtrl.text.trim().isEmpty
+          ? null
+          : _hrEjecucionCtrl.text.trim(),
+      rutaRepositorio: widget.initialTicket?.rutaRepositorio,
+      rutaDirectorioLocal: _rutaDirectorioLocalCtrl.text.trim().isEmpty
+          ? null
+          : _rutaDirectorioLocalCtrl.text.trim(),
       usuarioCrea: widget.initialTicket?.usuarioCrea.isNotEmpty == true
           ? widget.initialTicket!.usuarioCrea
           : activeUser,
@@ -341,6 +358,13 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
 
     try {
       final saved = await DeployTicketService.instance.save(ticket);
+      if (saved.rutaDirectorioLocal != null &&
+          saved.rutaDirectorioLocal!.trim().isNotEmpty) {
+        await DeployTicketExporterService.saveExportRootDir(
+          saved.rutaDirectorioLocal!,
+          ticketId: saved.id,
+        );
+      }
       await _saveLastPreferences();
       AppToast.success(
         _isEditing
@@ -835,6 +859,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                 icon: const Icon(Icons.download_rounded, size: 18),
                 onPressed: _exportIndexTxt,
               ),
+              IconButton(
+                tooltip:
+                    'Configurar Header, Footer y Comandos de Scripts (.sql)',
+                icon: const Icon(Icons.tune_rounded, size: 18),
+                onPressed: () => DeployScriptConfigDialog.show(context),
+              ),
               const SizedBox(width: 4),
               WindowButton(
                 icon: Icons.remove_rounded,
@@ -1249,6 +1279,165 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                 onChanged: (v) => setState(() => _selectedDbd = v),
                 inputBg: inputBg,
                 borderColor: borderColor,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              flex: 2,
+              child: TextFormField(
+                controller: _hrEjecucionCtrl,
+                keyboardType: TextInputType.datetime,
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9:]')),
+                  LengthLimitingTextInputFormatter(5),
+                ],
+                validator: (v) {
+                  final text = v?.trim() ?? '';
+                  if (text.isEmpty) return null;
+                  if (!RegExp(
+                    r'^([01]?\d|2[0-3])(:[0-5]\d)?$',
+                  ).hasMatch(text)) {
+                    return 'Hora inválida (ej. 14 o 14:30)';
+                  }
+                  return null;
+                },
+                decoration: InputDecoration(
+                  labelText: 'Hora de Ejecución (HR_EJECUCION) (Opcional)',
+                  hintText: 'Vacío por defecto (ej. 14 o 14:30)',
+                  prefixIcon: const Icon(Icons.schedule_rounded, size: 18),
+                  filled: true,
+                  fillColor: inputBg,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_hrEjecucionCtrl.text.isNotEmpty)
+                        IconButton(
+                          tooltip: 'Limpiar',
+                          icon: const Icon(Icons.clear_rounded, size: 16),
+                          onPressed: () {
+                            setState(() => _hrEjecucionCtrl.clear());
+                          },
+                        ),
+                      IconButton(
+                        tooltip: 'Seleccionar hora',
+                        icon: const Icon(Icons.access_time_rounded, size: 17),
+                        onPressed: () async {
+                          TimeOfDay initial = TimeOfDay.now();
+                          final match = RegExp(
+                            r'^([01]?\d|2[0-3])(?::([0-5]\d))?$',
+                          ).firstMatch(_hrEjecucionCtrl.text.trim());
+                          if (match != null) {
+                            initial = TimeOfDay(
+                              hour: int.parse(match.group(1)!),
+                              minute: match.group(2) != null
+                                  ? int.parse(match.group(2)!)
+                                  : 0,
+                            );
+                          }
+                          final picked = await showTimePicker(
+                            context: context,
+                            initialTime: initial,
+                            builder: (ctx, child) => MediaQuery(
+                              data: MediaQuery.of(
+                                ctx,
+                              ).copyWith(alwaysUse24HourFormat: true),
+                              child: child!,
+                            ),
+                          );
+                          if (picked != null && mounted) {
+                            final hh = picked.hour.toString().padLeft(2, '0');
+                            final mm = picked.minute.toString().padLeft(2, '0');
+                            setState(() {
+                              _hrEjecucionCtrl.text = '$hh:$mm';
+                            });
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              flex: 3,
+              child: TextFormField(
+                controller: _rutaDirectorioLocalCtrl,
+                decoration: InputDecoration(
+                  labelText: 'Directorio Raíz Local (Opcional)',
+                  hintText: 'Ej. C:\\Proyectos\\RepoHotfix',
+                  prefixIcon: const Icon(Icons.folder_outlined, size: 18),
+                  filled: true,
+                  fillColor: inputBg,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: borderColor),
+                  ),
+                  suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_rutaDirectorioLocalCtrl.text.isNotEmpty)
+                        IconButton(
+                          tooltip: 'Limpiar',
+                          icon: const Icon(Icons.clear_rounded, size: 16),
+                          onPressed: () {
+                            setState(() => _rutaDirectorioLocalCtrl.clear());
+                          },
+                        ),
+                      IconButton(
+                        tooltip: 'Seleccionar directorio raíz local',
+                        icon: const Icon(Icons.folder_open_rounded, size: 17),
+                        onPressed: () async {
+                          final current = _rutaDirectorioLocalCtrl.text.trim();
+                          final initialDir =
+                              (current.isNotEmpty &&
+                                  Directory(current).existsSync())
+                              ? current
+                              : null;
+                          final picked = await FilePicker.getDirectoryPath(
+                            dialogTitle:
+                                'Selecciona el directorio raíz local del ticket',
+                            initialDirectory: initialDir,
+                          );
+                          if (picked != null &&
+                              picked.trim().isNotEmpty &&
+                              mounted) {
+                            setState(() {
+                              _rutaDirectorioLocalCtrl.text = picked.trim();
+                            });
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                onChanged: (_) => setState(() {}),
               ),
             ),
           ],

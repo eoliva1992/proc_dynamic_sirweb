@@ -67,9 +67,16 @@ class _DeployTicketExportProgressDialogState
 
   Future<void> _selectFolderAndExport() async {
     try {
+      final savedDir = await DeployTicketExporterService.getExportRootDir(
+        ticket: widget.ticket,
+      );
+      final initialDir = (savedDir != null && Directory(savedDir).existsSync())
+          ? savedDir
+          : null;
       final selectedPath = await FilePicker.getDirectoryPath(
         dialogTitle:
             'Selecciona la carpeta donde guardar los artefactos del pase',
+        initialDirectory: initialDir,
       );
 
       if (selectedPath == null || selectedPath.trim().isEmpty) {
@@ -78,6 +85,11 @@ class _DeployTicketExportProgressDialogState
         }
         return;
       }
+
+      await DeployTicketExporterService.saveExportRootDir(
+        selectedPath,
+        ticketId: widget.ticket.id,
+      );
 
       setState(() {
         _targetDirectory = selectedPath;

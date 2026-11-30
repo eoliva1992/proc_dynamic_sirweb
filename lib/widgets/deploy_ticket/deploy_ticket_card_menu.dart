@@ -14,6 +14,7 @@ class DeployTicketCardMenu extends StatefulWidget {
   final VoidCallback onPushHotfix;
   final VoidCallback onExport;
   final VoidCallback onCreateFolder;
+  final VoidCallback? onOpenRootDir;
   final VoidCallback onCopyIndex;
   final bool canPush;
 
@@ -24,6 +25,7 @@ class DeployTicketCardMenu extends StatefulWidget {
     required this.onPushHotfix,
     required this.onExport,
     required this.onCreateFolder,
+    this.onOpenRootDir,
     required this.onCopyIndex,
     this.canPush = true,
   });
@@ -155,6 +157,16 @@ class _DeployTicketCardMenuState extends State<DeployTicketCardMenu> {
                               widget.onCreateFolder();
                             },
                           ),
+                          if (widget.onOpenRootDir != null)
+                            _MenuItem(
+                              icon: Icons.folder_open_rounded,
+                              iconColor: Colors.amber.shade400,
+                              label: 'Abrir directorio raíz destino',
+                              onTap: () {
+                                _controller.hide();
+                                widget.onOpenRootDir!();
+                              },
+                            ),
                           _MenuItem(
                             icon: Icons.copy_rounded,
                             iconColor: theme.colorScheme.onSurface.withValues(

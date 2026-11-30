@@ -492,6 +492,50 @@ void main() {
   );
 
   testWidgets(
+    'Botón Deseleccionar oculta todas las columnas excepto la primera',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SqlResultsGrid(result: sampleResult, maxRows: 100),
+          ),
+        ),
+      );
+
+      expect(find.text('Alice'), findsOneWidget);
+      expect(find.text('101'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('sqlResultsGridColumnsBtn')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('2 de 2'), findsOneWidget);
+      expect(find.text('Deseleccionar'), findsOneWidget);
+
+      await tester.tap(find.text('Deseleccionar'));
+      await tester.pumpAndSettle();
+
+      // El popover permanece abierto y deja solo la primera columna visible
+      expect(find.text('Columnas visibles'), findsOneWidget);
+      expect(find.text('1 de 2'), findsOneWidget);
+
+      // La primera columna (ID) sigue visible en el grid; la segunda (NAME) se ocultó
+      expect(find.text('101'), findsOneWidget);
+      expect(find.text('Alice'), findsNothing);
+
+      // Restaurar todas con "Mostrar todas"
+      await tester.tap(find.text('Mostrar todas'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('2 de 2'), findsOneWidget);
+      expect(find.text('Alice'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'Permite redimensionar columna arrastrando el divisor de la cabecera y reiniciar con doble tap',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);

@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../services/app_log.dart';
@@ -11,9 +10,6 @@ import '../../services/deploy_ticket_exporter_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
-
-/// Clave de SharedPreferences para recordar el último directorio raíz seleccionado.
-const String _kLastExportRootDirKey = 'deploy_ticket_last_export_root_dir';
 
 /// Diálogo modal interactivo para configurar y crear la carpeta local de un ticket
 /// de despliegue junto con sus archivos (`index.txt` y scripts SQL asociados).
@@ -85,10 +81,13 @@ class _CreateTicketFolderDialogState extends State<CreateTicketFolderDialog> {
 
   Future<void> _loadLastRootDir() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      var lastDir = prefs.getString(_kLastExportRootDirKey) ?? '';
+      var lastDir =
+          await DeployTicketExporterService.getExportRootDir(
+            ticket: widget.ticket,
+          ) ??
+          '';
 
-      // Si no hay preferencia guardada previa, intentar con la ruta del ticket si existe
+      // Si no hay preferencia guardada previa, intentar con la carpeta padre del ticket si existe
       if (lastDir.isEmpty &&
           widget.ticket.rutaDirectorioLocal != null &&
           widget.ticket.rutaDirectorioLocal!.trim().isNotEmpty) {
@@ -114,11 +113,10 @@ class _CreateTicketFolderDialogState extends State<CreateTicketFolderDialog> {
   }
 
   Future<void> _saveLastRootDir(String rootDir) async {
-    if (rootDir.trim().isEmpty) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kLastExportRootDirKey, rootDir.trim());
-    } catch (_) {}
+    await DeployTicketExporterService.saveExportRootDir(
+      rootDir,
+      ticketId: widget.ticket.id,
+    );
   }
 
   Future<void> _pickDirectory() async {

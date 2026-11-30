@@ -1,12 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:proc_dynamic_sirweb/models/deploy_script_config.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
 import 'package:proc_dynamic_sirweb/models/sql_execution.dart';
 import 'package:proc_dynamic_sirweb/models/sql_http_trace.dart';
+import 'package:proc_dynamic_sirweb/services/deploy_script_config_service.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_exporter_service.dart';
 import 'package:proc_dynamic_sirweb/services/excel_exporter_service.dart';
 import 'package:proc_dynamic_sirweb/services/schema_service.dart';
@@ -225,21 +228,21 @@ void main() {
 
       final fileNames = files.map((f) => f.nombreArchivo).toList();
 
-      // Debe incluir script RN (sin guiones/underscores en nombre de regla, con fecha yyyymmdd)
+      // Debe incluir script RN con nomenclatura de bloque lógico (sin guiones/underscores en nombre de regla, con fecha yyyymmdd)
       final rnFile = fileNames.firstWhere((n) => n.contains('PRREGLA'));
-      expect(rnFile, matches(r'^\d{2}-eoliva-PRREGLA-\d{8}-V1\.sql$'));
+      expect(rnFile, matches(r'^block-eoliva-PRREGLA-\d{8}-V1\.sql$'));
 
-      // Debe incluir script SQL
+      // Debe incluir script SQL iniciando en 01- (RN no consume posición)
       final sqlFile = fileNames.firstWhere((n) => n.contains('migracion'));
-      expect(sqlFile, matches(r'^\d{2}-eoliva-migracion-\d{8}-V1\.sql$'));
+      expect(sqlFile, matches(r'^01-eoliva-migracion-\d{8}-V1\.sql$'));
 
-      // Debe incluir script RSQL
+      // Debe incluir script RSQL continuando la secuencia en 02-
       final rsqlFile = fileNames.firstWhere(
         (n) => n.contains('rev_configReverse'),
       );
       expect(
         rsqlFile,
-        matches(r'^\d{2}-eoliva-rev_configReverse\d{8}-\d{8}-V1\.sql$'),
+        matches(r'^02-eoliva-rev_configReverse\d{8}-\d{8}-V1\.sql$'),
       );
 
       // Debe incluir Paquete PAQUETE.sql
@@ -293,7 +296,76 @@ void main() {
       expect(auditContent.contains('Matriz'), isTrue);
       expect(auditContent.contains('1366'), isTrue);
       expect(auditContent.contains('330701'), isTrue);
+      // Por defecto includeHrEjecucion es false: HR_EJECUCION debe quedar NULL en SQL y vacío en Excel
+      expect(auditContent.contains(",NULL,NULL,NULL,'"), isTrue);
+
+      final excelBytes = await File(
+        '${targetFolder.path}/$excelFile',
+      ).readAsBytes();
+      final excelArchive = ZipDecoder().decodeBytes(excelBytes);
+      final sheetXml = String.fromCharCodes(
+        excelArchive.findFile('xl/worksheets/sheet1.xml')!.content as List<int>,
+      );
+      expect(sheetXml.contains('<c r="I1"'), isTrue);
+      expect(sheetXml.contains('<t>HR_EJECUCION</t>'), isTrue);
+      expect(sheetXml.contains('<c r="I2"'), isFalse);
     });
+
+    test(
+      'exportarTicket llena HR_EJECUCION en Excel y SQL solo cuando ticket.hrEjecucion tiene valor',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_hr_ejecucion_test_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final ticket = DeployTicket(
+          version: 1,
+          autoriza: 'ARTORRES',
+          url: 'https://dev.azure.com/humanoseguros/App/_workitems/edit/1',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '555',
+          usuarioCrea: 'EOLIVA',
+          database: 'DESA',
+          databaseDestino: 'PROD',
+          hrEjecucion: '14:30',
+          sql: const [
+            DeployTicketScript(
+              nombre: 'script_hr.sql',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: DeployScriptConfig.empty(),
+          ),
+        );
+
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+        );
+
+        final excelFile = files.firstWhere((f) => f.categoria == 'EXCEL');
+        final excelBytes = await File(excelFile.rutaCompleta).readAsBytes();
+        final excelArchive = ZipDecoder().decodeBytes(excelBytes);
+        final sheetXml = String.fromCharCodes(
+          excelArchive.findFile('xl/worksheets/sheet1.xml')!.content
+              as List<int>,
+        );
+        expect(sheetXml.contains('<c r="I1"'), isTrue);
+        expect(sheetXml.contains('<c r="I2"'), isTrue);
+        expect(sheetXml.contains('<t>14:30</t>'), isTrue);
+
+        final auditFile = files.firstWhere(
+          (f) => f.categoria == 'SCRIPT_AUDITORIA',
+        );
+        final auditContent = await File(auditFile.rutaCompleta).readAsString();
+        expect(auditContent.contains(",NULL,NULL,'14:30','https://"), isTrue);
+      },
+    );
 
     test(
       'exportarTicket reemplaza el contenido previo si la carpeta PaseScriptAmbiente ya existe',
@@ -527,6 +599,9 @@ void main() {
 
       final exporter = DeployTicketExporterService(
         sqlExecutorService: _FakeSqlExecutorService(),
+        configService: DeployScriptConfigService.forTesting(
+          initialConfig: DeployScriptConfig.empty(),
+        ),
       );
       final files = await exporter.exportarTicket(
         ticket: ticket,
@@ -591,6 +666,9 @@ void main() {
 
       final exporter = DeployTicketExporterService(
         sqlExecutorService: _FakeSqlExecutorService(),
+        configService: DeployScriptConfigService.forTesting(
+          initialConfig: DeployScriptConfig.empty(),
+        ),
       );
       final files = await exporter.exportarTicket(
         ticket: ticket,
@@ -687,7 +765,11 @@ void main() {
           reglasNegocio: ['PR_TEST_REG'],
         );
 
-        final exporter = DeployTicketExporterService.instance;
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: DeployScriptConfig.empty(),
+          ),
+        );
         final files = await exporter.crearDirectorioYArchivos(
           ticket: ticket,
           rootDirectoryPath: tempBase.path,
@@ -1219,6 +1301,259 @@ dbconfig:
         );
         expect(content.contains('GRANT EXECUTE'), isFalse);
         expect(content.contains('PUBLIC SYNONYM'), isFalse);
+      },
+    );
+
+    test(
+      'exportarTicket aplica Header, Footer y comandos SQL*Plus por tipo sin afectar otros tipos ni Excel',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_script_cfg_export_test_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final cfg = DeployScriptConfig.empty()
+            .copyWithType(
+              DeployScriptArtifactType.sql,
+              DeployScriptTypeConfig.empty()
+                  .withDirective(
+                    SqlScriptDirectivesCatalog.idDefine,
+                    const ScriptDirectiveSetting(
+                      enabled: true,
+                      placement: ScriptCommandPlacement.start,
+                      mode: DirectiveValueMode.off,
+                    ),
+                  )
+                  .withDirective(
+                    SqlScriptDirectivesCatalog.idSqlTerminator,
+                    const ScriptDirectiveSetting(
+                      enabled: true,
+                      placement: ScriptCommandPlacement.start,
+                      mode: DirectiveValueMode.custom,
+                      customChar: '~',
+                    ),
+                  )
+                  .withDirective(
+                    SqlScriptDirectivesCatalog.idExit,
+                    const ScriptDirectiveSetting(
+                      enabled: true,
+                      placement: ScriptCommandPlacement.end,
+                    ),
+                  )
+                  .copyWith(
+                    customHeader: '-- SQL HEADER',
+                    customFooter: '-- SQL FOOTER',
+                  ),
+            )
+            .copyWithType(
+              DeployScriptArtifactType.blk,
+              DeployScriptTypeConfig.empty().copyWith(
+                customHeader: '-- BLK HEADER',
+              ),
+            );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: cfg,
+          ),
+        );
+
+        const ticket = DeployTicket(
+          version: 1,
+          autoriza: 'USER',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '2026',
+          usuarioCrea: 'EOLIVA',
+          sql: [
+            DeployTicketScript(
+              id: 's1',
+              nombre: 'datos',
+              contenido: "INSERT INTO T VALUES ('a&b');",
+            ),
+          ],
+          bloqueLogico: [
+            DeployTicketScript(id: 'b1', nombre: 'bloque', contenido: 'NULL;'),
+          ],
+        );
+
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+        );
+
+        final sqlFile = files.firstWhere((f) => f.categoria == 'SQL');
+        final sqlContent = await File(sqlFile.rutaCompleta).readAsString();
+        expect(
+          sqlContent,
+          'SET DEFINE OFF\n'
+          'SET SQLTERMINATOR ~\n'
+          '-- SQL HEADER\n'
+          "INSERT INTO T VALUES ('a&b')~\n"
+          '-- SQL FOOTER\n'
+          'EXIT;\n',
+        );
+
+        final blkFile = files.firstWhere((f) => f.categoria == 'BLK');
+        final blkContent = await File(blkFile.rutaCompleta).readAsString();
+        expect(blkContent, startsWith('-- BLK HEADER\nBEGIN\n'));
+        expect(blkContent.contains('SET DEFINE OFF'), isFalse);
+
+        final auditFile = files.firstWhere(
+          (f) => f.categoria == 'SCRIPT_AUDITORIA',
+        );
+        final auditContent = await File(auditFile.rutaCompleta).readAsString();
+        expect(auditContent.contains('-- SQL HEADER'), isFalse);
+      },
+    );
+
+    test(
+      'crearDirectorioYArchivos aplica configuracion a .sql pero mantiene intactos index.txt y .yaml',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_script_cfg_folder_test_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final cfg = DeployScriptConfig.empty()
+            .copyWithType(
+              DeployScriptArtifactType.sql,
+              DeployScriptTypeConfig.empty().copyWith(
+                customHeader: '-- HEADER SQL',
+                customFooter: '-- FOOTER SQL',
+              ),
+            )
+            .copyWithType(
+              DeployScriptArtifactType.rsql,
+              DeployScriptTypeConfig.empty().copyWith(
+                customHeader: '-- HEADER RSQL',
+              ),
+            );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: cfg,
+          ),
+        );
+
+        const ticket = DeployTicket(
+          version: 1,
+          autoriza: 'USER',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '3030',
+          sql: [
+            DeployTicketScript(
+              id: 's1',
+              nombre: 'script.sql',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+          reverseSql: [
+            DeployTicketScript(
+              id: 'r1',
+              nombre: 'config.yaml',
+              contenido: 'version: 1',
+            ),
+          ],
+        );
+
+        final files = await exporter.crearDirectorioYArchivos(
+          ticket: ticket,
+          rootDirectoryPath: tempDir.path,
+          folderName: 'carpeta_cfg',
+        );
+
+        final sqlFile = files.firstWhere(
+          (f) => f.nombreArchivo == 'script.sql',
+        );
+        expect(
+          await File(sqlFile.rutaCompleta).readAsString(),
+          '-- HEADER SQL\nSELECT 1 FROM DUAL;\n-- FOOTER SQL\n',
+        );
+
+        final yamlFile = files.firstWhere(
+          (f) => f.nombreArchivo == 'config.yaml',
+        );
+        expect(await File(yamlFile.rutaCompleta).readAsString(), 'version: 1');
+
+        final indexFile = files.firstWhere(
+          (f) => f.nombreArchivo == 'index.txt',
+        );
+        final indexContent = await File(indexFile.rutaCompleta).readAsString();
+        expect(indexContent.contains('-- HEADER SQL'), isFalse);
+      },
+    );
+
+    test(
+      'generarPublishHotfix crea carpeta publish, genera .xlsx y pase_script_*.sql con seleccionados y acumula ejecuciones',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_publish_hotfix_test_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final publishDir = Directory(
+          '${tempDir.path}${Platform.pathSeparator}publish',
+        );
+        await publishDir.create(recursive: true);
+        final previousFile = File(
+          '${publishDir.path}${Platform.pathSeparator}pase_archivo_20260101000000.xlsx',
+        );
+        await previousFile.writeAsBytes([1, 2, 3]);
+
+        const ticket = DeployTicket(
+          id: 't-pub-1',
+          version: 1,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Satelite',
+          numeroSolicitud: 'CHN-2884',
+          usuarioCrea: 'EOLIVA',
+          hrEjecucion: '15:30',
+        );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: DeployScriptConfig.empty(),
+          ),
+        );
+
+        final exportedScripts = [
+          const ExportedDeployFile(
+            nombreArchivo: '01-eoliva-script_a.sql',
+            rutaCompleta: 'C:/fake/01-eoliva-script_a.sql',
+            categoria: 'SQL',
+            byteSize: 20,
+          ),
+        ];
+
+        final generated = await exporter.generarPublishHotfix(
+          ticket: ticket,
+          exportedScripts: exportedScripts,
+          publishDirectoryPath: publishDir.path,
+        );
+
+        expect(generated, hasLength(2));
+        expect(await previousFile.exists(), isTrue);
+
+        final excelFile = generated.firstWhere((f) => f.categoria == 'EXCEL');
+        expect(await File(excelFile.rutaCompleta).exists(), isTrue);
+        final archive = ZipDecoder().decodeBytes(
+          await File(excelFile.rutaCompleta).readAsBytes(),
+        );
+        final sheetXml = utf8.decode(
+          archive
+                  .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
+                  .content
+              as List<int>,
+        );
+        expect(sheetXml, contains('01-eoliva-script_a.sql'));
+        expect(sheetXml, contains('15:30'));
+
+        final auditFile = generated.firstWhere(
+          (f) => f.categoria == 'SCRIPT_AUDITORIA',
+        );
+        final auditContent = await File(auditFile.rutaCompleta).readAsString();
+        expect(auditContent, contains('01-eoliva-script_a.sql'));
+        expect(auditContent, contains("'15:30'"));
       },
     );
   });

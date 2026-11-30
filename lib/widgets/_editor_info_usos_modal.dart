@@ -865,8 +865,9 @@ class _OtraTablaTileState extends State<_OtraTablaTile> {
 class _StatusBadge extends StatelessWidget {
   final String label;
   final Color color;
+  final IconData? icon;
 
-  const _StatusBadge({required this.label, required this.color});
+  const _StatusBadge({required this.label, required this.color, this.icon});
 
   @override
   Widget build(BuildContext context) {
@@ -877,13 +878,22 @@ class _StatusBadge extends StatelessWidget {
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
-          color: color,
-        ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 11, color: color),
+            const SizedBox(width: 4),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+              color: color,
+            ),
+          ),
+        ],
       ),
     );
   }

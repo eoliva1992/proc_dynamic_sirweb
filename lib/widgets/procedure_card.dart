@@ -9,12 +9,14 @@ import '../services/favorites_service.dart';
 import 'app_toast.dart';
 import 'code_editor_panel.dart' show showEjecutarProcedimientoWindow;
 import 'config_badge.dart';
+import 'procedure_env_status_dialog.dart';
 
 class ProcedureCard extends StatefulWidget {
   final Procedimiento procedimiento;
   final VoidCallback onTap;
   final VoidCallback? onOpenInNewTab;
   final VoidCallback? onViewSource;
+  final EnvStatusChangedCallback? onStatusChanged;
   final String searchQuery;
 
   const ProcedureCard({
@@ -23,6 +25,7 @@ class ProcedureCard extends StatefulWidget {
     required this.onTap,
     this.onOpenInNewTab,
     this.onViewSource,
+    this.onStatusChanged,
     this.searchQuery = '',
   });
 
@@ -202,6 +205,17 @@ class _ProcedureCardState extends State<ProcedureCard> {
     );
   }
 
+  void _showEnvStatus() {
+    unawaited(
+      showProcedureEnvStatusDialog(
+        context,
+        cdProcedimiento: widget.procedimiento.cdProcedimiento,
+        initialAmbiente: procedimientosProvider.ambiente,
+        onStatusChanged: widget.onStatusChanged,
+      ),
+    );
+  }
+
   void _showContextMenu(TapUpDetails details) {
     final pos = details.globalPosition;
     showMenu<_CardAction>(
@@ -215,6 +229,19 @@ class _ProcedureCardState extends State<ProcedureCard> {
               Icon(Icons.code_rounded, size: 14),
               SizedBox(width: 8),
               Text('Ver fuente', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+        const PopupMenuItem(
+          value: _CardAction.envStatus,
+          child: Row(
+            children: [
+              Icon(Icons.dns_outlined, size: 14),
+              SizedBox(width: 8),
+              Text(
+                'Estado en todos los ambientes',
+                style: TextStyle(fontSize: 13),
+              ),
             ],
           ),
         ),
@@ -274,6 +301,7 @@ class _ProcedureCardState extends State<ProcedureCard> {
     ).then((action) {
       if (!mounted) return;
       if (action == _CardAction.viewSource) widget.onViewSource?.call();
+      if (action == _CardAction.envStatus) _showEnvStatus();
       if (action == _CardAction.ejecutar) _ejecutarProcedimiento();
       if (action == _CardAction.openInNewTab) widget.onOpenInNewTab?.call();
       if (action == _CardAction.copyName) _copyProcedureName();
@@ -446,6 +474,25 @@ class _ProcedureCardState extends State<ProcedureCard> {
                       _VersionBadge(version: proc.version),
                       const SizedBox(width: 8),
                       _EstadoBadge(activo: proc.activo),
+                      AnimatedOpacity(
+                        duration: const Duration(milliseconds: 150),
+                        opacity: _hovered ? 1.0 : 0.25,
+                        child: Tooltip(
+                          message: 'Estado en todos los ambientes',
+                          child: InkWell(
+                            onTap: _showEnvStatus,
+                            borderRadius: BorderRadius.circular(4),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.dns_outlined,
+                                size: 14,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                       const SizedBox(width: 4),
                       if (widget.onViewSource != null)
                         AnimatedOpacity(
@@ -596,6 +643,7 @@ class _FavStar extends StatelessWidget {
 
 enum _CardAction {
   viewSource,
+  envStatus,
   ejecutar,
   openInNewTab,
   copyName,

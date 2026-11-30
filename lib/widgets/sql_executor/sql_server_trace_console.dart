@@ -231,6 +231,10 @@ class _SqlServerTraceConsoleState extends State<SqlServerTraceConsole> {
     final borderColor = isDark
         ? const Color(0xFF30363D)
         : cs.outlineVariant.withValues(alpha: 0.8);
+    final totalDurationMs = widget.traces.fold<int>(
+      0,
+      (sum, t) => sum + (t.durationMs ?? 0),
+    );
 
     return Container(
       height: 40,
@@ -243,6 +247,7 @@ class _SqlServerTraceConsoleState extends State<SqlServerTraceConsole> {
         builder: (context, c) {
           final w = c.maxWidth;
           final mostrarBuscador = w >= 600;
+          final mostrarMetricas = w >= 820;
 
           return Row(
             children: [
@@ -308,6 +313,45 @@ class _SqlServerTraceConsoleState extends State<SqlServerTraceConsole> {
                           _ServerTraceFilter.running,
                           const Color(0xFF388BFD),
                           cs,
+                        ),
+                      ],
+                      if (mostrarMetricas && widget.traces.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? Colors.white10
+                                : Colors.black.withValues(alpha: 0.05),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.timer_outlined,
+                                size: 12,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.7,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Total: ${totalDurationMs}ms',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontFamily: 'Consolas',
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurfaceVariant.withValues(
+                                    alpha: 0.8,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ],

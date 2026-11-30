@@ -289,6 +289,15 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
                   setState(() => _hiddenColumns.clear());
                   setMenuState(() {});
                 },
+                onDeselectAll: () {
+                  setState(() {
+                    _hiddenColumns.clear();
+                    for (var i = 1; i < result.columns.length; i++) {
+                      _hiddenColumns.add(i);
+                    }
+                  });
+                  setMenuState(() {});
+                },
                 onHideOthers: (keepIdx) {
                   setState(() {
                     _hiddenColumns.clear();
@@ -2226,6 +2235,7 @@ class _ColumnsSelectorPopover extends StatefulWidget {
     required this.isDark,
     required this.onToggle,
     required this.onShowAll,
+    required this.onDeselectAll,
     required this.onHideOthers,
     this.onClose,
   });
@@ -2235,6 +2245,7 @@ class _ColumnsSelectorPopover extends StatefulWidget {
   final bool isDark;
   final ValueChanged<int> onToggle;
   final VoidCallback onShowAll;
+  final VoidCallback onDeselectAll;
   final ValueChanged<int> onHideOthers;
   final VoidCallback? onClose;
 
@@ -2413,44 +2424,94 @@ class _ColumnsSelectorPopoverState extends State<_ColumnsSelectorPopover> {
             ),
           ),
 
-          // ── Acciones rápidas (Todas / Contador) ─────────────────────
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-            child: Row(
-              children: [
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: widget.hiddenColumns.isEmpty
-                        ? null
-                        : widget.onShowAll,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        'Mostrar todas',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: widget.hiddenColumns.isEmpty
-                              ? cs.onSurfaceVariant.withValues(alpha: 0.4)
-                              : cs.primary,
-                        ),
+          // ── Acciones rápidas (Todas / Deseleccionar / Contador) ───────
+          Builder(
+            builder: (context) {
+              final onlyFirstVisible =
+                  widget.columns.length <= 1 ||
+                  (widget.hiddenColumns.length == widget.columns.length - 1 &&
+                      !widget.hiddenColumns.contains(0));
+              return Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 2,
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(4),
+                            onTap: widget.hiddenColumns.isEmpty
+                                ? null
+                                : widget.onShowAll,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                'Mostrar todas',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: widget.hiddenColumns.isEmpty
+                                      ? cs.onSurfaceVariant.withValues(
+                                          alpha: 0.4,
+                                        )
+                                      : cs.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          Tooltip(
+                            message:
+                                'Ocultar todas excepto la primera columna',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(4),
+                              onTap: onlyFirstVisible
+                                  ? null
+                                  : widget.onDeselectAll,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  'Deseleccionar',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: onlyFirstVisible
+                                        ? cs.onSurfaceVariant.withValues(
+                                            alpha: 0.4,
+                                          )
+                                        : cs.primary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '${items.length} encontrada${items.length == 1 ? '' : 's'}',
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.6),
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  '${items.length} encontrada${items.length == 1 ? '' : 's'}',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.6),
-                  ),
-                ),
-              ],
-            ),
+              );
+            },
           ),
           const SizedBox(height: 4),
           Divider(height: 1, color: borderColor),

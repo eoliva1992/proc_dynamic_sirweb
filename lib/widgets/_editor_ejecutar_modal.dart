@@ -143,6 +143,12 @@ class _EjecutarProcedimientoModalState
   SqlHttpTraceEntry? _lastHttpTrace;
   String? _error;
 
+  // Cronómetro y feedback de etapas de ejecución
+  Timer? _tickerTimer;
+  final Stopwatch _stopwatch = Stopwatch();
+  int _elapsedMs = 0;
+  String _etapaActual = '';
+
   /// Ambiente contra el que se ejecuta. Arranca en el del tab pero se puede
   /// cambiar sin cerrar la ventana: probar la misma regla en Desa y en QA es
   /// el caso de uso habitual.
@@ -195,6 +201,8 @@ class _EjecutarProcedimientoModalState
 
   @override
   void dispose() {
+    _tickerTimer?.cancel();
+    _stopwatch.stop();
     if (_ejecutando) {
       _cancelado = true;
       _ejecucionClient?.close();
@@ -437,6 +445,32 @@ class _EjecutarProcedimientoModalState
     _ejecucionClient = client;
     _cancelado = false;
 
+    _stopwatch.reset();
+    _stopwatch.start();
+    _elapsedMs = 0;
+    _etapaActual = 'Iniciando ejecución…';
+
+    _tickerTimer?.cancel();
+    _tickerTimer = Timer.periodic(const Duration(milliseconds: 100), (t) {
+      if (!mounted || !_ejecutando) {
+        t.cancel();
+        return;
+      }
+      setState(() {
+        _elapsedMs = _stopwatch.elapsedMilliseconds;
+        if (_elapsedMs < 300) {
+          _etapaActual = 'Enviando parámetros al servidor…';
+        } else if (_elapsedMs < 1500) {
+          _etapaActual = 'Compilando orquestador en Oracle…';
+        } else if (_elapsedMs < 3500) {
+          _etapaActual = 'Ejecutando regla y resolviendo contexto…';
+        } else {
+          _etapaActual =
+              'Procesando en base de datos (${(_elapsedMs / 1000).toStringAsFixed(1)}s)…';
+        }
+      });
+    });
+
     setState(() {
       _ejecutando = true;
       _error = null;
@@ -451,6 +485,8 @@ class _EjecutarProcedimientoModalState
         final texto = await widget.obtenerTexto!();
         if (!mounted || _cancelado) return;
         if (texto == null || texto.trim().isEmpty) {
+          _stopwatch.stop();
+          _tickerTimer?.cancel();
           setState(() {
             _error = 'El editor está vacío: no hay código para ejecutar.';
             _resultado = null;
@@ -475,6 +511,9 @@ class _EjecutarProcedimientoModalState
         );
       }
       if (!mounted || _cancelado) return;
+      _stopwatch.stop();
+      _tickerTimer?.cancel();
+      _elapsedMs = _stopwatch.elapsedMilliseconds;
       setState(() {
         _resultado = res;
         _lastHttpTrace = res.httpTrace;
@@ -485,11 +524,13 @@ class _EjecutarProcedimientoModalState
         AppToast.error('La ejecución devolvió un error de Oracle');
       } else {
         AppToast.info(
-          'Ejecutado en ${_formatearTiempoMsYSeg(res.duracionMs ?? 0)}',
+          'Ejecutado en ${_formatearTiempoMsYSeg(res.duracionMs ?? _elapsedMs)}',
         );
       }
     } catch (e) {
       if (!mounted || _cancelado) return;
+      _stopwatch.stop();
+      _tickerTimer?.cancel();
       if (e is SirwebExecutionException && e.httpTrace != null) {
         _lastHttpTrace = e.httpTrace;
       } else if (_lastHttpTrace == null) {
@@ -508,6 +549,8 @@ class _EjecutarProcedimientoModalState
         _ejecutando = false;
       });
     } finally {
+      _stopwatch.stop();
+      _tickerTimer?.cancel();
       client.close();
       if (identical(_ejecucionClient, client)) {
         _ejecucionClient = null;
@@ -519,6 +562,8 @@ class _EjecutarProcedimientoModalState
   void _cancelar() {
     if (!_ejecutando) return;
     _cancelado = true;
+    _stopwatch.stop();
+    _tickerTimer?.cancel();
     _ejecucionClient?.close();
     _ejecucionClient = null;
     setState(() {
@@ -1022,16 +1067,25 @@ class _EjecutarProcedimientoModalState
                               _StatusBadge(
                                 label: 'Config ${widget.inConfiguracion}',
                                 color: const Color(0xFF607D8B),
+                                icon: Icons.tune_rounded,
                               ),
                             ],
                             const SizedBox(width: 6),
-                            _StatusBadge(
-                              label: widget.obtenerTexto != null
-                                  ? 'Código del editor'
-                                  : 'Código guardado',
-                              color: widget.obtenerTexto != null
-                                  ? Colors.orange
-                                  : const Color(0xFF16A34A),
+                            Tooltip(
+                              message: widget.obtenerTexto != null
+                                  ? 'Ejecuta el código actual en el editor sin persistir en BD'
+                                  : 'Ejecuta la versión guardada en la base de datos',
+                              child: _StatusBadge(
+                                label: widget.obtenerTexto != null
+                                    ? 'Borrador (Editor)'
+                                    : 'Guardado (BD)',
+                                color: widget.obtenerTexto != null
+                                    ? Colors.orange
+                                    : const Color(0xFF16A34A),
+                                icon: widget.obtenerTexto != null
+                                    ? Icons.edit_note_rounded
+                                    : Icons.cloud_done_rounded,
+                              ),
                             ),
                           ],
                         ),
@@ -1230,81 +1284,127 @@ class _EjecutarProcedimientoModalState
           decoration: BoxDecoration(
             border: Border(top: BorderSide(color: borderColor)),
           ),
-          child: SizedBox(
-            width: double.infinity,
-            height: 34,
-            child: _ejecutando
-                ? Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_ejecutando) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
                     children: [
-                      Expanded(
-                        child: FilledButton.icon(
-                          onPressed: null,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: _accent.withValues(alpha: 0.6),
-                            foregroundColor: Colors.white,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                          ),
-                          icon: const SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.6,
-                              color: Colors.white,
-                            ),
-                          ),
-                          label: const Text(
-                            'Ejecutando…',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: const BoxDecoration(
+                          color: _accent,
+                          shape: BoxShape.circle,
                         ),
                       ),
                       const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: _cancelar,
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.redAccent,
-                          side: BorderSide(
-                            color: Colors.redAccent.withValues(alpha: 0.8),
+                      Expanded(
+                        child: Text(
+                          _etapaActual,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: isDark ? Colors.white70 : Colors.black87,
                           ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        '${(_elapsedMs / 1000).toStringAsFixed(1)}s',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'Consolas',
+                          fontWeight: FontWeight.w700,
+                          color: _accent,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              SizedBox(
+                width: double.infinity,
+                height: 34,
+                child: _ejecutando
+                    ? Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: null,
+                              style: FilledButton.styleFrom(
+                                backgroundColor: _accent.withValues(alpha: 0.6),
+                                foregroundColor: Colors.white,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                              ),
+                              icon: const SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.6,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              label: Text(
+                                'Ejecutando (${(_elapsedMs / 1000).toStringAsFixed(1)}s)…',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: _cancelar,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.redAccent,
+                              side: BorderSide(
+                                color: Colors.redAccent.withValues(alpha: 0.8),
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                            ),
+                            icon: const Icon(Icons.stop_rounded, size: 16),
+                            label: const Text(
+                              'Cancelar',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    : FilledButton.icon(
+                        onPressed: () => unawaited(_ejecutar()),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _accent,
+                          foregroundColor: Colors.white,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(6),
                           ),
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
                         ),
-                        icon: const Icon(Icons.stop_rounded, size: 16),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 17),
                         label: const Text(
-                          'Cancelar',
+                          'Ejecutar (Ctrl+Enter)',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
-                    ],
-                  )
-                : FilledButton.icon(
-                    onPressed: () => unawaited(_ejecutar()),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: _accent,
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                    ),
-                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
-                    label: const Text(
-                      'Ejecutar (Ctrl+Enter)',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
+              ),
+            ],
           ),
         ),
       ],
@@ -1372,60 +1472,143 @@ class _EjecutarProcedimientoModalState
   }
 
   Widget _buildResumen(EjecucionResultado res, bool isDark, Color borderColor) {
+    final statusColor = res.tieneError ? Colors.redAccent : _accent;
+    final cardBg = res.tieneError
+        ? Colors.redAccent.withValues(alpha: isDark ? 0.12 : 0.06)
+        : _accent.withValues(alpha: isDark ? 0.12 : 0.06);
+
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+      margin: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
       decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: borderColor)),
+        color: cardBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: statusColor.withValues(alpha: 0.35)),
       ),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _StatusBadge(
-            label: res.tieneError ? 'Error Oracle' : 'OK',
-            color: res.tieneError ? Colors.redAccent : _accent,
+          Row(
+            children: [
+              Icon(
+                res.tieneError
+                    ? Icons.error_rounded
+                    : Icons.check_circle_rounded,
+                size: 18,
+                color: statusColor,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                res.tieneError
+                    ? 'Ejecución con error Oracle'
+                    : 'Ejecución exitosa',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: statusColor,
+                ),
+              ),
+              const Spacer(),
+              if (res.duracionMs != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: (isDark ? Colors.black26 : Colors.white70),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: (isDark ? Colors.white12 : Colors.black12),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.timer_outlined,
+                        size: 12,
+                        color: isDark ? Colors.white70 : Colors.black54,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        _formatearTiempoMsYSeg(res.duracionMs!),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'Consolas',
+                          fontWeight: FontWeight.w600,
+                          color: isDark ? Colors.white : Colors.black87,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
           ),
-          // Lo confirma el backend: sirve para detectar que se ejecutó el
-          // texto del editor y no el guardado en la base.
-          if (res.borrador)
-            const _StatusBadge(label: 'Borrador', color: Colors.orange),
-          if (res.duracionMs != null)
-            _StatusBadge(
-              label: _formatearTiempoMsYSeg(res.duracionMs!),
-              color: const Color(0xFF0078D4),
-            ),
-          if (res.rollback)
-            const _StatusBadge(label: 'Rollback', color: Colors.orange),
-          if (res.commitDetectado)
-            const _StatusBadge(
-              label: 'COMMIT detectado',
-              color: Colors.deepOrange,
-            ),
-          if (res.orquestador != null && res.orquestador!.isNotEmpty)
-            _StatusBadge(
-              label: res.orquestador!,
-              color: const Color(0xFF8E44AD),
-            ),
-          if (res.inConfiguracion != null && res.inConfiguracion!.isNotEmpty)
-            _StatusBadge(
-              label: 'Config ${res.inConfiguracion}',
-              color: const Color(0xFF607D8B),
-            ),
-          // Estado del procedimiento en la base: un '0' avisa que la regla
-          // está inactiva aunque la ejecución haya salido bien.
-          if (res.stProcedimiento != null && res.stProcedimiento!.isNotEmpty)
-            _StatusBadge(
-              label: res.stProcedimiento == '1' ? 'Activo' : 'Inactivo',
-              color: res.stProcedimiento == '1'
-                  ? const Color(0xFF16A34A)
-                  : Colors.redAccent,
-            ),
-          if (res.variablesDeclaradas.isNotEmpty)
-            _StatusBadge(
-              label: '${res.variablesDeclaradas.length} declaradas',
-              color: const Color(0xFF2E9E6B),
-            ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (res.borrador)
+                const _StatusBadge(
+                  label: 'Borrador',
+                  color: Colors.orange,
+                  icon: Icons.edit_note_rounded,
+                )
+              else
+                const _StatusBadge(
+                  label: 'Guardado',
+                  color: Color(0xFF16A34A),
+                  icon: Icons.cloud_done_rounded,
+                ),
+              if (res.rollback)
+                const _StatusBadge(
+                  label: 'Rollback seguro',
+                  color: Colors.orange,
+                  icon: Icons.undo_rounded,
+                ),
+              if (res.commitDetectado)
+                const _StatusBadge(
+                  label: 'COMMIT detectado',
+                  color: Colors.deepOrange,
+                  icon: Icons.warning_amber_rounded,
+                ),
+              if (res.orquestador != null && res.orquestador!.isNotEmpty)
+                _StatusBadge(
+                  label: res.orquestador!,
+                  color: const Color(0xFF8E44AD),
+                  icon: Icons.account_tree_outlined,
+                ),
+              if (res.inConfiguracion != null &&
+                  res.inConfiguracion!.isNotEmpty)
+                _StatusBadge(
+                  label: 'Config ${res.inConfiguracion}',
+                  color: const Color(0xFF607D8B),
+                  icon: Icons.tune_rounded,
+                ),
+              if (res.stProcedimiento != null &&
+                  res.stProcedimiento!.isNotEmpty)
+                _StatusBadge(
+                  label: res.stProcedimiento == '1'
+                      ? 'Activo en BD'
+                      : 'Inactivo en BD',
+                  color: res.stProcedimiento == '1'
+                      ? const Color(0xFF16A34A)
+                      : Colors.redAccent,
+                  icon: res.stProcedimiento == '1'
+                      ? Icons.check_rounded
+                      : Icons.block_rounded,
+                ),
+              if (res.variablesDeclaradas.isNotEmpty)
+                _StatusBadge(
+                  label: '${res.variablesDeclaradas.length} declaradas',
+                  color: const Color(0xFF2E9E6B),
+                  icon: Icons.code_rounded,
+                ),
+            ],
+          ),
         ],
       ),
     );
@@ -1531,15 +1714,124 @@ class _EjecutarProcedimientoModalState
       return _buildHttpTrace(res, isDark);
     }
     if (res == null) {
-      return _EmptyState(
-        icon: Icons.play_circle_outline_rounded,
-        message: _ejecutando
-            ? 'Ejecutando el procedimiento…'
-            : 'Completá el contexto y ejecutá el procedimiento\n'
-                  'para ver salidas, traza y errores de Oracle.\n'
-                  'O podés abrir la pestaña HTTP para previsualizar el request.',
-        isDark: isDark,
-      );
+      return _ejecutando
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: CircularProgressIndicator(strokeWidth: 2.4),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      _etapaActual,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Tiempo transcurrido: ${(_elapsedMs / 1000).toStringAsFixed(1)}s',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'Consolas',
+                        color: isDark ? Colors.white38 : Colors.black45,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 20,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 52,
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: _accent.withValues(alpha: 0.1),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: _accent.withValues(alpha: 0.25),
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.play_arrow_rounded,
+                        size: 30,
+                        color: _accent,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Listo para ejecutar',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 380),
+                      child: Text(
+                        'Ajustá los parámetros del contexto a la izquierda y presioná Ejecutar (o Ctrl+Enter) para probar la regla sin afectar la base (Rollback automático).',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.45,
+                          color: isDark ? Colors.white54 : Colors.black54,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        ActionChip(
+                          avatar: const Icon(
+                            Icons.flash_on_rounded,
+                            size: 14,
+                            color: _accent,
+                          ),
+                          label: const Text(
+                            'Ejecutar (Ctrl+Enter)',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                          onPressed: () => unawaited(_ejecutar()),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(
+                            Icons.http_rounded,
+                            size: 14,
+                            color: Color(0xFF0284C7),
+                          ),
+                          label: const Text(
+                            'Previsualizar HTTP',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                          onPressed: () => setState(() => _tab = 5),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
     }
     return switch (_tab) {
       0 => _buildSalidas(res, isDark),
@@ -1706,23 +1998,94 @@ class _EjecutarProcedimientoModalState
       );
     }
 
-    // El backend devuelve `variable → valor resuelto`; las respuestas viejas
-    // sólo traían los nombres y el valor queda en `null` (se muestra NULL).
     final borderColor = isDark
         ? const Color(0xFF2F2F2F)
         : const Color(0xFFEDF0F5);
+    final cardBg = isDark ? const Color(0xFF1E1E1E) : const Color(0xFFFAFAFA);
     final entries = res.variablesDinamicasUsadas.entries.toList()
       ..sort((a, b) => a.key.compareTo(b.key));
 
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      itemCount: entries.length,
-      separatorBuilder: (_, _) => Divider(height: 1, color: borderColor),
-      itemBuilder: (_, i) => _FilaValor(
-        campo: entries[i].key,
-        valor: entries[i].value,
-        isDark: isDark,
-      ),
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        _SeccionLabel(
+          label: 'Variables dinámicas resueltas (${entries.length})',
+          isDark: isDark,
+        ),
+        const SizedBox(height: 8),
+        for (final e in entries) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: cardBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: borderColor),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.withValues(alpha: isDark ? 0.2 : 0.12),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: Colors.orange.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Text(
+                    e.key,
+                    style: const TextStyle(
+                      fontFamily: 'Consolas',
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.orange,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                const Icon(
+                  Icons.arrow_forward_rounded,
+                  size: 14,
+                  color: Colors.grey,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: SelectableText(
+                    e.value?.toString() ?? 'NULL',
+                    style: TextStyle(
+                      fontFamily: 'Consolas',
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: e.value == null
+                          ? Colors.grey
+                          : (isDark ? Colors.white : Colors.black87),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.content_copy_rounded, size: 14),
+                  tooltip: 'Copiar valor',
+                  onPressed: () {
+                    Clipboard.setData(
+                      ClipboardData(text: e.value?.toString() ?? 'NULL'),
+                    );
+                    AppToast.info('Valor copiado');
+                  },
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 26,
+                    minHeight: 26,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
     );
   }
 

@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/deploy_ticket.dart';
 import '../models/reverse_sql_config.dart';
 import '../models/sql_execution.dart';
 import 'backup_service.dart';
+import 'deploy_script_config_service.dart';
 import 'excel_exporter_service.dart';
 import 'schema_service.dart';
 import 'sirweb_service.dart';
@@ -44,8 +46,8 @@ class DeployExportProgress {
 
 /// Servicio que orquesta la extracción y exportación completa de un ticket de pase a producción:
 /// 1. Extrae desde la BD origen del ticket (ej. 'DESA'):
-///    - Reglas de negocio (RN): Consulta SIR.PROCEDIMIENTODINAMICO, genera MERGE y nombra:
-///      `{posicion:00}-{usuario}-{nombreReglaLimpio}-{yyyymmdd}-V{version}.sql`
+///    - Reglas de negocio (RN): Consulta SIR.PROCEDIMIENTODINAMICO, genera MERGE en bloque PL/SQL y nombra:
+///      `block-{usuario}-{nombreReglaLimpio}-{yyyymmdd}-V{version}.sql`
 ///    - Procedimientos, funciones, triggers, types: `{DUENO}.{NOMBRE}.sql`
 ///    - Paquetes: `{PAQUETE}.sql` (especificación y cuerpo juntos separados por /)
 ///    - Bloques lógicos (BLK): `block-{usuario}-{nombre}{ddmmyyyy}-{yyyymmdd}-V{version}.sql` (envueltos en BEGIN..END; /)
@@ -59,19 +61,96 @@ class DeployTicketExporterService {
   final SchemaService schemaService;
   final SqlExecutorService sqlExecutorService;
   final ExcelExporterService excelExporter;
+  final DeployScriptConfigService configService;
 
   DeployTicketExporterService({
     SirwebService? sirwebService,
     SchemaService? schemaService,
     SqlExecutorService? sqlExecutorService,
     ExcelExporterService? excelExporter,
+    DeployScriptConfigService? configService,
   }) : sirwebService = sirwebService ?? SirwebService(),
        schemaService = schemaService ?? SchemaService.instance,
        sqlExecutorService = sqlExecutorService ?? SqlExecutorService(),
-       excelExporter = excelExporter ?? ExcelExporterService.instance;
+       excelExporter = excelExporter ?? ExcelExporterService.instance,
+       configService = configService ?? DeployScriptConfigService.instance;
 
   static final DeployTicketExporterService instance =
       DeployTicketExporterService();
+
+  static const String lastExportRootDirPrefKey =
+      'deploy_ticket_last_export_root_dir';
+
+  static String ticketExportRootDirPrefKey(String ticketId) =>
+      'deploy_ticket_export_root_dir_$ticketId';
+
+  /// Guarda la ruta del directorio raíz destino en [SharedPreferences]
+  /// tanto a nivel global como asociada al [ticketId] si se proporciona.
+  static Future<void> saveExportRootDir(
+    String rootDir, {
+    String? ticketId,
+  }) async {
+    final trimmed = rootDir.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(lastExportRootDirPrefKey, trimmed);
+      if (ticketId != null && ticketId.trim().isNotEmpty) {
+        await prefs.setString(
+          ticketExportRootDirPrefKey(ticketId.trim()),
+          trimmed,
+        );
+      }
+    } catch (_) {}
+  }
+
+  /// Obtiene la ruta del directorio raíz destino guardada para [ticket]
+  /// (priorizando la preferencia del ticket, luego `ticket.rutaDirectorioLocal`,
+  /// y opcionalmente la última ruta global en [SharedPreferences]).
+  static Future<String?> getExportRootDir({
+    DeployTicket? ticket,
+    bool includeGlobalFallback = true,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final id = ticket?.id.trim();
+      if (id != null && id.isNotEmpty) {
+        final byTicket = prefs.getString(ticketExportRootDirPrefKey(id));
+        if (byTicket != null && byTicket.trim().isNotEmpty) {
+          return byTicket.trim();
+        }
+      }
+      final localDir = ticket?.rutaDirectorioLocal?.trim();
+      if (localDir != null && localDir.isNotEmpty) {
+        return localDir;
+      }
+      if (includeGlobalFallback) {
+        final globalDir = prefs.getString(lastExportRootDirPrefKey);
+        if (globalDir != null && globalDir.trim().isNotEmpty) {
+          return globalDir.trim();
+        }
+      }
+    } catch (_) {
+      final localDir = ticket?.rutaDirectorioLocal?.trim();
+      if (localDir != null && localDir.isNotEmpty) {
+        return localDir;
+      }
+    }
+    return null;
+  }
+
+  static const List<String> _excelHeaders = [
+    'NM_SCRIPT',
+    'FE_ACTU',
+    'FE_PASE',
+    'CD_USUARIO_AUTORIZADOR',
+    'CD_USUARIO_PASE',
+    'VERSION',
+    'Tipo Solicitud',
+    'Solicitud',
+    'HR_EJECUCION',
+    'NU_APROBACION_AZURE_DEVOP',
+  ];
 
   /// Limpia un nombre de regla de negocio para que contenga únicamente letras,
   /// eliminando guiones, guiones bajos, espacios y números.
@@ -124,6 +203,7 @@ class DeployTicketExporterService {
     required String targetDirectoryPath,
     void Function(DeployExportProgress progress)? onProgress,
   }) async {
+    await configService.ensureLoaded();
     final baseDir = Directory(targetDirectoryPath);
     if (!await baseDir.exists()) {
       await baseDir.create(recursive: true);
@@ -133,7 +213,11 @@ class DeployTicketExporterService {
     final fechaYmd = formatDateYmd(now);
     final fechaDdmmyyyy = formatDateDdmmyyyy(now);
     final timestamp = formatTimestamp(now);
-    final horaActualStr = now.hour.toString().padLeft(2, '0');
+    final hrEjecucionRaw = ticket.hrEjecucion?.trim();
+    final hrEjecucionValue =
+        (hrEjecucionRaw != null && hrEjecucionRaw.isNotEmpty)
+        ? hrEjecucionRaw
+        : null;
 
     // Nomenclatura de carpeta: PaseScriptAmbiente{yyyymmdd}_{numeroSolicitud} (ej. PaseScriptAmbiente20261026_1305).
     // Si no tiene número de solicitud, se mantiene PaseScriptAmbiente{yyyymmdd}.
@@ -213,7 +297,11 @@ class DeployTicketExporterService {
     }) async {
       final filePath = '${targetDir.path}${Platform.pathSeparator}$fileName';
       final file = File(filePath);
-      final finalContent = _sanitizarDdl(content);
+      final sanitized = _sanitizarDdl(content);
+      final finalContent = configService.applyConfigForCategory(
+        categoria,
+        sanitized,
+      );
       await file.writeAsString(finalContent, encoding: utf8);
       final bytes = await file.length();
 
@@ -238,14 +326,14 @@ class DeployTicketExporterService {
         ticket.version,
         capitalize(ticket.tipoSolicitud),
         ticket.numeroSolicitud,
-        horaActualStr,
+        hrEjecucionValue, // HR_EJECUCION
         ticket.url?.trim().isNotEmpty == true ? ticket.url!.trim() : null,
       ]);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 1. Reglas de Negocio (RN) -> Merge DML
-    // Nomenclatura: {posicion:00}-{usuario}-{nombreReglaLimpio}-{yyyymmdd}-V{version}.sql
+    // 1. Reglas de Negocio (RN) -> Bloque lógico con Merge DML
+    // Nomenclatura: block-{usuario}-{nombreReglaLimpio}-{yyyymmdd}-V{version}.sql
     // ─────────────────────────────────────────────────────────────────────────
     for (final rn in ticket.reglasNegocio) {
       if (rn.trim().isEmpty) continue;
@@ -274,10 +362,8 @@ class DeployTicketExporterService {
       }
 
       final cleanName = sanitizeRuleName(rnName);
-      final posStr = posicion.toString().padLeft(2, '0');
       final fileName =
-          '$posStr-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
-      posicion++;
+          'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
 
       await registrarScript(
         fileName: fileName,
@@ -608,12 +694,16 @@ class DeployTicketExporterService {
     final auditFilePath =
         '${targetDir.path}${Platform.pathSeparator}$auditFileName';
 
-    final auditSql = _buildPaseAmbienteScriptSql(
+    final rawAuditSql = _buildPaseAmbienteScriptSql(
       ticket: ticket,
       scriptsGenerados: excelRows.map((r) => r[0] as String).toList(),
       now: now,
       usuarioPase: usuarioMayus,
       usuarioAutoriza: autorizaMayus,
+    );
+    final auditSql = configService.applyConfigForCategory(
+      'SCRIPT_AUDITORIA',
+      rawAuditSql,
     );
 
     final auditFile = File(auditFilePath);
@@ -642,6 +732,7 @@ class DeployTicketExporterService {
     required String targetDirectoryPath,
     void Function(DeployExportProgress progress)? onProgress,
   }) async {
+    await configService.ensureLoaded();
     final targetDir = Directory(targetDirectoryPath);
     if (!await targetDir.exists()) {
       await targetDir.create(recursive: true);
@@ -701,7 +792,11 @@ class DeployTicketExporterService {
     }) async {
       final filePath = '${targetDir.path}${Platform.pathSeparator}$fileName';
       final file = File(filePath);
-      final finalContent = _sanitizarDdl(content);
+      final sanitized = _sanitizarDdl(content);
+      final finalContent = configService.applyConfigForCategory(
+        categoria,
+        sanitized,
+      );
       await file.writeAsString(finalContent, encoding: utf8);
       final bytes = await file.length();
 
@@ -740,16 +835,14 @@ class DeployTicketExporterService {
         );
       }
 
-      final posStr = posicion.toString().padLeft(2, '0');
       final cleanName = sanitizeRuleName(rnName);
       final fileName =
-          '$posStr-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
+          'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
       await registrarScript(
         fileName: fileName,
         content: scriptMerge,
         categoria: 'RN',
       );
-      posicion++;
     }
 
     // 2. Paquetes (PCK)
@@ -957,6 +1050,111 @@ class DeployTicketExporterService {
     return exportedFiles;
   }
 
+  /// Genera los archivos de publicación (`pase_archivo_{timestamp}.xlsx` y
+  /// `pase_script_{timestamp}.sql`) dentro de [publishDirectoryPath] a partir
+  /// de los scripts ya generados en [exportedScripts].
+  ///
+  /// Si [publishDirectoryPath] no existe, se crea. Los archivos generados se
+  /// acumulan con marca de tiempo sin eliminar los de ejecuciones anteriores.
+  Future<List<ExportedDeployFile>> generarPublishHotfix({
+    required DeployTicket ticket,
+    required List<ExportedDeployFile> exportedScripts,
+    required String publishDirectoryPath,
+  }) async {
+    await configService.ensureLoaded();
+    final publishDir = Directory(publishDirectoryPath);
+    if (!await publishDir.exists()) {
+      await publishDir.create(recursive: true);
+    }
+
+    final now = DateTime.now();
+    final timestamp = formatTimestamp(now);
+    final hrEjecucionRaw = ticket.hrEjecucion?.trim();
+    final hrEjecucionValue =
+        (hrEjecucionRaw != null && hrEjecucionRaw.isNotEmpty)
+        ? hrEjecucionRaw
+        : null;
+
+    final usuario = ticket.usuarioActualiza?.trim().isNotEmpty == true
+        ? ticket.usuarioActualiza!.trim().toLowerCase()
+        : (ticket.usuarioCrea.trim().isNotEmpty
+              ? ticket.usuarioCrea.trim().toLowerCase()
+              : 'usuario');
+    final usuarioMayus = usuario.toUpperCase();
+    final autorizaMayus = ticket.autoriza.trim().toUpperCase();
+
+    final scriptFiles = exportedScripts
+        .where(
+          (f) => f.categoria != 'EXCEL' && f.categoria != 'SCRIPT_AUDITORIA',
+        )
+        .toList();
+
+    final excelRows = scriptFiles
+        .map<List<dynamic>>(
+          (s) => [
+            s.nombreArchivo,
+            null, // FE_ACTU
+            formatDateDdMmYyyy(now), // FE_PASE
+            autorizaMayus,
+            usuarioMayus,
+            ticket.version,
+            capitalize(ticket.tipoSolicitud),
+            ticket.numeroSolicitud,
+            hrEjecucionValue,
+            ticket.url?.trim().isNotEmpty == true ? ticket.url!.trim() : null,
+          ],
+        )
+        .toList();
+
+    final result = <ExportedDeployFile>[];
+
+    // 1. Archivo Excel .xlsx
+    final excelFileName = 'pase_archivo_$timestamp.xlsx';
+    final excelFilePath =
+        '${publishDir.path}${Platform.pathSeparator}$excelFileName';
+    final excelBytes = excelExporter.generateXlsx(
+      sheetName: 'Pase Git',
+      headers: _excelHeaders,
+      rows: excelRows,
+    );
+    await File(excelFilePath).writeAsBytes(excelBytes);
+    result.add(
+      ExportedDeployFile(
+        nombreArchivo: excelFileName,
+        rutaCompleta: excelFilePath,
+        categoria: 'EXCEL',
+        byteSize: excelBytes.length,
+      ),
+    );
+
+    // 2. Script SQL de auditoría PASEAMBIENTESCRIPT
+    final auditFileName = 'pase_script_$timestamp.sql';
+    final auditFilePath =
+        '${publishDir.path}${Platform.pathSeparator}$auditFileName';
+    final rawAuditSql = _buildPaseAmbienteScriptSql(
+      ticket: ticket,
+      scriptsGenerados: scriptFiles.map((s) => s.nombreArchivo).toList(),
+      now: now,
+      usuarioPase: usuarioMayus,
+      usuarioAutoriza: autorizaMayus,
+    );
+    final auditSql = configService.applyConfigForCategory(
+      'SCRIPT_AUDITORIA',
+      rawAuditSql,
+    );
+    await File(auditFilePath).writeAsString(auditSql, encoding: utf8);
+    result.add(
+      ExportedDeployFile(
+        nombreArchivo: auditFileName,
+        rutaCompleta: auditFilePath,
+        categoria: 'SCRIPT_AUDITORIA',
+        byteSize: auditSql.length,
+      ),
+    );
+
+    return result;
+  }
+
   /// Crea la estructura de directorio local y genera los archivos base del ticket:
   /// - `index.txt` con la configuración completa generada por [DeployTicket.toIndexTxt]
   /// - Archivos SQL con el contenido guardado en los scripts del ticket (`sql`, `reverseSql`, `bloqueLogico`)
@@ -974,6 +1172,7 @@ class DeployTicketExporterService {
     required String folderName,
     void Function(String message)? onProgress,
   }) async {
+    await configService.ensureLoaded();
     final cleanFolder = folderName.trim().replaceAll(
       RegExp(r'[\\/:*?"<>|]+'),
       '',
@@ -1003,7 +1202,12 @@ class DeployTicketExporterService {
       if (safeName.isEmpty) return;
       final filePath = '${targetDir.path}${Platform.pathSeparator}$safeName';
       final file = File(filePath);
-      final finalContenido = _sanitizarDdl(contenido);
+      final sanitized = _sanitizarDdl(contenido);
+      final isSqlFile =
+          categoria != 'INDEX' && safeName.toLowerCase().endsWith('.sql');
+      final finalContenido = isSqlFile
+          ? configService.applyConfigForCategory(categoria, sanitized)
+          : sanitized;
       await file.writeAsString(finalContenido, encoding: utf8);
       final byteSize = await file.length();
       exportedFiles.add(
@@ -2036,6 +2240,10 @@ END;
     final fechaPaseStr =
         '${formatDateYmd(now).substring(0, 4)}-${formatDateYmd(now).substring(4, 6)}-${formatDateYmd(now).substring(6, 8)} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
     final url = ticket.url?.trim().isNotEmpty == true ? ticket.url!.trim() : '';
+    final hrRaw = ticket.hrEjecucion?.trim();
+    final hrEjecucionSql = (hrRaw != null && hrRaw.isNotEmpty)
+        ? "'${hrRaw.replaceAll("'", "''")}'"
+        : 'NULL';
 
     buffer.writeln(
       '-- =============================================================================',
@@ -2052,7 +2260,7 @@ END;
       final safeUrl = url.replaceAll("'", "''");
       buffer.writeln(
         "INSERT INTO PASEAMBIENTESCRIPT (Version,NM_SCRIPT,FE_ACTU,FE_PASE,CD_USUARIO_AUTORIZADOR,CD_USUARIO_PASE,ST_PASE,TP_SOLICITUD,NU_SOLICITUD,TX_ERROR,ID_PROCESO,HR_EJECUCION,NU_APROBACION_AZURE_DEVOP) "
-        "VALUES (${ticket.version},'$scriptName',NULL,TO_DATE('$fechaPaseStr','YYYY-MM-DD HH24:MI:SS'),'$usuarioAutoriza','$usuarioPase','1','${capitalize(ticket.tipoSolicitud)}','${ticket.numeroSolicitud}',NULL,NULL,NULL,'$safeUrl');",
+        "VALUES (${ticket.version},'$scriptName',NULL,TO_DATE('$fechaPaseStr','YYYY-MM-DD HH24:MI:SS'),'$usuarioAutoriza','$usuarioPase','1','${capitalize(ticket.tipoSolicitud)}','${ticket.numeroSolicitud}',NULL,NULL,$hrEjecucionSql,'$safeUrl');",
       );
     }
 

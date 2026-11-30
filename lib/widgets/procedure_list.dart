@@ -510,6 +510,13 @@ class _ProcedureListState extends State<ProcedureList>
                             widget.onOpenInNewTab!(proc);
                           }
                         : null,
+                    onStatusChanged: (ambiente, activo) {
+                      if (ambiente == procedimientosProvider.ambiente) {
+                        state.updateResult(
+                          proc.copyWith(stProcedimiento: activo ? '1' : '0'),
+                        );
+                      }
+                    },
                   );
                   return _animatedCard(card, index);
                 },
