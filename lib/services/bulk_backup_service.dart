@@ -66,8 +66,14 @@ abstract final class BulkBackupService {
   static String buildDynamicScript(
     Procedimiento procedure,
     String ambiente,
-    String cdUsuario,
-  ) => BackupService.buildDynamicScript(procedure, ambiente, cdUsuario);
+    String cdUsuario, {
+    DynamicScriptMode mode = DynamicScriptMode.merge,
+  }) => BackupService.buildDynamicScript(
+    procedure,
+    ambiente,
+    cdUsuario,
+    mode: mode,
+  );
 
   static String buildSchemaScript({
     required BulkBackupItem item,

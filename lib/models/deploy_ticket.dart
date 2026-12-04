@@ -73,6 +73,78 @@ class DeployTicketScript {
   String toString() => nombre;
 }
 
+/// Elemento del orden general de ejecución para los artefactos/scripts de un ticket.
+class DeployTicketOrderItem {
+  final String categoria;
+  final String nombre;
+  final int nuOrden;
+
+  const DeployTicketOrderItem({
+    required this.categoria,
+    required this.nombre,
+    required this.nuOrden,
+  });
+
+  /// Normaliza el nombre por categoría para empatar artefactos registrados en `index.txt`
+  /// (donde `SQL` y `BLK` omiten `.sql`/`.pls` y `RSQL` puede tener o no `.yaml`/`.yml`).
+  static String normalizeNameForIdentity(String categoria, String nombre) {
+    final cat = categoria.trim().toUpperCase();
+    var clean = nombre.trim().toLowerCase();
+    if (cat == 'SQL' || cat == 'BLK') {
+      clean = clean.replaceAll(
+        RegExp(r'\.(sql|pls)$', caseSensitive: false),
+        '',
+      );
+    } else if (cat == 'RSQL') {
+      clean = clean.replaceAll(
+        RegExp(r'\.(yaml|yml|sql)$', caseSensitive: false),
+        '',
+      );
+    }
+    return clean;
+  }
+
+  String get identityKey =>
+      '${categoria.trim().toUpperCase()}::${normalizeNameForIdentity(categoria, nombre)}';
+
+  DeployTicketOrderItem copyWith({
+    String? categoria,
+    String? nombre,
+    int? nuOrden,
+  }) {
+    return DeployTicketOrderItem(
+      categoria: categoria ?? this.categoria,
+      nombre: nombre ?? this.nombre,
+      nuOrden: nuOrden ?? this.nuOrden,
+    );
+  }
+
+  factory DeployTicketOrderItem.fromJson(dynamic json) {
+    if (json is Map<String, dynamic>) {
+      return DeployTicketOrderItem(
+        categoria: (json['categoria'] ?? '').toString().trim().toUpperCase(),
+        nombre: (json['nombre'] ?? '').toString().trim(),
+        nuOrden: json['nuOrden'] is int
+            ? json['nuOrden'] as int
+            : int.tryParse(
+                    (json['nuOrden'] ?? json['nu_orden'] ?? '0').toString(),
+                  ) ??
+                  0,
+      );
+    }
+    if (json is Map) {
+      return DeployTicketOrderItem.fromJson(Map<String, dynamic>.from(json));
+    }
+    return const DeployTicketOrderItem(categoria: '', nombre: '', nuOrden: 0);
+  }
+
+  Map<String, dynamic> toJson() => {
+    'categoria': categoria,
+    'nombre': nombre,
+    'nuOrden': nuOrden,
+  };
+}
+
 /// Modelo que representa un Ticket de Despliegue / Ficha de Pase Git
 /// para la gestión de pases de base de datos e integración con el archivo index.txt.
 class DeployTicket {
@@ -101,6 +173,7 @@ class DeployTicket {
   final List<String> objetos;
   final List<String> triggers;
   final List<DeployTicketScript> bloqueLogico;
+  final List<DeployTicketOrderItem> ordenEjecucion;
   final List<String> noteIds;
   final String? database;
   final String? databaseDestino;
@@ -128,6 +201,7 @@ class DeployTicket {
     this.objetos = const [],
     this.triggers = const [],
     this.bloqueLogico = const [],
+    this.ordenEjecucion = const [],
     this.noteIds = const [],
     this.database,
     this.databaseDestino,
@@ -164,6 +238,7 @@ class DeployTicket {
     List<DeployTicketScript>? reverseSql,
     List<String>? objetos,
     List<String>? triggers,
+    List<DeployTicketOrderItem>? ordenEjecucion,
     List<DeployTicketScript>? bloqueLogico,
     List<String>? noteIds,
     String? database,
@@ -191,6 +266,7 @@ class DeployTicket {
       reverseSql: reverseSql ?? this.reverseSql,
       objetos: objetos ?? this.objetos,
       triggers: triggers ?? this.triggers,
+      ordenEjecucion: ordenEjecucion ?? this.ordenEjecucion,
       bloqueLogico: bloqueLogico ?? this.bloqueLogico,
       noteIds: noteIds ?? this.noteIds,
       database: database ?? this.database,
@@ -248,6 +324,16 @@ class DeployTicket {
       return DateTime.tryParse(val);
     }
 
+    List<DeployTicketOrderItem> parseOrdenList(dynamic val) {
+      if (val == null || val is! List) return const [];
+      final parsed = val
+          .map((e) => DeployTicketOrderItem.fromJson(e))
+          .where((e) => e.categoria.isNotEmpty && e.nombre.isNotEmpty)
+          .toList();
+      parsed.sort((a, b) => a.nuOrden.compareTo(b.nuOrden));
+      return parsed;
+    }
+
     return DeployTicket(
       id: json['id']?.toString() ?? '',
       version: json['version'] is int
@@ -266,6 +352,9 @@ class DeployTicket {
       objetos: parseStringList(json['objetos']),
       triggers: parseStringList(json['triggers']),
       bloqueLogico: parseScriptList(json['bloqueLogico']),
+      ordenEjecucion: parseOrdenList(
+        json['ordenEjecucion'] ?? json['orden_ejecucion'],
+      ),
       noteIds: parseStringList(json['noteIds'] ?? json['note_ids']),
       database: json['database']?.toString(),
       databaseDestino: json['databaseDestino']?.toString(),
@@ -305,6 +394,9 @@ class DeployTicket {
       'objetos': joinOrNull(objetos),
       'triggers': joinOrNull(triggers),
       'bloqueLogico': scriptsOrNull(bloqueLogico),
+      'ordenEjecucion': ordenEjecucion.isEmpty
+          ? null
+          : resolvedExecutionOrder().map((e) => e.toJson()).toList(),
       'noteIds': joinOrNull(noteIds),
       'database': database?.trim().isEmpty ?? true ? null : database!.trim(),
       'databaseDestino': databaseDestino?.trim().isEmpty ?? true
@@ -362,8 +454,93 @@ class DeployTicket {
       'objetos': joinOrNull(objetos),
       'triggers': joinOrNull(triggers),
       'bloqueLogico': scriptsOrNull(bloqueLogico),
+      'ordenEjecucion': ordenEjecucion.isEmpty
+          ? null
+          : resolvedExecutionOrder().map((e) => e.toJson()).toList(),
       'noteIds': joinOrNull(noteIds),
     };
+  }
+
+  /// Devuelve todos los artefactos actuales del ticket en el orden unificado de
+  /// ejecución (`nuOrden` 1-based). Si [ordenEjecucion] contiene un orden previo,
+  /// lo respeta para los elementos existentes y anexa al final cualquier artefacto
+  /// nuevo que aún no estuviera en [ordenEjecucion].
+  List<DeployTicketOrderItem> resolvedExecutionOrder() {
+    final defaults = defaultExecutionOrder();
+    if (ordenEjecucion.isEmpty) return defaults;
+
+    final bucketsByKey = <String, List<DeployTicketOrderItem>>{};
+    for (final item in defaults) {
+      bucketsByKey.putIfAbsent(item.identityKey, () => []).add(item);
+    }
+
+    final resolved = <DeployTicketOrderItem>[];
+
+    final sortedSaved = List<DeployTicketOrderItem>.from(ordenEjecucion)
+      ..sort((a, b) => a.nuOrden.compareTo(b.nuOrden));
+
+    for (final saved in sortedSaved) {
+      final bucket = bucketsByKey[saved.identityKey];
+      if (bucket != null && bucket.isNotEmpty) {
+        final match = bucket.removeAt(0);
+        resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+      }
+    }
+
+    for (final item in defaults) {
+      final bucket = bucketsByKey[item.identityKey];
+      if (bucket != null && bucket.isNotEmpty) {
+        final remaining = bucket.removeAt(0);
+        resolved.add(remaining.copyWith(nuOrden: resolved.length + 1));
+      }
+    }
+
+    return resolved;
+  }
+
+  /// Orden por defecto basado en la secuencia estándar por categoría:
+  /// RN -> SQL -> RSQL -> OBJ -> TRG -> FUN -> PROC -> PCK -> BLK.
+  List<DeployTicketOrderItem> defaultExecutionOrder() {
+    final items = <DeployTicketOrderItem>[];
+
+    void addSimple(String cat, List<String> list) {
+      for (final raw in list) {
+        final name = raw.trim();
+        if (name.isEmpty) continue;
+        items.add(
+          DeployTicketOrderItem(
+            categoria: cat,
+            nombre: name,
+            nuOrden: items.length + 1,
+          ),
+        );
+      }
+    }
+
+    void addScripts(String cat, List<DeployTicketScript> list) {
+      for (final s in list) {
+        final name = s.nombre.trim();
+        if (name.isEmpty) continue;
+        items.add(
+          DeployTicketOrderItem(
+            categoria: cat,
+            nombre: name,
+            nuOrden: items.length + 1,
+          ),
+        );
+      }
+    }
+
+    addSimple('RN', reglasNegocio);
+    addScripts('SQL', sql);
+    addScripts('RSQL', reverseSql);
+    addSimple('OBJ', objetos);
+    addSimple('TRG', triggers);
+    addSimple('FUN', funciones);
+    addSimple('PROC', procedimientos);
+    addSimple('PCK', paquetes);
+    addScripts('BLK', bloqueLogico);
+    return items;
   }
 
   /// Parsea el contenido textual de un archivo `index.txt` estándar.
@@ -388,6 +565,7 @@ class DeployTicket {
     final objetos = <String>[];
     final triggers = <String>[];
     final bloqueLogico = <DeployTicketScript>[];
+    final ordenEjecucion = <DeployTicketOrderItem>[];
 
     final lines = content.split(RegExp(r'\r?\n'));
     for (final rawLine in lines) {
@@ -452,6 +630,23 @@ class DeployTicket {
         case 'BLK':
           _addScriptsCommaSeparated(bloqueLogico, val);
           break;
+        case 'ORDEN':
+          for (final entry in val.split(',')) {
+            final sep = entry.indexOf('|');
+            if (sep <= 0) continue;
+            final cat = entry.substring(0, sep).trim().toUpperCase();
+            final name = entry.substring(sep + 1).trim();
+            if (cat.isNotEmpty && name.isNotEmpty) {
+              ordenEjecucion.add(
+                DeployTicketOrderItem(
+                  categoria: cat,
+                  nombre: name,
+                  nuOrden: ordenEjecucion.length + 1,
+                ),
+              );
+            }
+          }
+          break;
       }
     }
 
@@ -470,6 +665,7 @@ class DeployTicket {
       objetos: objetos,
       triggers: triggers,
       bloqueLogico: bloqueLogico,
+      ordenEjecucion: ordenEjecucion,
       database: parsedDb,
       databaseDestino: parsedDbd,
       usuarioCrea: currentUser,
@@ -582,6 +778,20 @@ class DeployTicket {
           .toList();
       if (cleanBlkNames.isNotEmpty) {
         sb.writeln('BLK:${cleanBlkNames.join(',')}');
+      }
+    }
+    if (ordenEjecucion.isNotEmpty) {
+      final resolvedOrder = resolvedExecutionOrder();
+      if (resolvedOrder.isNotEmpty) {
+        String formatOrderItem(DeployTicketOrderItem item) {
+          final cat = item.categoria.trim().toUpperCase();
+          final cleanName = (cat == 'SQL' || cat == 'BLK')
+              ? cleanIndexScriptName(item.nombre.trim())
+              : item.nombre.trim();
+          return '$cat|$cleanName';
+        }
+
+        sb.writeln('ORDEN:${resolvedOrder.map(formatOrderItem).join(',')}');
       }
     }
 

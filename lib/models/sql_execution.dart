@@ -28,6 +28,7 @@ class SqlStatement {
     required this.endOffset,
     required this.startLine,
     required this.endLine,
+    this.startColumn = 1,
   });
 
   final String text;
@@ -36,6 +37,9 @@ class SqlStatement {
   final int endOffset;
   final int startLine;
   final int endLine;
+
+  /// Columna inicial (1-based) en la línea `startLine` del documento completo.
+  final int startColumn;
 }
 
 /// Columna devuelta por un SELECT.
@@ -200,15 +204,42 @@ class SqlDdlError {
 
     return SqlDdlError(
       line: parseNum(const ['line', 'LINE', 'Line']),
-      position: parseNum(const ['position', 'POSITION', 'Position', 'col', 'COL', 'column', 'COLUMN']),
-      text: parseString(const ['text', 'TEXT', 'Text', 'message', 'MESSAGE', 'Message', 'msg', 'MSG']),
-      attribute: parseString(const ['attribute', 'ATTRIBUTE', 'Attribute', 'severity', 'SEVERITY']) ?? 'ERROR',
+      position: parseNum(const [
+        'position',
+        'POSITION',
+        'Position',
+        'col',
+        'COL',
+        'column',
+        'COLUMN',
+      ]),
+      text: parseString(const [
+        'text',
+        'TEXT',
+        'Text',
+        'message',
+        'MESSAGE',
+        'Message',
+        'msg',
+        'MSG',
+      ]),
+      attribute:
+          parseString(const [
+            'attribute',
+            'ATTRIBUTE',
+            'Attribute',
+            'severity',
+            'SEVERITY',
+          ]) ??
+          'ERROR',
     );
   }
 
   @override
   String toString() {
-    final loc = line != null ? (position != null ? 'L$line:$position' : 'L$line') : null;
+    final loc = line != null
+        ? (position != null ? 'L$line:$position' : 'L$line')
+        : null;
     final parts = [?loc, ?attribute, ?text];
     return parts.join(' ');
   }
@@ -360,14 +391,15 @@ class SqlCommandColumn {
   final int? dataScale;
   final bool nullable;
 
-  factory SqlCommandColumn.fromJson(Map<String, dynamic> json) => SqlCommandColumn(
-    columnName: json['columnName']?.toString() ?? '',
-    dataType: json['dataType']?.toString() ?? '',
-    dataLength: (json['dataLength'] as num?)?.toInt(),
-    dataPrecision: (json['dataPrecision'] as num?)?.toInt(),
-    dataScale: (json['dataScale'] as num?)?.toInt(),
-    nullable: json['nullable'] as bool? ?? true,
-  );
+  factory SqlCommandColumn.fromJson(Map<String, dynamic> json) =>
+      SqlCommandColumn(
+        columnName: json['columnName']?.toString() ?? '',
+        dataType: json['dataType']?.toString() ?? '',
+        dataLength: (json['dataLength'] as num?)?.toInt(),
+        dataPrecision: (json['dataPrecision'] as num?)?.toInt(),
+        dataScale: (json['dataScale'] as num?)?.toInt(),
+        nullable: json['nullable'] as bool? ?? true,
+      );
 
   Map<String, dynamic> toJson() => {
     'columnName': columnName,
@@ -415,9 +447,7 @@ class SqlCommandResult {
   SqlQueryResult toSqlQueryResult() {
     if (columns.isEmpty) {
       return SqlQueryResult(
-        columns: const [
-          SqlColumn(name: 'SALIDA', dataType: 'VARCHAR2'),
-        ],
+        columns: const [SqlColumn(name: 'SALIDA', dataType: 'VARCHAR2')],
         rows: [
           [output],
         ],
@@ -564,6 +594,56 @@ class SqlExplainResult {
 /// Estado de una entrada del panel de Mensajes/Historial.
 enum SqlLogStatus { running, success, warning, error }
 
+/// Ubicación resuelta de un error en el documento del editor SQL (1-based).
+class SqlResolvedError {
+  const SqlResolvedError({
+    required this.line,
+    required this.column,
+    required this.message,
+  });
+
+  /// Número de línea en el editor (1-based).
+  final int line;
+
+  /// Número de columna en el editor (1-based).
+  final int column;
+
+  /// Mensaje descriptivo del error.
+  final String message;
+}
+
+/// Excepción enriquecida lanzada por `SqlExecutorService` cuando el backend
+/// devuelve `success == false` o HTTP >= 400 al ejecutar una sentencia.
+///
+/// Preserva metadatos opcionales de ubicación (`line`, `column`, `errorOffset`,
+/// `errors`) si el backend los reporta, manteniendo `toString()` limpio.
+class SqlStatementExecutionException implements Exception {
+  const SqlStatementExecutionException(
+    this.message, {
+    this.line,
+    this.column,
+    this.errorOffset,
+    this.errors = const [],
+  });
+
+  final String message;
+
+  /// Línea relativa a la sentencia enviada (1-based) si fue provista.
+  final int? line;
+
+  /// Columna relativa a la sentencia enviada (1-based) si fue provista.
+  final int? column;
+
+  /// Offset de caracteres (0-based) dentro del SQL enviado si fue provisto.
+  final int? errorOffset;
+
+  /// Errores estructurados devueltos en la respuesta si existen.
+  final List<SqlDdlError> errors;
+
+  @override
+  String toString() => message;
+}
+
 /// Una entrada del panel de Mensajes o del Historial de ejecución.
 class SqlExecutionLogEntry {
   SqlExecutionLogEntry({
@@ -576,6 +656,8 @@ class SqlExecutionLogEntry {
     this.message,
     this.durationMs,
     this.rowsAffectedOrReturned,
+    this.errorLine,
+    this.errorCol,
   });
 
   final int id;
@@ -588,6 +670,12 @@ class SqlExecutionLogEntry {
   int? durationMs;
   int? rowsAffectedOrReturned;
 
+  /// Línea absoluta (1-based) en el editor donde ocurrió el error, si aplica.
+  int? errorLine;
+
+  /// Columna absoluta (1-based) en el editor donde ocurrió el error, si aplica.
+  int? errorCol;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'timestamp': timestamp.toIso8601String(),
@@ -598,6 +686,8 @@ class SqlExecutionLogEntry {
     'message': message,
     'durationMs': durationMs,
     'rowsAffectedOrReturned': rowsAffectedOrReturned,
+    if (errorLine != null) 'errorLine': errorLine,
+    if (errorCol != null) 'errorCol': errorCol,
   };
 
   factory SqlExecutionLogEntry.fromJson(Map<String, dynamic> json) {
@@ -619,6 +709,8 @@ class SqlExecutionLogEntry {
       message: json['message']?.toString(),
       durationMs: (json['durationMs'] as num?)?.toInt(),
       rowsAffectedOrReturned: (json['rowsAffectedOrReturned'] as num?)?.toInt(),
+      errorLine: (json['errorLine'] as num?)?.toInt(),
+      errorCol: (json['errorCol'] as num?)?.toInt(),
     );
   }
 }

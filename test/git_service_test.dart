@@ -85,6 +85,44 @@ void main() {
         expect(res2.message, contains('Personal Access Token'));
       },
     );
+
+    test(
+      'buildWebRepositoryUrl limpia credenciales, convierte SSH y agrega rama',
+      () {
+        expect(
+          GitService.buildWebRepositoryUrl(
+            remoteUrl:
+                'https://humanoseguros@dev.azure.com/humanoseguros/SirWeb/_git/SirwebDB',
+          ),
+          equals('https://dev.azure.com/humanoseguros/SirWeb/_git/SirwebDB'),
+        );
+        expect(
+          GitService.buildWebRepositoryUrl(
+            remoteUrl:
+                'https://humanoseguros@dev.azure.com/humanoseguros/SirWeb/_git/SirwebDB',
+            branchName: 'hf_55101_14042026',
+          ),
+          equals(
+            'https://dev.azure.com/humanoseguros/SirWeb/_git/SirwebDB?version=GBhf_55101_14042026',
+          ),
+        );
+        expect(
+          GitService.buildWebRepositoryUrl(
+            remoteUrl: 'git@ssh.dev.azure.com:v3/org/proj/repo',
+            branchName: 'main',
+          ),
+          equals('https://dev.azure.com/org/proj/_git/repo?version=GBmain'),
+        );
+        expect(
+          GitService.buildWebRepositoryUrl(
+            remoteUrl: 'git@github.com:org/repo.git',
+            branchName: 'hf_100',
+          ),
+          equals('https://github.com/org/repo/tree/hf_100'),
+        );
+        expect(GitService.buildWebRepositoryUrl(remoteUrl: '   '), isEmpty);
+      },
+    );
   });
 
   group('GitRepositoryConfigService', () {
@@ -119,6 +157,142 @@ void main() {
       expect(config.isConfigured, isFalse);
       expect(config.isPushReady, isFalse);
     });
+
+    test(
+      'persiste GitAuthType.system, gitUsername y saveAuthCredentials sin perder ruta local',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final service = GitRepositoryConfigService();
+
+        await service.saveConfig(
+          rutaRepositorio: 'https://dev.azure.com/org/proj/_git/repo',
+          rutaDirectorioLocal: 'C:\\Git\\SirwebRepo',
+          authType: GitAuthType.system,
+          gitUsername: 'eoliva',
+          personalAccessToken: '',
+        );
+
+        var config = await service.getConfig();
+        expect(config.authType, GitAuthType.system);
+        expect(config.gitUsername, 'eoliva');
+        expect(config.isPushReady, isTrue);
+
+        await service.saveAuthCredentials(
+          authType: GitAuthType.token,
+          gitUsername: 'eoliva_pat',
+          personalAccessToken: 'secret_pat_999',
+        );
+
+        config = await service.getConfig();
+        expect(config.rutaDirectorioLocal, 'C:\\Git\\SirwebRepo');
+        expect(config.authType, GitAuthType.token);
+        expect(config.gitUsername, 'eoliva_pat');
+        expect(config.personalAccessToken, 'secret_pat_999');
+      },
+    );
+
+    test(
+      'resolveEffectiveLocalRepo ignora carpeta de archivos del ticket sin .git y prioriza ruta Git global u override por ticket',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final service = GitRepositoryConfigService();
+
+        final exportFolder = await Directory.systemTemp.createTemp(
+          'ticket_export_files_',
+        );
+        final globalGitRepo = await Directory.systemTemp.createTemp(
+          'global_git_clone_',
+        );
+        final customTicketGitRepo = await Directory.systemTemp.createTemp(
+          'ticket_git_clone_',
+        );
+
+        try {
+          await Directory('${globalGitRepo.path}/.git').create();
+          await Directory('${customTicketGitRepo.path}/.git').create();
+
+          await service.saveConfig(
+            rutaRepositorio: 'https://dev.azure.com/org/proj/_git/repo',
+            rutaDirectorioLocal: globalGitRepo.path,
+            authType: GitAuthType.system,
+            personalAccessToken: '',
+          );
+
+          // Ticket cuya rutaDirectorioLocal apunta a carpeta de archivos (sin .git)
+          final ticket = DeployTicket(
+            id: 'tkt-101',
+            numeroSolicitud: '101',
+            tipoSolicitud: 'Hotfix',
+            rutaDirectorioLocal: exportFolder.path,
+          );
+
+          // 1) Sin override por ticket -> debe tomar globalGitRepo y NO exportFolder
+          var resolved = await service.resolveEffectiveLocalRepo(ticket);
+          expect(resolved.path, equals(globalGitRepo.path));
+          expect(resolved.isTicketOverride, isFalse);
+
+          // 2) Con override por ticket -> debe tomar customTicketGitRepo sin tocar ticket.rutaDirectorioLocal
+          await service.saveTicketLocalRepoOverride(
+            'tkt-101',
+            customTicketGitRepo.path,
+          );
+          resolved = await service.resolveEffectiveLocalRepo(ticket);
+          expect(resolved.path, equals(customTicketGitRepo.path));
+          expect(resolved.isTicketOverride, isTrue);
+          expect(ticket.rutaDirectorioLocal, equals(exportFolder.path));
+
+          // 3) Al limpiar override -> regresa a globalGitRepo
+          await service.clearTicketLocalRepoOverride('tkt-101');
+          resolved = await service.resolveEffectiveLocalRepo(ticket);
+          expect(resolved.path, equals(globalGitRepo.path));
+          expect(resolved.isTicketOverride, isFalse);
+        } finally {
+          if (await exportFolder.exists()) {
+            await exportFolder.delete(recursive: true);
+          }
+          if (await globalGitRepo.exists()) {
+            await globalGitRepo.delete(recursive: true);
+          }
+          if (await customTicketGitRepo.exists()) {
+            await customTicketGitRepo.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'isAuthenticationError detecta mensajes comunes de fallo de credenciales Git',
+      () {
+        expect(
+          GitService.isAuthenticationError(
+            'fatal: Authentication failed for \'https://dev.azure.com/...\'',
+          ),
+          isTrue,
+        );
+        expect(
+          GitService.isAuthenticationError(
+            'fatal: could not read Username for \'https://github.com\': terminal prompts disabled',
+          ),
+          isTrue,
+        );
+        expect(
+          GitService.isAuthenticationError(
+            'TF400813: The user is not authorized to access this resource.',
+          ),
+          isTrue,
+        );
+        expect(
+          GitService.isAuthenticationError(
+            'git@github.com: Permission denied (publickey).',
+          ),
+          isTrue,
+        );
+        expect(
+          GitService.isAuthenticationError('Everything up-to-date'),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('DeployTicketExporterService - exportarScriptsHotfix', () {
@@ -164,6 +338,108 @@ void main() {
           for (final item in exported) {
             expect(File(item.rutaCompleta).existsSync(), isTrue);
           }
+        } finally {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'exportarScriptsHotfix limpia extensiones .yml, .yaml y .sql en RSQL, SQL y BLK (con y sin split_file)',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'hotfix_rsql_ext_test_',
+        );
+
+        try {
+          final now = DateTime.now();
+          final fechaDdmmyyyy = DeployTicketExporterService.formatDateDdmmyyyy(
+            now,
+          );
+          final fechaYmd = DeployTicketExporterService.formatDateYmd(now);
+
+          const splitYaml = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_A
+      split_file: true
+    - dml: insert
+      name: TABLA_B
+      split_file: true
+''';
+
+          final ticket = DeployTicket(
+            numeroSolicitud: '10025',
+            tipoSolicitud: 'Hotfix',
+            version: 1,
+            usuarioCrea: 'EOLIVA',
+            sql: const [
+              DeployTicketScript(
+                nombre: 'migracion inicial.SQL',
+                contenido: 'SELECT 1 FROM DUAL;',
+              ),
+            ],
+            reverseSql: const [
+              DeployTicketScript(nombre: 'config.yml', contenido: ''),
+              DeployTicketScript(nombre: 'DATOS.YAML', contenido: splitYaml),
+            ],
+            bloqueLogico: const [
+              DeployTicketScript(
+                nombre: 'ajuste final.sql',
+                contenido: 'NULL;',
+              ),
+            ],
+          );
+
+          final exporter = DeployTicketExporterService.instance;
+          final exported = await exporter.exportarScriptsHotfix(
+            ticket: ticket,
+            targetDirectoryPath: tempDir.path,
+          );
+
+          final fileNames = exported.map((f) => f.nombreArchivo).toList();
+
+          // Ningún nombre debe conservar .yml/.yaml ni doble .sql
+          expect(
+            fileNames.any((n) => n.toLowerCase().contains('.yml')),
+            isFalse,
+          );
+          expect(
+            fileNames.any((n) => n.toLowerCase().contains('.yaml')),
+            isFalse,
+          );
+          expect(
+            fileNames.any((n) => n.toLowerCase().contains('.sql-')),
+            isFalse,
+          );
+
+          expect(
+            fileNames,
+            contains('01-eoliva-migracion_inicial-$fechaDdmmyyyy-V1.sql'),
+          );
+          expect(
+            fileNames,
+            contains('02-eoliva-configReverse$fechaDdmmyyyy-$fechaYmd-V1.sql'),
+          );
+          expect(
+            fileNames,
+            contains('03-eoliva-DATOSReverse$fechaDdmmyyyy-$fechaYmd-V1.sql'),
+          );
+          expect(
+            fileNames,
+            contains(
+              '04-eoliva-DATOSReverse${fechaDdmmyyyy}P2-$fechaYmd-V1.sql',
+            ),
+          );
+          expect(
+            fileNames,
+            contains(
+              'block-eoliva-ajuste_final$fechaDdmmyyyy-$fechaYmd-V1.sql',
+            ),
+          );
         } finally {
           if (await tempDir.exists()) {
             await tempDir.delete(recursive: true);

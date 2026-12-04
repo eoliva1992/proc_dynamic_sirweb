@@ -47,10 +47,43 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::ReleaseStuckWinKeys() noexcept {
+  if (!flutter_controller_ || !flutter_controller_->view()) {
+    return;
+  }
+  const HWND flutter_hwnd = flutter_controller_->view()->GetNativeWindow();
+  if (!flutter_hwnd) {
+    return;
+  }
+
+  auto release_if_up = [&](UINT vk) {
+    // Only synthesize a release if the physical key is currently up. Sending
+    // WM_KEYUP to FLUTTERVIEW when Flutter already considers the key up is a
+    // benign no-op in Flutter's Win32 KeyEventHandler, whereas sending it when
+    // VK_LWIN/VK_RWIN was stranded down by Win+V clears the stuck Meta state.
+    if ((GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0) {
+      return;
+    }
+    const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    const LPARAM keyup_lparam =
+        1 | (static_cast<LPARAM>(scan & 0xFF) << 16) |
+        (static_cast<LPARAM>(KF_EXTENDED | KF_REPEAT | KF_UP) << 16);
+    SendMessageW(flutter_hwnd, WM_KEYUP, vk, keyup_lparam);
+  };
+
+  release_if_up(VK_LWIN);
+  release_if_up(VK_RWIN);
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_ACTIVATE || message == WM_SETFOCUS ||
+      message == WM_KILLFOCUS) {
+    ReleaseStuckWinKeys();
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

@@ -214,4 +214,50 @@ void main() {
       expect(resumeInvoked, isTrue);
     },
   );
+
+  testWidgets(
+    'SqlExecutorToolbar muestra atajo F10 en botón de Explain Plan y en diálogo de atajos',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      var explainInvoked = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SqlExecutorToolbar(
+              ambiente: 'Desa',
+              onAmbienteChanged: (_) {},
+              statement: null,
+              running: false,
+              onExecuteCurrent: () {},
+              onExecuteAll: () {},
+              onExplainPlan: () {
+                explainInvoked = true;
+              },
+              onClearOutput: () {},
+            ),
+          ),
+        ),
+      );
+
+      final explainBtn = find.byTooltip(
+        'Plan de ejecución del SELECT actual / selección (F10)',
+      );
+      expect(explainBtn, findsOneWidget);
+
+      await tester.tap(explainBtn);
+      await tester.pump();
+      expect(explainInvoked, isTrue);
+
+      // Abrimos el diálogo de atajos de teclado
+      await tester.tap(find.byTooltip('Atajos de teclado'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('F10'), findsOneWidget);
+      expect(find.text('Plan de ejecución (Explain Plan)'), findsOneWidget);
+    },
+  );
 }

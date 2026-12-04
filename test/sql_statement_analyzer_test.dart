@@ -228,6 +228,86 @@ END pck_test;
       expect(bodyStmts, hasLength(1));
       expect(bodyStmts[0].kind, SqlStatementKind.ddl);
     });
+
+    test(
+      'bloque anónimo DECLARE ... BEGIN ... END; con variables no se fragmenta en ";"',
+      () {
+        const script = '''
+DECLARE
+  W_START_TIME TIMESTAMP := SYSTIMESTAMP;
+  W_COUNT      NUMBER := 0;
+BEGIN
+  W_START_TIME := SYSTIMESTAMP;
+  W_COUNT := W_COUNT + 1;
+END;
+SELECT 1 FROM dual;
+''';
+        final stmts = splitStatements(script);
+        expect(stmts, hasLength(2));
+        expect(stmts[0].kind, SqlStatementKind.plsql);
+        expect(stmts[0].text, startsWith('DECLARE'));
+        expect(stmts[0].text, contains('W_START_TIME TIMESTAMP'));
+        expect(stmts[0].text, endsWith('END;'));
+        expect(stmts[0].startLine, 0);
+        expect(stmts[1].kind, SqlStatementKind.select);
+        expect(stmts[1].text, 'SELECT 1 FROM dual;');
+      },
+    );
+
+    test(
+      'respeta END LOOP / END IF / END CASE sin desbalancear el cierre del bloque PL/SQL',
+      () {
+        const script = '''
+DECLARE
+  v_val NUMBER := CASE WHEN 1 = 1 THEN 10 ELSE 20 END;
+BEGIN
+  FOR i IN 1..3 LOOP
+    IF i > 1 THEN
+      v_val := CASE i WHEN 2 THEN 20 ELSE 30 END;
+    END IF;
+  END LOOP;
+END;
+SELECT * FROM dual;
+''';
+        final stmts = splitStatements(script);
+        expect(stmts, hasLength(2));
+        expect(stmts[0].kind, SqlStatementKind.plsql);
+        expect(stmts[0].text, startsWith('DECLARE'));
+        expect(stmts[0].text, endsWith('END;'));
+        expect(stmts[1].kind, SqlStatementKind.select);
+      },
+    );
+
+    test(
+      'soporta DECLARE anidado y subprogramas locales dentro de DECLARE',
+      () {
+        const script = '''
+DECLARE
+  v_total NUMBER := 0;
+  PROCEDURE pr_sumar(p_n NUMBER);
+  PROCEDURE pr_sumar(p_n NUMBER) IS
+    v_local NUMBER := p_n;
+  BEGIN
+    v_total := v_total + v_local;
+  END pr_sumar;
+BEGIN
+  DECLARE
+    v_inner NUMBER := 5;
+  BEGIN
+    pr_sumar(v_inner);
+  END;
+END;
+SELECT v_ok FROM dual;
+''';
+        final stmts = splitStatements(script);
+        expect(stmts, hasLength(2));
+        expect(stmts[0].kind, SqlStatementKind.plsql);
+        expect(stmts[0].text, startsWith('DECLARE'));
+        expect(stmts[0].text, contains('PROCEDURE pr_sumar(p_n NUMBER) IS'));
+        expect(stmts[0].text, endsWith('END;'));
+        expect(stmts[1].kind, SqlStatementKind.select);
+      },
+    );
   });
 
   group('statementAtCursor', () {
@@ -237,6 +317,30 @@ END pck_test;
       expect(stmt, isNotNull);
       expect(stmt!.text, 'SELECT 2 FROM dual;');
     });
+
+    test(
+      'con cursor dentro de BEGIN en bloque DECLARE devuelve el bloque completo desde DECLARE',
+      () {
+        const script = '''
+DECLARE
+  W_START_TIME NUMBER;
+BEGIN
+  W_START_TIME := 1;
+END;
+''';
+        final offsetInDeclare = script.indexOf('W_START_TIME NUMBER');
+        final offsetInBody = script.indexOf('W_START_TIME := 1');
+
+        final fromDeclare = statementAtCursor(script, offsetInDeclare);
+        final fromBody = statementAtCursor(script, offsetInBody);
+
+        expect(fromDeclare, isNotNull);
+        expect(fromBody, isNotNull);
+        expect(fromBody!.text, fromDeclare!.text);
+        expect(fromBody.text, startsWith('DECLARE'));
+        expect(fromBody.text, endsWith('END;'));
+      },
+    );
   });
 
   group('extractDdlTarget', () {
@@ -268,6 +372,25 @@ END pck_test;
       );
       expect(proc.objectType, 'PROCEDURE');
       expect(proc.objectName, 'DO_ACTION');
+    });
+
+    test('extrae nombre y tipo de triggers (CREATE y CREATE OR REPLACE)', () {
+      final trg1 = extractDdlTarget(
+        'CREATE TRIGGER trg_audit BEFORE INSERT ON poliza FOR EACH ROW BEGIN :NEW.fe_alta := SYSDATE; END;',
+      );
+      expect(trg1.objectType, 'TRIGGER');
+      expect(trg1.objectName, 'trg_audit');
+
+      final trg2 = extractDdlTarget(
+        'CREATE OR REPLACE EDITIONABLE TRIGGER PRODUCTO.TRG_BI_POLIZA\n'
+        'BEFORE INSERT OR UPDATE ON PRODUCTO.POLIZA\n'
+        'FOR EACH ROW\n'
+        'BEGIN\n'
+        '  :new.cd_usuario := USER;\n'
+        'END;',
+      );
+      expect(trg2.objectType, 'TRIGGER');
+      expect(trg2.objectName, 'TRG_BI_POLIZA');
     });
   });
 
@@ -392,6 +515,85 @@ Select *
         ''';
         final varsPlSql = extractBindVariables(plsql);
         expect(varsPlSql, ['gen.limite', 'p_resultado']);
+      },
+    );
+
+    test(
+      'extractBindVariables retorna vacío en triggers (:NEW, :OLD, REFERENCING) y otros DDL',
+      () {
+        const triggerNewOld = '''
+          CREATE OR REPLACE TRIGGER trg_poliza_biu
+          BEFORE INSERT OR UPDATE ON poliza
+          FOR EACH ROW
+          DECLARE
+            v_hoy DATE := SYSDATE;
+          BEGIN
+            IF INSERTING THEN
+              :new.fe_registro := v_hoy;
+            ELSIF UPDATING AND :NEW.mt_prima <> :OLD.mt_prima THEN
+              :NEW.fe_modificacion := v_hoy;
+            END IF;
+          END trg_poliza_biu;
+        ''';
+        expect(extractBindVariables(triggerNewOld), isEmpty);
+
+        const createTriggerReferencing = '''
+          CREATE TRIGGER esquema.trg_ref
+          AFTER UPDATE ON detalle
+          REFERENCING NEW AS nuevo OLD AS anterior
+          FOR EACH ROW
+          BEGIN
+            INSERT INTO log_cambios VALUES (:anterior.id, :nuevo.valor);
+          END;
+        ''';
+        expect(extractBindVariables(createTriggerReferencing), isEmpty);
+      },
+    );
+
+    test(
+      'splitStatements mantiene íntegros triggers con DECLARE, compound triggers y CALL',
+      () {
+        const script = '''
+CREATE OR REPLACE TRIGGER trg_simple
+BEFORE INSERT ON poliza
+FOR EACH ROW
+DECLARE
+  v_user VARCHAR2(30) := USER;
+BEGIN
+  :NEW.usuario_alta := v_user;
+END trg_simple;
+/
+CREATE OR REPLACE TRIGGER trg_compound
+FOR INSERT OR UPDATE ON poliza
+COMPOUND TRIGGER
+  v_contador NUMBER := 0;
+  BEFORE STATEMENT IS
+  BEGIN
+    v_contador := 0;
+  END BEFORE STATEMENT;
+  BEFORE EACH ROW IS
+  BEGIN
+    v_contador := v_contador + 1;
+    :NEW.secuencia := v_contador;
+  END BEFORE EACH ROW;
+END trg_compound;
+/
+CREATE OR REPLACE TRIGGER trg_call
+AFTER DELETE ON sesion_temp
+CALL pr_limpiar_cache;
+SELECT 1 FROM dual;
+''';
+        final stmts = splitStatements(script);
+        expect(stmts, hasLength(4));
+        expect(stmts[0].kind, SqlStatementKind.ddl);
+        expect(stmts[0].text, contains(':NEW.usuario_alta := v_user;'));
+        expect(stmts[1].kind, SqlStatementKind.ddl);
+        expect(stmts[1].text, contains('COMPOUND TRIGGER'));
+        expect(stmts[1].text, contains('END BEFORE EACH ROW;'));
+        expect(stmts[1].text, endsWith('END trg_compound;'));
+        expect(stmts[2].kind, SqlStatementKind.ddl);
+        expect(stmts[2].text, contains('CALL pr_limpiar_cache;'));
+        expect(stmts[3].kind, SqlStatementKind.select);
       },
     );
 

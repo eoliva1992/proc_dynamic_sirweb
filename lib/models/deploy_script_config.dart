@@ -1024,11 +1024,217 @@ class DeployScriptTypeConfig {
   }
 }
 
+/// Configuración de visibilidad de una columna individual de exportación
+/// (tanto para el archivo `.xlsx` como para el script de auditoría `PASEAMBIENTESCRIPT`).
+class DeployExportColumnConfig {
+  final String name;
+  final bool enabled;
+
+  const DeployExportColumnConfig({required this.name, this.enabled = true});
+
+  DeployExportColumnConfig copyWith({String? name, bool? enabled}) {
+    return DeployExportColumnConfig(
+      name: name ?? this.name,
+      enabled: enabled ?? this.enabled,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'name': name, 'enabled': enabled};
+
+  factory DeployExportColumnConfig.fromJson(Map<String, dynamic> json) {
+    return DeployExportColumnConfig(
+      name: json['name']?.toString() ?? '',
+      enabled: json['enabled'] != false,
+    );
+  }
+}
+
+/// Configuración global del orden y visibilidad de columnas para:
+/// 1. Archivo Excel `.xlsx` (`excelColumns`)
+/// 2. Script SQL de auditoría `PASEAMBIENTESCRIPT` (`auditColumns`)
+class DeployExportColumnsConfig {
+  static const String colNuOrden = 'NU_ORDEN';
+
+  final List<DeployExportColumnConfig> excelColumns;
+  final List<DeployExportColumnConfig> auditColumns;
+
+  const DeployExportColumnsConfig({
+    required this.excelColumns,
+    required this.auditColumns,
+  });
+
+  static List<DeployExportColumnConfig> defaultExcelColumns() => const [
+    DeployExportColumnConfig(name: 'NM_SCRIPT', enabled: true),
+    DeployExportColumnConfig(name: 'FE_ACTU', enabled: true),
+    DeployExportColumnConfig(name: 'FE_PASE', enabled: true),
+    DeployExportColumnConfig(name: 'CD_USUARIO_AUTORIZADOR', enabled: true),
+    DeployExportColumnConfig(name: 'CD_USUARIO_PASE', enabled: true),
+    DeployExportColumnConfig(name: 'VERSION', enabled: true),
+    DeployExportColumnConfig(name: 'Tipo Solicitud', enabled: true),
+    DeployExportColumnConfig(name: 'Solicitud', enabled: true),
+    DeployExportColumnConfig(name: 'HR_EJECUCION', enabled: true),
+    DeployExportColumnConfig(name: 'NU_APROBACION_AZURE_DEVOP', enabled: true),
+    DeployExportColumnConfig(name: colNuOrden, enabled: true),
+  ];
+
+  static List<DeployExportColumnConfig> defaultAuditColumns() => const [
+    DeployExportColumnConfig(name: 'Version', enabled: true),
+    DeployExportColumnConfig(name: 'NM_SCRIPT', enabled: true),
+    DeployExportColumnConfig(name: 'FE_ACTU', enabled: true),
+    DeployExportColumnConfig(name: 'FE_PASE', enabled: true),
+    DeployExportColumnConfig(name: 'CD_USUARIO_AUTORIZADOR', enabled: true),
+    DeployExportColumnConfig(name: 'CD_USUARIO_PASE', enabled: true),
+    DeployExportColumnConfig(name: 'ST_PASE', enabled: true),
+    DeployExportColumnConfig(name: 'TP_SOLICITUD', enabled: true),
+    DeployExportColumnConfig(name: 'NU_SOLICITUD', enabled: true),
+    DeployExportColumnConfig(name: 'TX_ERROR', enabled: true),
+    DeployExportColumnConfig(name: 'ID_PROCESO', enabled: true),
+    DeployExportColumnConfig(name: 'HR_EJECUCION', enabled: true),
+    DeployExportColumnConfig(name: 'NU_APROBACION_AZURE_DEVOP', enabled: true),
+    DeployExportColumnConfig(name: colNuOrden, enabled: false),
+  ];
+
+  factory DeployExportColumnsConfig.defaults() {
+    return DeployExportColumnsConfig(
+      excelColumns: defaultExcelColumns(),
+      auditColumns: defaultAuditColumns(),
+    );
+  }
+
+  List<String> get activeExcelColumnNames =>
+      excelColumns.where((c) => c.enabled).map((c) => c.name).toList();
+
+  List<String> get activeAuditColumnNames =>
+      auditColumns.where((c) => c.enabled).map((c) => c.name).toList();
+
+  DeployExportColumnsConfig copyWith({
+    List<DeployExportColumnConfig>? excelColumns,
+    List<DeployExportColumnConfig>? auditColumns,
+  }) {
+    return DeployExportColumnsConfig(
+      excelColumns: excelColumns ?? List.of(this.excelColumns),
+      auditColumns: auditColumns ?? List.of(this.auditColumns),
+    );
+  }
+
+  DeployExportColumnsConfig reorderExcel(int oldIndex, int newIndex) {
+    final next = List<DeployExportColumnConfig>.from(excelColumns);
+    var target = newIndex;
+    if (oldIndex < target) target -= 1;
+    final item = next.removeAt(oldIndex);
+    next.insert(target, item);
+    return copyWith(excelColumns: next);
+  }
+
+  DeployExportColumnsConfig reorderAudit(int oldIndex, int newIndex) {
+    final next = List<DeployExportColumnConfig>.from(auditColumns);
+    var target = newIndex;
+    if (oldIndex < target) target -= 1;
+    final item = next.removeAt(oldIndex);
+    next.insert(target, item);
+    return copyWith(auditColumns: next);
+  }
+
+  DeployExportColumnsConfig toggleExcel(String name, bool enabled) {
+    return copyWith(
+      excelColumns: [
+        for (final c in excelColumns)
+          c.name == name ? c.copyWith(enabled: enabled) : c,
+      ],
+    );
+  }
+
+  DeployExportColumnsConfig toggleAudit(String name, bool enabled) {
+    return copyWith(
+      auditColumns: [
+        for (final c in auditColumns)
+          c.name == name ? c.copyWith(enabled: enabled) : c,
+      ],
+    );
+  }
+
+  DeployExportColumnsConfig setAllExcel(bool enabled) {
+    return copyWith(
+      excelColumns: [
+        for (final c in excelColumns) c.copyWith(enabled: enabled),
+      ],
+    );
+  }
+
+  DeployExportColumnsConfig setAllAudit(bool enabled) {
+    return copyWith(
+      auditColumns: [
+        for (final c in auditColumns) c.copyWith(enabled: enabled),
+      ],
+    );
+  }
+
+  DeployExportColumnsConfig resetExcel() =>
+      copyWith(excelColumns: defaultExcelColumns());
+
+  DeployExportColumnsConfig resetAudit() =>
+      copyWith(auditColumns: defaultAuditColumns());
+
+  Map<String, dynamic> toJson() => {
+    'excelColumns': [for (final c in excelColumns) c.toJson()],
+    'auditColumns': [for (final c in auditColumns) c.toJson()],
+  };
+
+  factory DeployExportColumnsConfig.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return DeployExportColumnsConfig.defaults();
+
+    List<DeployExportColumnConfig> mergeWithDefaults(
+      dynamic rawList,
+      List<DeployExportColumnConfig> defaults,
+    ) {
+      if (rawList is! List) return List.of(defaults);
+      final defaultByName = {for (final d in defaults) d.name: d};
+      final result = <DeployExportColumnConfig>[];
+      final seen = <String>{};
+
+      for (final item in rawList) {
+        if (item is! Map) continue;
+        final parsed = DeployExportColumnConfig.fromJson(
+          Map<String, dynamic>.from(item),
+        );
+        if (parsed.name.isEmpty ||
+            !defaultByName.containsKey(parsed.name) ||
+            !seen.add(parsed.name)) {
+          continue;
+        }
+        result.add(parsed);
+      }
+
+      for (final def in defaults) {
+        if (seen.add(def.name)) {
+          result.add(def);
+        }
+      }
+      return result;
+    }
+
+    return DeployExportColumnsConfig(
+      excelColumns: mergeWithDefaults(
+        json['excelColumns'],
+        defaultExcelColumns(),
+      ),
+      auditColumns: mergeWithDefaults(
+        json['auditColumns'],
+        defaultAuditColumns(),
+      ),
+    );
+  }
+}
+
 /// Configuración global de generación de scripts indexada por tipo de artefacto.
 class DeployScriptConfig {
   final Map<DeployScriptArtifactType, DeployScriptTypeConfig> byType;
+  final DeployExportColumnsConfig columnsConfig;
 
-  const DeployScriptConfig({this.byType = const {}});
+  DeployScriptConfig({
+    this.byType = const {},
+    DeployExportColumnsConfig? columnsConfig,
+  }) : columnsConfig = columnsConfig ?? DeployExportColumnsConfig.defaults();
 
   factory DeployScriptConfig.empty() {
     return DeployScriptConfig(
@@ -1036,6 +1242,7 @@ class DeployScriptConfig {
         for (final type in DeployScriptArtifactType.values)
           type: DeployScriptTypeConfig.empty(),
       },
+      columnsConfig: DeployExportColumnsConfig.defaults(),
     );
   }
 
@@ -1047,11 +1254,22 @@ class DeployScriptConfig {
         for (final type in DeployScriptArtifactType.values)
           type: DeployScriptTypeConfig.defaultFor(type),
       },
+      columnsConfig: DeployExportColumnsConfig.defaults(),
     );
   }
 
   DeployScriptTypeConfig configFor(DeployScriptArtifactType type) {
     return byType[type] ?? DeployScriptTypeConfig.empty();
+  }
+
+  DeployScriptConfig copyWith({
+    Map<DeployScriptArtifactType, DeployScriptTypeConfig>? byType,
+    DeployExportColumnsConfig? columnsConfig,
+  }) {
+    return DeployScriptConfig(
+      byType: byType ?? this.byType,
+      columnsConfig: columnsConfig ?? this.columnsConfig,
+    );
   }
 
   DeployScriptConfig copyWithType(
@@ -1062,7 +1280,11 @@ class DeployScriptConfig {
       byType,
     );
     next[type] = config;
-    return DeployScriptConfig(byType: next);
+    return copyWith(byType: next);
+  }
+
+  DeployScriptConfig copyWithColumns(DeployExportColumnsConfig columnsConfig) {
+    return copyWith(columnsConfig: columnsConfig);
   }
 
   DeployScriptConfig copyTypeSettingsTo({
@@ -1083,7 +1305,7 @@ class DeployScriptConfig {
         customFooter: src.customFooter,
       );
     }
-    return DeployScriptConfig(byType: next);
+    return copyWith(byType: next);
   }
 
   String applyForCategory(String category, String body) {
@@ -1096,6 +1318,7 @@ class DeployScriptConfig {
     'byType': {
       for (final entry in byType.entries) entry.key.name: entry.value.toJson(),
     },
+    'columnsConfig': columnsConfig.toJson(),
   };
 
   String toJsonString() => jsonEncode(toJson());
@@ -1112,7 +1335,15 @@ class DeployScriptConfig {
         map[type] = DeployScriptTypeConfig.empty();
       }
     }
-    return DeployScriptConfig(byType: map);
+    final rawCols = json['columnsConfig'];
+    return DeployScriptConfig(
+      byType: map,
+      columnsConfig: rawCols is Map
+          ? DeployExportColumnsConfig.fromJson(
+              Map<String, dynamic>.from(rawCols),
+            )
+          : DeployExportColumnsConfig.defaults(),
+    );
   }
 
   factory DeployScriptConfig.fromJsonString(String raw) {

@@ -1,3 +1,4 @@
+import '../services/backup_service.dart';
 import 'procedimiento.dart';
 
 enum BulkBackupSource { schema, dynamicProcedure }
@@ -83,6 +84,7 @@ class BulkBackupConfig {
   final bool includeTableComments;
   final bool includeGrants;
   final bool includeSynonyms;
+  final DynamicScriptMode dynamicScriptMode;
 
   const BulkBackupConfig({
     this.includeSpec = true,
@@ -90,7 +92,24 @@ class BulkBackupConfig {
     this.includeTableComments = true,
     this.includeGrants = false,
     this.includeSynonyms = false,
+    this.dynamicScriptMode = DynamicScriptMode.merge,
   });
+
+  BulkBackupConfig copyWith({
+    bool? includeSpec,
+    bool? includeBody,
+    bool? includeTableComments,
+    bool? includeGrants,
+    bool? includeSynonyms,
+    DynamicScriptMode? dynamicScriptMode,
+  }) => BulkBackupConfig(
+    includeSpec: includeSpec ?? this.includeSpec,
+    includeBody: includeBody ?? this.includeBody,
+    includeTableComments: includeTableComments ?? this.includeTableComments,
+    includeGrants: includeGrants ?? this.includeGrants,
+    includeSynonyms: includeSynonyms ?? this.includeSynonyms,
+    dynamicScriptMode: dynamicScriptMode ?? this.dynamicScriptMode,
+  );
 
   Map<String, dynamic> toJson() => {
     'includeSpec': includeSpec,
@@ -98,6 +117,7 @@ class BulkBackupConfig {
     'includeTableComments': includeTableComments,
     'includeGrants': includeGrants,
     'includeSynonyms': includeSynonyms,
+    'dynamicScriptMode': dynamicScriptMode.name,
   };
 
   factory BulkBackupConfig.fromJson(Map<String, dynamic> json) {
@@ -108,12 +128,18 @@ class BulkBackupConfig {
       return value;
     }
 
+    final rawMode = json['dynamicScriptMode'];
+    if (rawMode != null && rawMode is! String) {
+      throw const FormatException('Configuración inválida: dynamicScriptMode');
+    }
+
     return BulkBackupConfig(
       includeSpec: read('includeSpec', true),
       includeBody: read('includeBody', true),
       includeTableComments: read('includeTableComments', true),
       includeGrants: read('includeGrants', false),
       includeSynonyms: read('includeSynonyms', false),
+      dynamicScriptMode: DynamicScriptMode.fromName(rawMode as String?),
     );
   }
 }

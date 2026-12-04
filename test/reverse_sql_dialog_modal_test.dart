@@ -1,8 +1,32 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/models/reverse_sql_config.dart';
+import 'package:proc_dynamic_sirweb/services/deploy_ticket_exporter_service.dart';
+import 'package:proc_dynamic_sirweb/services/schema_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/reverse_sql_config_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/reverse_sql_visual_form.dart';
+
+class _FakeDmlExporterService extends DeployTicketExporterService {
+  List<ReverseSqlTableConfig>? lastTables;
+  String? lastAmbiente;
+  final String Function(List<ReverseSqlTableConfig> tables, String ambiente)
+  handler;
+
+  _FakeDmlExporterService(this.handler);
+
+  @override
+  Future<String> generarDmlDesdeTablas({
+    required List<ReverseSqlTableConfig> tables,
+    required String ambiente,
+    String owner = 'SIRWEB',
+    String? usuario,
+  }) async {
+    lastTables = List<ReverseSqlTableConfig>.from(tables);
+    lastAmbiente = ambiente;
+    return handler(tables, ambiente);
+  }
+}
 
 void main() {
   group('ReverseSqlVisualForm - filtros interactivos', () {
@@ -707,6 +731,265 @@ dbconfig:
         // Visualmente ahora hay 2 tablas con badge Agrupada / Lote y 1 con Individual (split_file)
         expect(find.text('Agrupada / Lote'), findsNWidgets(2));
         expect(find.text('Individual (split_file)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'ReverseSqlVisualForm mantiene el foco en Nombre de Tabla al escribir letra por letra',
+      (WidgetTester tester) async {
+        var currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: '',
+              pkAdd: true,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+
+        // Expandir la tarjeta para mostrar el campo "Nombre de Tabla (name) *"
+        await tester.tap(find.text('(Nombre de tabla pendiente)'));
+        await tester.pump();
+
+        final nameFieldFinder = find.widgetWithText(
+          TextField,
+          'Nombre de Tabla (name) *',
+        );
+        expect(nameFieldFinder, findsOneWidget);
+
+        await tester.tap(nameFieldFinder);
+        await tester.pump();
+
+        final textField = tester.widget<TextField>(nameFieldFinder);
+        expect(textField.focusNode?.hasFocus, isTrue);
+
+        // Simular escritura letra por letra con rebuilds del padre en cada carácter
+        const targetName = 'POLIZA';
+        for (var i = 1; i <= targetName.length; i++) {
+          await tester.enterText(nameFieldFinder, targetName.substring(0, i));
+          await tester.pump();
+          final updatedField = tester.widget<TextField>(nameFieldFinder);
+          expect(
+            updatedField.focusNode?.hasFocus,
+            isTrue,
+            reason:
+                'El foco se perdió tras escribir "${targetName.substring(0, i)}"',
+          );
+        }
+
+        expect(currentConfig.tables.first.name, targetName);
+      },
+    );
+
+    testWidgets(
+      'ReverseSqlVisualForm prioriza coincidencia exacta y por prefijo en sugerencias de tabla',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fakeTables = <String>[
+          for (var i = 1; i <= 35; i++)
+            'AA_${i.toString().padLeft(2, '0')}_ORDEN_LOG',
+          'ORDENCONFIGURACION',
+          'ORDEN',
+        ];
+        SchemaService.instance.overrideCacheForTesting(
+          'Desa',
+          SchemaMetadata(
+            tables: fakeTables,
+            views: const [],
+            objects: const [],
+          ),
+        );
+
+        var currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: '',
+              pkAdd: true,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.tap(find.text('(Nombre de tabla pendiente)'));
+        await tester.pump();
+
+        final nameFieldFinder = find.widgetWithText(
+          TextField,
+          'Nombre de Tabla (name) *',
+        );
+        await tester.tap(nameFieldFinder);
+        await tester.enterText(nameFieldFinder, 'ORDEN');
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.text('ORDEN'), findsWidgets);
+        expect(find.text('ORDENCONFIGURACION'), findsOneWidget);
+
+        // Navegar con Flecha Abajo a la segunda sugerencia (ORDENCONFIGURACION) y seleccionar con Enter
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+
+        expect(currentConfig.tables.first.name, 'ORDENCONFIGURACION');
+      },
+    );
+
+    testWidgets(
+      'ReverseSqlConfigDialog permite copiar DML por tabla y DML completo al portapapeles',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        String? clipboardText;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                final args = call.arguments as Map<dynamic, dynamic>;
+                clipboardText = args['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        final fakeExporter = _FakeDmlExporterService((tables, ambiente) {
+          final names = tables.map((t) => t.name.toUpperCase()).join(',');
+          return '-- DML [$ambiente] -> $names\nINSERT INTO $names VALUES (1);';
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ReverseSqlConfigDialog(
+                title: 'Detalle YAML RSQL: configReverse.yaml',
+                scriptName: 'configReverse.yaml',
+                ambiente: 'QA',
+                exporterService: fakeExporter,
+                initialYaml: '''
+dbconfig:
+  tables:
+    - dml: MERGE
+      name: PRODUCTO
+      filters:
+        CD_PRODUCTO: "= 10"
+    - dml: INSERT
+      name: COTIZACION
+      filters:
+        ID_COTIZACION: "= 20"
+''',
+                onClose: () {},
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+
+        // 1. Copiar DML solo de la tabla PRODUCTO
+        final copyProductoBtn = find.byTooltip('Copiar DML de PRODUCTO (QA)');
+        expect(copyProductoBtn, findsOneWidget);
+        await tester.tap(copyProductoBtn);
+        await tester.pumpAndSettle();
+
+        expect(fakeExporter.lastAmbiente, 'QA');
+        expect(fakeExporter.lastTables?.map((t) => t.name).toList(), [
+          'PRODUCTO',
+        ]);
+        expect(
+          clipboardText,
+          '-- DML [QA] -> PRODUCTO\nINSERT INTO PRODUCTO VALUES (1);',
+        );
+
+        // 2. Copiar DML completo desde el botón del encabezado
+        final copyAllBtn = find.byTooltip(
+          'Copiar DML de todas las tablas (BD: QA)',
+        );
+        expect(copyAllBtn, findsOneWidget);
+        await tester.tap(copyAllBtn);
+        await tester.pumpAndSettle();
+
+        expect(fakeExporter.lastTables?.map((t) => t.name).toList(), [
+          'PRODUCTO',
+          'COTIZACION',
+        ]);
+        expect(
+          clipboardText,
+          '-- DML [QA] -> PRODUCTO,COTIZACION\nINSERT INTO PRODUCTO,COTIZACION VALUES (1);',
+        );
+
+        // 3. Copiar SELECT de verificación solo de PRODUCTO
+        final verifyProductoBtn = find.byTooltip(
+          'Copiar SELECT de verificación de PRODUCTO',
+        );
+        expect(verifyProductoBtn, findsOneWidget);
+        await tester.tap(verifyProductoBtn);
+        await tester.pumpAndSettle();
+
+        expect(clipboardText, contains('-- Verificación MERGE: PRODUCTO'));
+        expect(clipboardText, contains('SELECT *\n  FROM PRODUCTO'));
+        expect(clipboardText, contains('WHERE CD_PRODUCTO = 10;'));
+        expect(clipboardText, isNot(contains('COTIZACION')));
+
+        // 4. Copiar SELECT de verificación de todas las tablas desde el header
+        final verifyAllBtn = find.byTooltip(
+          'Copiar SELECT de verificación de todas las tablas',
+        );
+        expect(verifyAllBtn, findsOneWidget);
+        await tester.tap(verifyAllBtn);
+        await tester.pumpAndSettle();
+
+        expect(clipboardText, contains('-- Verificación MERGE: PRODUCTO'));
+        expect(clipboardText, contains('-- Verificación INSERT: COTIZACION'));
+        expect(clipboardText, contains('WHERE ID_COTIZACION = 20;'));
       },
     );
   });

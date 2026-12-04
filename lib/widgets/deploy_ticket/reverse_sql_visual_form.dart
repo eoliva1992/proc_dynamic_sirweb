@@ -1,18 +1,65 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import '../../models/reverse_sql_config.dart';
 import '../../services/schema_service.dart';
+
+/// Envuelve cada opción de `RawAutocomplete` para pintarla resaltada cuando el
+/// usuario navega con las teclas ↑ / ↓ y asegurar el auto-scroll a la vista.
+class _AutocompleteOptionTile extends StatelessWidget {
+  final int index;
+  final bool isDark;
+  final Color highlightColor;
+  final VoidCallback onTap;
+  final EdgeInsetsGeometry padding;
+  final Widget child;
+
+  const _AutocompleteOptionTile({
+    required this.index,
+    required this.isDark,
+    required this.highlightColor,
+    required this.onTap,
+    required this.padding,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final highlighted = AutocompleteHighlightedOption.of(context) == index;
+    if (highlighted) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) {
+          Scrollable.ensureVisible(context, alignment: 0.5);
+        }
+      });
+    }
+    return InkWell(
+      onTap: onTap,
+      child: ColoredBox(
+        color: highlighted
+            ? highlightColor.withValues(alpha: isDark ? 0.24 : 0.14)
+            : Colors.transparent,
+        child: Padding(padding: padding, child: child),
+      ),
+    );
+  }
+}
 
 /// Formulario visual estructurado para configurar tablas de extracción YAML (Reverse SQL).
 class ReverseSqlVisualForm extends StatefulWidget {
   final ReverseSqlConfig config;
   final String ambiente;
   final ValueChanged<ReverseSqlConfig> onChanged;
+  final Future<void> Function(ReverseSqlTableConfig table)? onCopyTableDml;
+  final Future<void> Function(ReverseSqlTableConfig table)?
+  onCopyTableVerificationSelect;
 
   const ReverseSqlVisualForm({
     super.key,
     required this.config,
     this.ambiente = 'Desa',
     required this.onChanged,
+    this.onCopyTableDml,
+    this.onCopyTableVerificationSelect,
   });
 
   @override
@@ -25,6 +72,30 @@ class _ReverseSqlVisualFormState extends State<ReverseSqlVisualForm> {
   // Mapa para controlar la expansión individual de cada tabla por su índice.
   // Cuando se pulsa "Expandir todo" o "Colapsar todo", actualiza este mapa.
   final Map<int, bool> _expandedMap = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _preloadSchemaMetadata();
+  }
+
+  @override
+  void didUpdateWidget(ReverseSqlVisualForm oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.ambiente != oldWidget.ambiente) {
+      _preloadSchemaMetadata();
+    }
+  }
+
+  void _preloadSchemaMetadata() {
+    if (SchemaService.instance.peekMetadata(ambiente: widget.ambiente) !=
+        null) {
+      return;
+    }
+    SchemaService.instance
+        .getMetadata(ambiente: widget.ambiente)
+        .then((_) {}, onError: (_) {});
+  }
 
   @override
   void dispose() {
@@ -447,7 +518,7 @@ class _ReverseSqlVisualFormState extends State<ReverseSqlVisualForm> {
                     final isExpanded = _expandedMap[originalIdx] ?? false;
 
                     return Padding(
-                      key: ValueKey('table_card_${originalIdx}_${table.name}'),
+                      key: ValueKey('table_card_$originalIdx'),
                       padding: const EdgeInsets.only(bottom: 12),
                       child: _TableCard(
                         key: ValueKey('table_card_inner_$originalIdx'),
@@ -466,6 +537,13 @@ class _ReverseSqlVisualFormState extends State<ReverseSqlVisualForm> {
                             _updateTable(originalIdx, updated),
                         onDelete: () => _removeTable(originalIdx),
                         onDuplicate: () => _duplicateTable(originalIdx),
+                        onCopyDml: widget.onCopyTableDml != null
+                            ? () => widget.onCopyTableDml!(table)
+                            : null,
+                        onCopyVerificationSelect:
+                            widget.onCopyTableVerificationSelect != null
+                            ? () => widget.onCopyTableVerificationSelect!(table)
+                            : null,
                         onMoveUp: originalIdx > 0
                             ? () => _moveTableUp(originalIdx)
                             : null,
@@ -494,6 +572,8 @@ class _TableCard extends StatefulWidget {
   final ValueChanged<ReverseSqlTableConfig> onChanged;
   final VoidCallback onDelete;
   final VoidCallback onDuplicate;
+  final Future<void> Function()? onCopyDml;
+  final Future<void> Function()? onCopyVerificationSelect;
   final VoidCallback? onMoveUp;
   final VoidCallback? onMoveDown;
 
@@ -509,6 +589,8 @@ class _TableCard extends StatefulWidget {
     required this.onChanged,
     required this.onDelete,
     required this.onDuplicate,
+    this.onCopyDml,
+    this.onCopyVerificationSelect,
     this.onMoveUp,
     this.onMoveDown,
   });
@@ -535,6 +617,7 @@ class _TableCardState extends State<_TableCard> {
   // Cache reactivo de columnas cargadas para la tabla actual con su tipo de dato
   List<({String name, String dataType})> _tableColumns = [];
   bool _isLoadingColumns = false;
+  bool _isCopyingDml = false;
   String _lastFetchedTableName = '';
 
   // Estados de expansión/colapso para secciones internas de los tabs
@@ -658,7 +741,7 @@ class _TableCardState extends State<_TableCard> {
     if (widget.initiallyExpanded != oldWidget.initiallyExpanded) {
       _expanded = widget.initiallyExpanded;
     }
-    if (widget.table.name != _nameCtrl.text) {
+    if (!_nameFocusNode.hasFocus && widget.table.name != _nameCtrl.text) {
       _nameCtrl.text = widget.table.name;
       _loadColumnsForCurrentTable();
     }
@@ -1293,6 +1376,60 @@ class _TableCardState extends State<_TableCard> {
                     ),
                   ),
 
+                  // Botón para copiar SELECT de verificación de esta tabla
+                  if (widget.onCopyVerificationSelect != null)
+                    IconButton(
+                      tooltip:
+                          widget.table.name.trim().isEmpty &&
+                              (widget.table.sql?.trim().isEmpty ?? true)
+                          ? 'Indica el nombre de la tabla para copiar su SELECT de verificación'
+                          : 'Copiar SELECT de verificación de ${widget.table.name.trim().isNotEmpty ? widget.table.name.trim().toUpperCase() : 'SQL'}',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(
+                        Icons.fact_check_outlined,
+                        size: 16,
+                        color: Colors.blueAccent,
+                      ),
+                      onPressed:
+                          (widget.table.name.trim().isEmpty &&
+                              (widget.table.sql?.trim().isEmpty ?? true))
+                          ? null
+                          : () => widget.onCopyVerificationSelect!(),
+                    ),
+
+                  // Botón para generar y copiar el DML real de esta tabla
+                  if (widget.onCopyDml != null)
+                    IconButton(
+                      tooltip: widget.table.name.trim().isEmpty
+                          ? 'Indica el nombre de la tabla para copiar su DML'
+                          : 'Copiar DML de ${widget.table.name.trim().toUpperCase()} (${widget.ambiente})',
+                      visualDensity: VisualDensity.compact,
+                      icon: _isCopyingDml
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(
+                              Icons.data_object_rounded,
+                              size: 16,
+                              color: Color(0xFF0F766E),
+                            ),
+                      onPressed:
+                          (_isCopyingDml || widget.table.name.trim().isEmpty)
+                          ? null
+                          : () async {
+                              setState(() => _isCopyingDml = true);
+                              try {
+                                await widget.onCopyDml!();
+                              } finally {
+                                if (mounted) {
+                                  setState(() => _isCopyingDml = false);
+                                }
+                              }
+                            },
+                    ),
+
                   // Botones de Mover Arriba / Abajo
                   IconButton(
                     tooltip: widget.onMoveUp != null
@@ -1456,22 +1593,54 @@ class _TableCardState extends State<_TableCard> {
                             textEditingController: _nameCtrl,
                             focusNode: _nameFocusNode,
                             optionsBuilder:
-                                (TextEditingValue textEditingValue) {
-                                  final metadata = SchemaService.instance
+                                (TextEditingValue textEditingValue) async {
+                                  var metadata = SchemaService.instance
                                       .peekMetadata(ambiente: widget.ambiente);
-                                  final tables = metadata?.tables ?? [];
+                                  if (metadata == null) {
+                                    try {
+                                      metadata = await SchemaService.instance
+                                          .getMetadata(
+                                            ambiente: widget.ambiente,
+                                          );
+                                    } catch (_) {
+                                      return const Iterable<String>.empty();
+                                    }
+                                  }
+                                  final tables = metadata.tables;
                                   if (tables.isEmpty) {
                                     return const Iterable<String>.empty();
                                   }
                                   final query = textEditingValue.text
                                       .trim()
                                       .toUpperCase();
-                                  return tables
-                                      .where((t) {
-                                        return query.isEmpty ||
-                                            t.toUpperCase().contains(query);
-                                      })
-                                      .take(20);
+                                  if (query.isEmpty) {
+                                    return tables.take(30);
+                                  }
+                                  final matches = tables
+                                      .where(
+                                        (t) => t.toUpperCase().contains(query),
+                                      )
+                                      .toList();
+                                  int rank(String upper) {
+                                    if (upper == query) return 0;
+                                    if (upper.startsWith(query)) return 1;
+                                    if (upper.contains('_$query')) return 2;
+                                    return 3;
+                                  }
+
+                                  matches.sort((a, b) {
+                                    final ua = a.toUpperCase();
+                                    final ub = b.toUpperCase();
+                                    final ra = rank(ua);
+                                    final rb = rank(ub);
+                                    if (ra != rb) return ra.compareTo(rb);
+                                    final lenCmp = ua.length.compareTo(
+                                      ub.length,
+                                    );
+                                    if (lenCmp != 0) return lenCmp;
+                                    return ua.compareTo(ub);
+                                  });
+                                  return matches.take(30);
                                 },
                             onSelected: (selection) {
                               _nameCtrl.text = selection;
@@ -1508,63 +1677,60 @@ class _TableCardState extends State<_TableCard> {
                                       ),
                                       itemBuilder: (context, index) {
                                         final opt = options.elementAt(index);
-                                        return InkWell(
+                                        return _AutocompleteOptionTile(
+                                          index: index,
+                                          isDark: widget.isDark,
+                                          highlightColor: Colors.blueAccent,
                                           onTap: () => onSelected(opt),
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                              vertical: 7,
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                const Icon(
-                                                  Icons.table_chart_outlined,
-                                                  size: 14,
-                                                  color: Colors.blueAccent,
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Expanded(
-                                                  child: Text(
-                                                    opt,
-                                                    style: const TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                      fontFamily:
-                                                          'Consolas, monospace',
-                                                    ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 7,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              const Icon(
+                                                Icons.table_chart_outlined,
+                                                size: 14,
+                                                color: Colors.blueAccent,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: Text(
+                                                  opt,
+                                                  style: const TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
+                                                    fontFamily:
+                                                        'Consolas, monospace',
                                                   ),
                                                 ),
-                                                Container(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 5,
-                                                        vertical: 1,
+                                              ),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 5,
+                                                      vertical: 1,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.blueAccent
+                                                      .withValues(
+                                                        alpha: widget.isDark
+                                                            ? 0.2
+                                                            : 0.1,
                                                       ),
-                                                  decoration: BoxDecoration(
-                                                    color: Colors.blueAccent
-                                                        .withValues(
-                                                          alpha: widget.isDark
-                                                              ? 0.2
-                                                              : 0.1,
-                                                        ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          4,
-                                                        ),
-                                                  ),
-                                                  child: const Text(
-                                                    'TABLE',
-                                                    style: TextStyle(
-                                                      fontSize: 9.5,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                      color: Colors.blueAccent,
-                                                    ),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                ),
+                                                child: const Text(
+                                                  'TABLE',
+                                                  style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: Colors.blueAccent,
                                                   ),
                                                 ),
-                                              ],
-                                            ),
+                                              ),
+                                            ],
                                           ),
                                         );
                                       },
@@ -1641,6 +1807,7 @@ class _TableCardState extends State<_TableCard> {
                                         width: 1.2,
                                       ),
                                     ),
+                                    onSubmitted: (_) => onFieldSubmitted(),
                                     onChanged: (val) {
                                       widget.onChanged(
                                         widget.table.copyWith(name: val.trim()),
@@ -2859,84 +3026,81 @@ class _TableCardState extends State<_TableCard> {
                                       ),
                                       itemBuilder: (context, index) {
                                         final opt = options.elementAt(index);
-                                        return InkWell(
+                                        return _AutocompleteOptionTile(
+                                          index: index,
+                                          isDark: widget.isDark,
+                                          highlightColor: Colors.teal,
                                           onTap: () => onSelected(opt),
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                              vertical: 6,
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                const Icon(
-                                                  Icons.view_column_outlined,
-                                                  size: 13,
-                                                  color: Colors.teal,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 6,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              const Icon(
+                                                Icons.view_column_outlined,
+                                                size: 13,
+                                                color: Colors.teal,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: Text(
+                                                  opt.name,
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    fontFamily:
+                                                        'Consolas, monospace',
+                                                  ),
                                                 ),
-                                                const SizedBox(width: 8),
-                                                Expanded(
+                                              ),
+                                              if (opt.dataType.isNotEmpty) ...[
+                                                const SizedBox(width: 6),
+                                                Container(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 5,
+                                                        vertical: 1.5,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.teal
+                                                        .withValues(
+                                                          alpha: widget.isDark
+                                                              ? 0.25
+                                                              : 0.12,
+                                                        ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          4,
+                                                        ),
+                                                    border: Border.all(
+                                                      color: Colors.teal
+                                                          .withValues(
+                                                            alpha: widget.isDark
+                                                                ? 0.4
+                                                                : 0.25,
+                                                          ),
+                                                      width: 0.8,
+                                                    ),
+                                                  ),
                                                   child: Text(
-                                                    opt.name,
-                                                    style: const TextStyle(
-                                                      fontSize: 11.5,
+                                                    opt.dataType,
+                                                    style: TextStyle(
+                                                      fontSize: 10,
                                                       fontWeight:
-                                                          FontWeight.w600,
+                                                          FontWeight.w500,
+                                                      color: widget.isDark
+                                                          ? Colors.tealAccent
+                                                          : Colors
+                                                                .teal
+                                                                .shade700,
                                                       fontFamily:
                                                           'Consolas, monospace',
                                                     ),
                                                   ),
                                                 ),
-                                                if (opt
-                                                    .dataType
-                                                    .isNotEmpty) ...[
-                                                  const SizedBox(width: 6),
-                                                  Container(
-                                                    padding:
-                                                        const EdgeInsets.symmetric(
-                                                          horizontal: 5,
-                                                          vertical: 1.5,
-                                                        ),
-                                                    decoration: BoxDecoration(
-                                                      color: Colors.teal
-                                                          .withValues(
-                                                            alpha: widget.isDark
-                                                                ? 0.25
-                                                                : 0.12,
-                                                          ),
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                            4,
-                                                          ),
-                                                      border: Border.all(
-                                                        color: Colors.teal
-                                                            .withValues(
-                                                              alpha:
-                                                                  widget.isDark
-                                                                  ? 0.4
-                                                                  : 0.25,
-                                                            ),
-                                                        width: 0.8,
-                                                      ),
-                                                    ),
-                                                    child: Text(
-                                                      opt.dataType,
-                                                      style: TextStyle(
-                                                        fontSize: 10,
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                        color: widget.isDark
-                                                            ? Colors.tealAccent
-                                                            : Colors
-                                                                  .teal
-                                                                  .shade700,
-                                                        fontFamily:
-                                                            'Consolas, monospace',
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ],
                                               ],
-                                            ),
+                                            ],
                                           ),
                                         );
                                       },
@@ -3001,6 +3165,7 @@ class _TableCardState extends State<_TableCard> {
                                         width: 1.2,
                                       ),
                                     ),
+                                    onSubmitted: (_) => onFieldSubmitted(),
                                     onChanged: (val) => widget.onChanged(
                                       widget.table.copyWith(
                                         columns: val.trim(),
@@ -3312,65 +3477,66 @@ class _FilterRowState extends State<_FilterRow> {
                         ),
                         itemBuilder: (context, index) {
                           final opt = options.elementAt(index);
-                          return InkWell(
+                          return _AutocompleteOptionTile(
+                            index: index,
+                            isDark: widget.isDark,
+                            highlightColor: Colors.orangeAccent,
                             onTap: () => onSelected(opt),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 6,
-                              ),
-                              child: Row(
-                                children: [
-                                  const Icon(
-                                    Icons.vpn_key_outlined,
-                                    size: 13,
-                                    color: Colors.orangeAccent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.vpn_key_outlined,
+                                  size: 13,
+                                  color: Colors.orangeAccent,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    opt.name,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      fontFamily: 'Consolas, monospace',
+                                    ),
                                   ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
+                                ),
+                                if (opt.dataType.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 1.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.blue.withValues(
+                                        alpha: widget.isDark ? 0.25 : 0.12,
+                                      ),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: Colors.blue.withValues(
+                                          alpha: widget.isDark ? 0.4 : 0.25,
+                                        ),
+                                        width: 0.8,
+                                      ),
+                                    ),
                                     child: Text(
-                                      opt.name,
-                                      style: const TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
+                                      opt.dataType,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w500,
+                                        color: widget.isDark
+                                            ? Colors.lightBlueAccent
+                                            : Colors.blue.shade700,
                                         fontFamily: 'Consolas, monospace',
                                       ),
                                     ),
                                   ),
-                                  if (opt.dataType.isNotEmpty) ...[
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 1.5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: Colors.blue.withValues(
-                                          alpha: widget.isDark ? 0.25 : 0.12,
-                                        ),
-                                        borderRadius: BorderRadius.circular(4),
-                                        border: Border.all(
-                                          color: Colors.blue.withValues(
-                                            alpha: widget.isDark ? 0.4 : 0.25,
-                                          ),
-                                          width: 0.8,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        opt.dataType,
-                                        style: TextStyle(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w500,
-                                          color: widget.isDark
-                                              ? Colors.lightBlueAccent
-                                              : Colors.blue.shade700,
-                                          fontFamily: 'Consolas, monospace',
-                                        ),
-                                      ),
-                                    ),
-                                  ],
                                 ],
-                              ),
+                              ],
                             ),
                           );
                         },
@@ -3423,6 +3589,7 @@ class _FilterRowState extends State<_FilterRow> {
                           width: 1.2,
                         ),
                       ),
+                      onSubmitted: (_) => onFieldSubmitted(),
                       onChanged: (k) => widget.onUpdate(k, _valCtrl.text),
                     );
                   },

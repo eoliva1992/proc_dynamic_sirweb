@@ -113,7 +113,8 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
     super.didUpdateWidget(old);
     if (!identical(old.result, widget.result)) {
       // Verificamos si solo se anexaron filas al mismo resultado (mismas columnas y mayor cantidad de filas)
-      final isAppendOnly = old.result != null &&
+      final isAppendOnly =
+          old.result != null &&
           widget.result != null &&
           old.result!.columns.length == widget.result!.columns.length &&
           widget.result!.rows.length >= old.result!.rows.length &&
@@ -1109,6 +1110,12 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
               Icons.playlist_play_rounded,
               'F5 — ejecutar todo el script',
             ),
+            const SizedBox(height: 4),
+            _buildEmptyHint(
+              cs,
+              Icons.account_tree_outlined,
+              'F10 — plan de ejecución (Explain Plan)',
+            ),
           ],
         ),
       );
@@ -1157,7 +1164,9 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
               color: isDark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA),
               border: Border(
                 top: BorderSide(
-                  color: isDark ? const Color(0xFF30363D) : cs.outlineVariant.withValues(alpha: 0.8),
+                  color: isDark
+                      ? const Color(0xFF30363D)
+                      : cs.outlineVariant.withValues(alpha: 0.8),
                   width: 1.0,
                 ),
               ),
@@ -1496,7 +1505,8 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
                                 },
                                 onHorizontalDragUpdate: (details) {
                                   final currentW = widths[c];
-                                  final newW = (currentW + details.delta.dx).clamp(48.0, 900.0);
+                                  final newW = (currentW + details.delta.dx)
+                                      .clamp(48.0, 900.0);
                                   setState(() {
                                     _customColumnWidths[rawColIdx] = newW;
                                     _cachedWidths = null;
@@ -1511,7 +1521,9 @@ class _SqlResultsGridState extends State<SqlResultsGrid> {
                                     width: 1.5,
                                     height: 14,
                                     decoration: BoxDecoration(
-                                      color: cs.outlineVariant.withValues(alpha: 0.4),
+                                      color: cs.outlineVariant.withValues(
+                                        alpha: 0.4,
+                                      ),
                                       borderRadius: BorderRadius.circular(1),
                                     ),
                                   ),
@@ -2470,8 +2482,7 @@ class _ColumnsSelectorPopoverState extends State<_ColumnsSelectorPopover> {
                             ),
                           ),
                           Tooltip(
-                            message:
-                                'Ocultar todas excepto la primera columna',
+                            message: 'Ocultar todas excepto la primera columna',
                             child: InkWell(
                               borderRadius: BorderRadius.circular(4),
                               onTap: onlyFirstVisible

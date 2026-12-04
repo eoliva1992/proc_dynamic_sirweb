@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
@@ -15,6 +17,8 @@ import '../../services/sirweb_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
+import '../git_repository_config_dialog.dart';
+import 'git_auth_recovery_dialog.dart';
 import 'git_terminal_console.dart';
 import 'script_code_editor_dialog.dart';
 
@@ -49,13 +53,16 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   String _currentBranch = '';
   String _remoteUrl = '';
   String _localPath = '';
+  bool _isTicketOverride = false;
   GitAuthType _authType = GitAuthType.token;
+  String _username = '';
   String _token = '';
 
   bool _loading = true;
   bool _executing = false;
   String _stepStatus = '';
   String? _errorMessage;
+  bool _isAuthError = false;
 
   final List<GitCommandLog> _commandLogs = [];
   List<ExportedDeployFile> _exportedFiles = [];
@@ -88,15 +95,17 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   }
 
   Future<void> _initContext() async {
-    final config = await GitRepositoryConfigService().getConfig();
+    final configService = GitRepositoryConfigService();
+    final config = await configService.getConfig();
+    final resolved = await configService.resolveEffectiveLocalRepo(
+      widget.ticket,
+    );
 
-    final remote = widget.ticket.rutaRepositorio?.isNotEmpty == true
-        ? widget.ticket.rutaRepositorio!
+    final remote = widget.ticket.rutaRepositorio?.trim().isNotEmpty == true
+        ? widget.ticket.rutaRepositorio!.trim()
         : config.rutaRepositorio;
 
-    final local = widget.ticket.rutaDirectorioLocal?.isNotEmpty == true
-        ? widget.ticket.rutaDirectorioLocal!
-        : config.rutaDirectorioLocal;
+    final local = resolved.path;
 
     String branch = '';
     if (local.isNotEmpty && Directory(local).existsSync()) {
@@ -114,11 +123,107 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     setState(() {
       _remoteUrl = remote;
       _localPath = local;
+      _isTicketOverride = resolved.isTicketOverride;
       _currentBranch = branch;
       _authType = config.authType;
+      _username = config.gitUsername;
       _token = config.personalAccessToken;
       _loading = false;
     });
+  }
+
+  Future<void> _openGlobalGitConfig() async {
+    await GitRepositoryConfigDialog.show(
+      context,
+      onConfigChanged: () {
+        _initContext();
+      },
+    );
+  }
+
+  Future<void> _pickTicketOverrideRepo() async {
+    final ticketId = widget.ticket.id.trim();
+    final selected = await FilePicker.getDirectoryPath(
+      dialogTitle:
+          'Seleccionar clon Git local para este ticket (con carpeta .git)',
+      initialDirectory: _localPath.isNotEmpty ? _localPath : null,
+    );
+    if (selected == null || selected.trim().isEmpty) return;
+    final trimmed = selected.trim();
+    if (!GitService.hasDotGitSync(trimmed)) {
+      AppToast.warning(
+        'La carpeta seleccionada no contiene un repositorio Git (.git)',
+      );
+    }
+    if (ticketId.isNotEmpty) {
+      await GitRepositoryConfigService().saveTicketLocalRepoOverride(
+        ticketId,
+        trimmed,
+      );
+    } else {
+      final cfg = await GitRepositoryConfigService().getConfig();
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: cfg.rutaRepositorio,
+        rutaDirectorioLocal: trimmed,
+        authType: cfg.authType,
+        gitUsername: cfg.gitUsername,
+        personalAccessToken: cfg.personalAccessToken,
+      );
+    }
+    await _initContext();
+  }
+
+  Future<void> _clearTicketOverrideRepo() async {
+    final ticketId = widget.ticket.id.trim();
+    if (ticketId.isEmpty) return;
+    await GitRepositoryConfigService().clearTicketLocalRepoOverride(ticketId);
+    await _initContext();
+  }
+
+  Future<void> _openAuthRecoveryAndRetry({
+    String? errorDetail,
+    bool retryAfterAuth = true,
+  }) async {
+    final authenticated = await GitAuthRecoveryDialog.show(
+      context,
+      remoteUrl: _remoteUrl,
+      errorDetail: errorDetail,
+    );
+    if (!mounted) return;
+    if (authenticated) {
+      await _initContext();
+      if (!mounted) return;
+      if (retryAfterAuth) {
+        await _executeGenerateAndPush(allowAutoAuthPrompt: false);
+      }
+    }
+  }
+
+  Future<void> _openRemoteRepository() async {
+    final webUrl = GitService.buildWebRepositoryUrl(
+      remoteUrl: _remoteUrl,
+      branchName: _currentBranch,
+    );
+    if (webUrl.isEmpty) {
+      AppToast.warning('El enlace remoto al repositorio no está configurado');
+      return;
+    }
+    final uri = Uri.tryParse(webUrl);
+    if (uri == null || !uri.hasScheme) {
+      AppToast.error('La URL del repositorio no es válida: $webUrl');
+      return;
+    }
+    try {
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched) {
+        AppToast.error('No se pudo abrir el repositorio en el navegador');
+      }
+    } catch (e) {
+      AppToast.error('Error al abrir el repositorio: $e');
+    }
   }
 
   String? _selectedCategoryFilter;
@@ -197,7 +302,9 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     );
   }
 
-  Future<void> _executeGenerateAndPush() async {
+  Future<void> _executeGenerateAndPush({
+    bool allowAutoAuthPrompt = true,
+  }) async {
     if (_selectedArtifactKeys.isEmpty) {
       AppToast.warning('Selecciona al menos un archivo para hacer push');
       return;
@@ -211,18 +318,25 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
     if (_localPath.isEmpty || !Directory(_localPath).existsSync()) {
       AppToast.error(
-        'La carpeta local del proyecto no está configurada o no existe en disco',
+        'La ruta del repositorio Git local no está configurada o no existe en disco',
       );
+      return;
+    }
+
+    if (!GitService.hasDotGitSync(_localPath)) {
+      AppToast.error(
+        'La carpeta configurada no contiene un repositorio Git (.git)',
+      );
+      setState(() {
+        _isAuthError = false;
+        _errorMessage =
+            'La ruta local configurada no contiene un repositorio Git (.git):\n$_localPath\n\nConfigura la ruta del clon Git antes de continuar.';
+      });
       return;
     }
 
     if (_remoteUrl.isEmpty) {
       AppToast.error('El enlace remoto al repositorio no está configurado');
-      return;
-    }
-
-    if (!Directory(_localPath).existsSync()) {
-      AppToast.error('La carpeta local del proyecto no existe en disco');
       return;
     }
 
@@ -234,9 +348,10 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       testFile.deleteSync();
     } catch (e) {
       AppToast.error(
-        'Sin permisos de escritura en la carpeta local del proyecto',
+        'Sin permisos de escritura en la carpeta local del repositorio',
       );
       setState(() {
+        _isAuthError = false;
         _errorMessage =
             'No hay permisos de escritura en la carpeta seleccionada:\n$_localPath\n\nDetalle: $e';
       });
@@ -246,12 +361,21 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     setState(() {
       _executing = true;
       _errorMessage = null;
+      _isAuthError = false;
       _stepStatus = 'Extrayendo y generando scripts SQL de hotfix...';
       _commandLogs.clear();
     });
 
+    String? detectedAuthFailureDetail;
+
     try {
-      // 1. Generar scripts directamente en la carpeta local de scripts (sin .xlsx ni paseambientescript)
+      if (_authType == GitAuthType.token && _token.trim().isEmpty) {
+        detectedAuthFailureDetail =
+            'El modo de autenticación actual es Token PAT, pero no hay ningún token configurado.';
+        throw Exception(detectedAuthFailureDetail);
+      }
+
+      // 1. Generar scripts directamente en el clon Git local (sin .xlsx ni paseambientescript)
       final exporter = DeployTicketExporterService.instance;
       final filteredTicket = _buildFilteredTicket();
       final exported = await exporter.exportarScriptsHotfix(
@@ -373,7 +497,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         throw Exception('Error en commit: ${commitRes.output}');
       }
 
-      // 5. Push al servidor remoto con autorización (Token PAT / SSH)
+      // 5. Push al servidor remoto con autorización (Token PAT / Sistema GCM / SSH)
       setState(
         () => _stepStatus =
             'Haciendo push de $_currentBranch al servidor remoto...',
@@ -382,31 +506,45 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         branchName: _currentBranch,
         remoteUrl: _remoteUrl,
         authType: _authType,
+        username: _username,
         token: _token,
         description:
             'Subiendo rama $_currentBranch al servidor remoto (git push origin $_currentBranch)',
       );
       if (!pushRes.isSuccess) {
-        throw Exception('Error en push remoto: ${pushRes.output}');
+        final pushDetail = pushRes.output.isNotEmpty
+            ? pushRes.output
+            : pushRes.stderr;
+        if (GitService.isAuthenticationError(pushDetail)) {
+          detectedAuthFailureDetail = pushDetail;
+        }
+        throw Exception('Error en push remoto: $pushDetail');
       }
 
-      // 5b. Generar archivos locales de publicación (.xlsx y auditoría) en <raíz>/publish
+      // 5b. Generar archivos locales de publicación (.xlsx y auditoría) en la carpeta de archivos del ticket (si existe) o en <_localPath>/publish
       setState(
         () => _stepStatus =
             'Generando archivos de publicación en carpeta publish/...',
       );
-      final publishDirPath = '$_localPath${Platform.pathSeparator}publish';
+      final ticketExportRoot =
+          await DeployTicketExporterService.getExportRootDir(
+            ticket: widget.ticket,
+            includeGlobalFallback: false,
+          );
+      final basePublishRoot =
+          (ticketExportRoot != null &&
+              ticketExportRoot.trim().isNotEmpty &&
+              Directory(ticketExportRoot.trim()).existsSync())
+          ? ticketExportRoot.trim()
+          : _localPath;
+      final publishDirPath = '$basePublishRoot${Platform.pathSeparator}publish';
       await exporter.generarPublishHotfix(
         ticket: filteredTicket,
         exportedScripts: exported,
         publishDirectoryPath: publishDirPath,
       );
-      await DeployTicketExporterService.saveExportRootDir(
-        _localPath,
-        ticketId: widget.ticket.id,
-      );
 
-      // 6. Actualizar ticket en el servidor con los enlaces del hotfix
+      // 6. Actualizar ticket en el servidor con el enlace remoto (sin pisar rutaDirectorioLocal de archivos)
       setState(
         () => _stepStatus = 'Guardando enlace de hotfix en el servidor...',
       );
@@ -418,7 +556,6 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
       final updatedTicket = widget.ticket.copyWith(
         rutaRepositorio: _remoteUrl,
-        rutaDirectorioLocal: _localPath,
         usuarioActualiza: activeUser,
       );
 
@@ -434,10 +571,22 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     } catch (e) {
       AppLog.instance.error('Error en Push Hotfix: $e', source: 'PushHotfix');
       if (!mounted) return;
+      final cleanError = e.toString().replaceFirst('Exception: ', '');
+      final isAuth =
+          detectedAuthFailureDetail != null ||
+          GitService.isAuthenticationError(cleanError);
       setState(() {
         _executing = false;
-        _errorMessage = e.toString().replaceFirst('Exception: ', '');
+        _errorMessage = cleanError;
+        _isAuthError = isAuth;
       });
+
+      if (isAuth && allowAutoAuthPrompt) {
+        await _openAuthRecoveryAndRetry(
+          errorDetail: detectedAuthFailureDetail ?? cleanError,
+          retryAfterAuth: true,
+        );
+      }
     }
   }
 
@@ -536,6 +685,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                         children: [
                           const Text(
                             'Generar Scripts y Realizar Push',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               fontSize: 14.5,
@@ -546,6 +697,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           const SizedBox(height: 2),
                           Text(
                             'Rama: $_currentBranch | Ticket #${widget.ticket.numeroSolicitud}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 11.5,
                               color: Color(0xFFA7F3D0), // Emerald-200
@@ -554,6 +707,31 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           ),
                         ],
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.public_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Abrir repositorio remoto en el navegador',
+                      onPressed: _openRemoteRepository,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.lock_person_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Autenticar Git (PAT / Sistema GCM / SSH)',
+                      onPressed: _executing
+                          ? null
+                          : () => _openAuthRecoveryAndRetry(
+                              retryAfterAuth: false,
+                            ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.settings_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Configurar Repositorio Git Global',
+                      onPressed: _executing ? null : _openGlobalGitConfig,
                     ),
                     IconButton(
                       icon: const Icon(Icons.close_rounded, size: 20),
@@ -695,16 +873,89 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                       const SizedBox(width: 6),
                                       Expanded(
                                         child: Text(
-                                          'Carpeta local: $_localPath',
+                                          'Clon Git local${_isTicketOverride ? " (ticket)" : " (global)"}: ${_localPath.isEmpty ? "(No configurado)" : _localPath}',
                                           style: TextStyle(
                                             fontSize: 11,
                                             fontFamily: 'Consolas, monospace',
-                                            color: isDark
-                                                ? Colors.white70
-                                                : Colors.black87,
+                                            color: _localPath.isEmpty
+                                                ? Colors.amber.shade700
+                                                : (isDark
+                                                      ? Colors.white70
+                                                      : Colors.black87),
                                           ),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      TextButton.icon(
+                                        onPressed: _executing
+                                            ? null
+                                            : _pickTicketOverrideRepo,
+                                        icon: const Icon(
+                                          Icons.drive_folder_upload_rounded,
+                                          size: 13,
+                                        ),
+                                        label: const Text(
+                                          'Cambiar ruta',
+                                          style: TextStyle(fontSize: 10.5),
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                      ),
+                                      if (_isTicketOverride) ...[
+                                        const SizedBox(width: 4),
+                                        TextButton(
+                                          onPressed: _executing
+                                              ? null
+                                              : _clearTicketOverrideRepo,
+                                          style: TextButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize
+                                                .shrinkWrap,
+                                          ),
+                                          child: const Text(
+                                            'Usar global',
+                                            style: TextStyle(fontSize: 10.5),
+                                          ),
+                                        ),
+                                      ],
+                                      const SizedBox(width: 4),
+                                      TextButton.icon(
+                                        onPressed: _executing
+                                            ? null
+                                            : _openGlobalGitConfig,
+                                        icon: const Icon(
+                                          Icons.settings_outlined,
+                                          size: 13,
+                                        ),
+                                        label: const Text(
+                                          'Config. Git',
+                                          style: TextStyle(fontSize: 10.5),
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
                                         ),
                                       ),
                                     ],
@@ -747,13 +998,53 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                             : Colors.black54,
                                       ),
                                       const SizedBox(width: 6),
-                                      Text(
-                                        'Autorización: ${_authType == GitAuthType.token ? "HTTPS (Token PAT)" : "SSH (Clave local)"}',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: isDark
-                                              ? Colors.white70
-                                              : Colors.black87,
+                                      Expanded(
+                                        child: Text(
+                                          'Autorización: ${_authType == GitAuthType.token ? "HTTPS (Token PAT)" : (_authType == GitAuthType.system ? "Sistema / GCM (Navegador)" : "SSH (Clave local)")}',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: isDark
+                                                ? Colors.white70
+                                                : Colors.black87,
+                                          ),
+                                        ),
+                                      ),
+                                      IconButton(
+                                        onPressed: _openRemoteRepository,
+                                        icon: const Icon(
+                                          Icons.public_rounded,
+                                          size: 14,
+                                        ),
+                                        tooltip:
+                                            'Ir al repositorio remoto en el navegador',
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.all(4),
+                                        constraints: const BoxConstraints(),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      TextButton.icon(
+                                        onPressed: _executing
+                                            ? null
+                                            : () => _openAuthRecoveryAndRetry(
+                                                retryAfterAuth: false,
+                                              ),
+                                        icon: const Icon(
+                                          Icons.lock_person_rounded,
+                                          size: 13,
+                                        ),
+                                        label: const Text(
+                                          'Autenticar',
+                                          style: TextStyle(fontSize: 10.5),
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
                                         ),
                                       ),
                                     ],
@@ -1016,6 +1307,37 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                                         ),
                                                       ),
                                                       const SizedBox(width: 4),
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 5,
+                                                              vertical: 1.5,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: isDark
+                                                              ? Colors.white10
+                                                              : Colors
+                                                                    .grey
+                                                                    .shade200,
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                4,
+                                                              ),
+                                                        ),
+                                                        child: Text(
+                                                          '#${art.nuOrden}',
+                                                          style: TextStyle(
+                                                            fontSize: 10,
+                                                            fontWeight:
+                                                                FontWeight.w700,
+                                                            color: isDark
+                                                                ? Colors.white70
+                                                                : Colors
+                                                                      .black87,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 6),
                                                       _badge(
                                                         art.categoria,
                                                         art.color,
@@ -1155,23 +1477,69 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                     ),
                                   ),
                                 ),
-                                child: Row(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
                                   children: [
-                                    Icon(
-                                      Icons.error_outline_rounded,
-                                      color: Colors.red.shade400,
-                                      size: 18,
+                                    Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Icon(
+                                          _isAuthError
+                                              ? Icons.lock_person_rounded
+                                              : Icons.error_outline_rounded,
+                                          color: Colors.red.shade400,
+                                          size: 18,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            _errorMessage!,
+                                            style: TextStyle(
+                                              color: Colors.red.shade300,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        _errorMessage!,
-                                        style: TextStyle(
-                                          color: Colors.red.shade300,
-                                          fontSize: 12,
+                                    if (_isAuthError) ...[
+                                      const SizedBox(height: 10),
+                                      Align(
+                                        alignment: Alignment.centerRight,
+                                        child: FilledButton.icon(
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor:
+                                                Colors.amber.shade700,
+                                            foregroundColor: Colors.black,
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(7),
+                                            ),
+                                          ),
+                                          onPressed: _executing
+                                              ? null
+                                              : () => _openAuthRecoveryAndRetry(
+                                                  errorDetail: _errorMessage,
+                                                  retryAfterAuth: true,
+                                                ),
+                                          icon: const Icon(
+                                            Icons.login_rounded,
+                                            size: 16,
+                                          ),
+                                          label: const Text(
+                                            'Autenticar y Reintentar Push',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
                                         ),
                                       ),
-                                    ),
+                                    ],
                                   ],
                                 ),
                               ),
@@ -1231,7 +1599,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                       ),
                       onPressed: (_executing || _selectedArtifactKeys.isEmpty)
                           ? null
-                          : _executeGenerateAndPush,
+                          : () => _executeGenerateAndPush(),
                       icon: _executing
                           ? const SizedBox(
                               width: 16,
@@ -1318,13 +1686,27 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   }
 
   Future<void> _openArtifactInEditor(_ArtifactItem item) async {
+    final rawLower = item.nombre.trim().toLowerCase();
+    final normalizedBase = DeployTicketOrderItem.normalizeNameForIdentity(
+      item.categoria,
+      item.nombre,
+    ).replaceAll(RegExp(r'\s+'), '_');
+    final searchToken = item.categoria == 'RSQL'
+        ? '${normalizedBase}reverse'
+        : normalizedBase;
+
+    bool matchesGeneratedFileName(String fileName) {
+      final lower = fileName.toLowerCase();
+      return lower == rawLower ||
+          lower.contains(rawLower) ||
+          (searchToken.isNotEmpty && lower.contains(searchToken));
+    }
+
     // Si ya existe un archivo en disco generado para este artefacto
     if (_localPath.isNotEmpty && Directory(_localPath).existsSync()) {
       // 1. Buscar si coincide en _exportedFiles
       final matchExported = _exportedFiles.where(
-        (e) =>
-            e.nombreArchivo.toLowerCase().contains(item.nombre.toLowerCase()) ||
-            e.nombreArchivo.toLowerCase() == item.nombre.toLowerCase(),
+        (e) => matchesGeneratedFileName(e.nombreArchivo),
       );
       if (matchExported.isNotEmpty) {
         final f = File(matchExported.first.rutaCompleta);
@@ -1344,7 +1726,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         for (final entity in list) {
           if (entity is File) {
             final fileName = entity.path.split(Platform.pathSeparator).last;
-            if (fileName.toLowerCase().contains(item.nombre.toLowerCase())) {
+            if (matchesGeneratedFileName(fileName)) {
               _openScriptEditor(filePath: entity.path, scriptName: fileName);
               return;
             }
@@ -1416,14 +1798,18 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   }
 
   List<_ArtifactItem> _collectArtifacts() {
-    final list = <_ArtifactItem>[];
+    final bucketsByKey = <String, List<_ArtifactItem>>{};
 
     void addStrings(List<String> items, String category, MaterialColor color) {
       var idx = 0;
       for (final item in items) {
         final name = item.trim();
         if (name.isEmpty) continue;
-        list.add(_ArtifactItem(name, category, color, categoryIndex: idx));
+        final idKey =
+            '$category::${DeployTicketOrderItem.normalizeNameForIdentity(category, name)}';
+        bucketsByKey
+            .putIfAbsent(idKey, () => [])
+            .add(_ArtifactItem(name, category, color, categoryIndex: idx));
         idx++;
       }
     }
@@ -1437,15 +1823,19 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       for (final item in items) {
         final name = item.nombre.trim();
         if (name.isEmpty) continue;
-        list.add(
-          _ArtifactItem(
-            name,
-            category,
-            color,
-            categoryIndex: idx,
-            contenidoDirecto: item.contenido,
-          ),
-        );
+        final idKey =
+            '$category::${DeployTicketOrderItem.normalizeNameForIdentity(category, name)}';
+        bucketsByKey
+            .putIfAbsent(idKey, () => [])
+            .add(
+              _ArtifactItem(
+                name,
+                category,
+                color,
+                categoryIndex: idx,
+                contenidoDirecto: item.contenido,
+              ),
+            );
         idx++;
       }
     }
@@ -1460,7 +1850,16 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     addStrings(widget.ticket.triggers, 'TRG', Colors.cyan);
     addScripts(widget.ticket.bloqueLogico, 'BLK', Colors.pink);
 
-    return list;
+    final ordered = <_ArtifactItem>[];
+    for (final orderItem in widget.ticket.resolvedExecutionOrder()) {
+      final bucket = bucketsByKey[orderItem.identityKey];
+      if (bucket != null && bucket.isNotEmpty) {
+        final matched = bucket.removeAt(0);
+        ordered.add(matched.copyWithOrder(ordered.length + 1));
+      }
+    }
+
+    return ordered;
   }
 }
 
@@ -1469,6 +1868,7 @@ class _ArtifactItem {
   final String categoria;
   final MaterialColor color;
   final int categoryIndex;
+  final int nuOrden;
   final String? contenidoDirecto;
 
   const _ArtifactItem(
@@ -1476,8 +1876,18 @@ class _ArtifactItem {
     this.categoria,
     this.color, {
     this.categoryIndex = 0,
+    this.nuOrden = 1,
     this.contenidoDirecto,
   });
+
+  _ArtifactItem copyWithOrder(int nextOrder) => _ArtifactItem(
+    nombre,
+    categoria,
+    color,
+    categoryIndex: categoryIndex,
+    nuOrden: nextOrder,
+    contenidoDirecto: contenidoDirecto,
+  );
 
   String get selectionKey => '$categoria::$categoryIndex::$nombre';
 }

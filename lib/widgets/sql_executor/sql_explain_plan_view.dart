@@ -84,7 +84,7 @@ class _SqlExplainPlanViewState extends State<SqlExplainPlanView> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Ubicá el cursor en la consulta y presioná el botón de árbol en la barra',
+              'Ubicá el cursor o seleccioná la consulta y presioná F10 (o el botón de árbol en la barra)',
               style: TextStyle(
                 fontSize: 11,
                 color: cs.onSurfaceVariant.withValues(alpha: 0.5),

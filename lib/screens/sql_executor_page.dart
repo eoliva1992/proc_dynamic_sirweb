@@ -11,7 +11,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../models/sql_execution.dart' show SqlStatement, SqlDdlError;
+import '../models/sql_execution.dart' show SqlStatement, SqlResolvedError;
 import '../providers/procedimientos_provider.dart';
 import '../services/backup_service.dart';
 import '../services/local_file_service.dart';
@@ -72,6 +72,7 @@ class SqlExecutorPage extends StatefulWidget {
 class _SqlExecutorPageState extends State<SqlExecutorPage>
     with SingleTickerProviderStateMixin {
   final _monacoCtrl = MonacoEditorController();
+  final _monacoCtrl2 = MonacoEditorController();
   late final TabController _resultTabCtrl = TabController(
     length: 5,
     vsync: this,
@@ -91,6 +92,15 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
       initialFilePath: widget.initialFilePath,
     );
     _stateCtrl.getSelectedText = _monacoCtrl.getSelectedText;
+    _stateCtrl.getSelectionRange = () async {
+      final info = await _monacoCtrl.getSelectionInfo();
+      if (info == null) return null;
+      return (
+        text: info.text,
+        startLine: info.startLine,
+        startColumn: info.startColumn,
+      );
+    };
     _stateCtrl.ensureUsuario = () async {
       await showUsuarioDialog(context);
       return procedimientosProvider.cdUsuario.trim().isNotEmpty;
@@ -104,7 +114,8 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
         ambiente: _stateCtrl.ambiente,
       );
     };
-    _stateCtrl.onDdlCompilationErrors = _handleDdlCompilationErrors;
+    _stateCtrl.onExecutionErrorsChanged = _handleExecutionErrorsChanged;
+    _stateCtrl.onNavigateToError = _jumpToEditorError;
     _stateCtrl.onTabChangeRequested = (idx) {
       if (mounted && _resultTabCtrl.index != idx) {
         _resultTabCtrl.index = idx;
@@ -120,35 +131,28 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
     });
   }
 
-  void _handleDdlCompilationErrors(
-    SqlStatement stmt,
-    List<SqlDdlError> errors,
-  ) {
+  void _handleExecutionErrorsChanged(List<SqlResolvedError> errors) {
     if (errors.isEmpty) {
       _monacoCtrl.clearErrors(owner: 'oracle-compile');
+      if (_stateCtrl.splitMode != EditorSplitMode.none) {
+        _monacoCtrl2.clearErrors(owner: 'oracle-compile');
+      }
       return;
     }
-    // Mapea la posición de los errores relativa a la sentencia
-    // Oracle reporta líneas 1-based relativas al inicio del DDL.
-    final baseLine = stmt.startLine; // 0-based
-    final monacoErrors = <MonacoError>[];
-    for (final err in errors) {
-      final lineOffset = (err.line != null && err.line! > 0)
-          ? (err.line! - 1)
-          : 0;
-      final targetLine = baseLine + lineOffset + 1; // 1-based para Monaco
-      final targetCol = (err.position != null && err.position! > 0)
-          ? err.position!
-          : 1;
-      monacoErrors.add(
-        MonacoError(
-          line: targetLine,
-          col: targetCol,
-          message: err.text ?? 'Error de compilación en Oracle',
-        ),
-      );
-    }
+    final monacoErrors = [
+      for (final err in errors)
+        MonacoError(line: err.line, col: err.column, message: err.message),
+    ];
     _monacoCtrl.setErrors(monacoErrors, owner: 'oracle-compile');
+    if (_stateCtrl.splitMode != EditorSplitMode.none) {
+      _monacoCtrl2.setErrors(monacoErrors, owner: 'oracle-compile');
+    }
+  }
+
+  void _jumpToEditorError(int line, int column) {
+    if (!mounted) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    _monacoCtrl.goToPosition(line, column: column, focusEditor: true);
   }
 
   Future<bool> _confirmProdExecution(SqlStatement stmt) async {
@@ -202,6 +206,7 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
+    _monacoCtrl2.dispose();
     _resultTabCtrl.dispose();
     _stateCtrl.dispose();
     super.dispose();
@@ -401,11 +406,13 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
     _workspaceIsDark = isDark;
     return _workspaceCache = _SqlEditorWorkspace(
       monacoCtrl: _monacoCtrl,
+      monacoCtrl2: _monacoCtrl2,
       stateCtrl: _stateCtrl,
       resultTabCtrl: _resultTabCtrl,
       isDark: isDark,
       initialSnippet: widget.initialSnippet,
       onGenerateDml: _onGenerateDml,
+      onJumpToError: _jumpToEditorError,
       onSave: () => unawaited(_saveLocalSqlFile()),
       onSaveAs: () => unawaited(_saveLocalSqlFile(saveAs: true)),
       onCodeChanged: _onEditorCodeChanged,
@@ -427,6 +434,8 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
             const SingleActivator(LogicalKeyboardKey.enter, control: true):
                 _stateCtrl.runCurrentOrSelection,
             const SingleActivator(LogicalKeyboardKey.f5): _stateCtrl.runAll,
+            const SingleActivator(LogicalKeyboardKey.f10):
+                _stateCtrl.runExplainPlan,
             const SingleActivator(LogicalKeyboardKey.escape): () {
               if (_stateCtrl.running) _stateCtrl.cancel();
             },
@@ -584,10 +593,12 @@ class _SqlProgressBar extends StatelessWidget {
 class _SqlEditorWorkspace extends StatefulWidget {
   const _SqlEditorWorkspace({
     required this.monacoCtrl,
+    required this.monacoCtrl2,
     required this.stateCtrl,
     required this.resultTabCtrl,
     required this.isDark,
     required this.onGenerateDml,
+    this.onJumpToError,
     this.initialSnippet,
     this.onSave,
     this.onSaveAs,
@@ -595,11 +606,13 @@ class _SqlEditorWorkspace extends StatefulWidget {
   });
 
   final MonacoEditorController monacoCtrl;
+  final MonacoEditorController monacoCtrl2;
   final SqlExecutorStateController stateCtrl;
   final TabController resultTabCtrl;
   final bool isDark;
   final String? initialSnippet;
   final ValueChanged<List<int>> onGenerateDml;
+  final void Function(int line, int col)? onJumpToError;
   final VoidCallback? onSave;
   final VoidCallback? onSaveAs;
   final ValueChanged<String>? onCodeChanged;
@@ -612,14 +625,7 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
   Offset? _detachedPosition;
   double _detachedWidth = 720;
   double _detachedHeight = 380;
-  final MonacoEditorController _monacoCtrl2 = MonacoEditorController();
   bool _isSyncing = false;
-
-  @override
-  void dispose() {
-    _monacoCtrl2.dispose();
-    super.dispose();
-  }
 
   void _onWindowDrag(Offset delta, Size workspaceSize) {
     setState(() {
@@ -661,8 +667,10 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
     final stateCtrl = widget.stateCtrl;
     final isDark = widget.isDark;
     final monacoCtrl = widget.monacoCtrl;
+    final monacoCtrl2 = widget.monacoCtrl2;
     final resultTabCtrl = widget.resultTabCtrl;
     final onGenerateDml = widget.onGenerateDml;
+    final onJumpToError = widget.onJumpToError;
     final onSave = widget.onSave;
     final onSaveAs = widget.onSaveAs;
 
@@ -708,18 +716,19 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
                   if (stateCtrl.splitMode != EditorSplitMode.none &&
                       !_isSyncing) {
                     _isSyncing = true;
-                    _monacoCtrl2.setText(code);
+                    monacoCtrl2.setText(code);
                     _isSyncing = false;
                   }
                 },
                 onCursorChanged: (line, col) => stateCtrl.setCursor(line, col),
                 onExecuteCurrent: stateCtrl.runCurrentOrSelection,
                 onExecuteAll: stateCtrl.runAll,
+                onExplainPlan: stateCtrl.runExplainPlan,
                 onSave: onSave,
                 onSaveAs: onSaveAs,
               ),
               secondaryBuilder: (context) => MonacoEditorWidget(
-                controller: _monacoCtrl2,
+                controller: monacoCtrl2,
                 initialCode: stateCtrl.text,
                 language: 'plsql',
                 darkTheme: isDark,
@@ -736,6 +745,7 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
                 onCursorChanged: (line, col) => stateCtrl.setCursor(line, col),
                 onExecuteCurrent: stateCtrl.runCurrentOrSelection,
                 onExecuteAll: stateCtrl.runAll,
+                onExplainPlan: stateCtrl.runExplainPlan,
                 onSave: onSave,
                 onSaveAs: onSaveAs,
               ),
@@ -777,6 +787,7 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
                         onReplay: (e) {
                           monacoCtrl.insertTextAtCursor(e.statementPreview);
                         },
+                        onJumpToError: onJumpToError,
                         onClearLog: stateCtrl.clearLog,
                         onClearHttpTraces: stateCtrl.clearHttpTraces,
                         isDetached: false,
@@ -839,6 +850,7 @@ class _SqlEditorWorkspaceState extends State<_SqlEditorWorkspace> {
                           onReplay: (e) {
                             monacoCtrl.insertTextAtCursor(e.statementPreview);
                           },
+                          onJumpToError: onJumpToError,
                           onClearLog: stateCtrl.clearLog,
                           onClearHttpTraces: stateCtrl.clearHttpTraces,
                           isDetached: true,

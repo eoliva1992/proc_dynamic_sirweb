@@ -42,6 +42,10 @@ void main() {
         find.byTooltip('Ejecutar sentencia actual / selección (Ctrl+Enter)'),
         findsOneWidget,
       );
+      expect(
+        find.byTooltip('Plan de ejecución del SELECT actual / selección (F10)'),
+        findsOneWidget,
+      );
     },
   );
 

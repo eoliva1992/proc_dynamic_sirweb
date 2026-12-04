@@ -158,4 +158,41 @@ void main() {
       await tester.pump();
     },
   );
+
+  testWidgets(
+    'SqlOutputConsole muestra chip L{line}:{col} en errores e invoca onJumpToError al pulsar',
+    (tester) async {
+      (int, int)? jumped;
+      final entries = [
+        SqlExecutionLogEntry(
+          id: 1,
+          timestamp: DateTime.now(),
+          ambiente: 'Desa',
+          kind: SqlStatementKind.plsql,
+          statementPreview: 'BEGIN fallo; END;',
+          status: SqlLogStatus.error,
+          message: 'ORA-06550: line 4, column 7: PLS-00201',
+          errorLine: 14,
+          errorCol: 7,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SqlOutputConsole(
+              entries: entries,
+              onJumpToError: (line, col) => jumped = (line, col),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('L14:7'), findsOneWidget);
+      await tester.tap(find.text('L14:7'));
+      await tester.pump();
+
+      expect(jumped, (14, 7));
+    },
+  );
 }

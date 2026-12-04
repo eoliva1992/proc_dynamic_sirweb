@@ -23,6 +23,11 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  // Synthesizes WM_KEYUP for VK_LWIN / VK_RWIN when Windows Clipboard History
+  // (Win+V) or another system flyout steals focus before the physical key-up
+  // reaches the Flutter child view, preventing stuck Meta modifier state.
+  void ReleaseStuckWinKeys() noexcept;
+
   // The project to run.
   flutter::DartProject project_;
 

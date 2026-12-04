@@ -7,6 +7,7 @@ class _MonacoSourceTab extends StatefulWidget {
   final bool isDark;
   final String ambiente;
   final bool isPlSql;
+  final String objectType;
   final bool minimap;
   final bool wordWrap;
   final double fontSize;
@@ -24,6 +25,7 @@ class _MonacoSourceTab extends StatefulWidget {
     required this.isDark,
     required this.ambiente,
     required this.isPlSql,
+    required this.objectType,
     this.minimap = true,
     this.wordWrap = false,
     this.fontSize = 14,
@@ -1138,7 +1140,7 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
     try {
       final errors = await SchemaService.instance.validateSyntax(
         code,
-        'PROCEDURE',
+        widget.objectType,
         ambiente: widget.ambiente,
       );
       if (!mounted || gen != _checkGen) return; // user typed again — discard

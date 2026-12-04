@@ -97,6 +97,11 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  // Last focused descendant HWND (e.g. WebView2 composition input window)
+  // saved when the top-level window is deactivated so WM_ACTIVATE restores it
+  // instead of stealing focus back to child_content_.
+  HWND last_focused_child_ = nullptr;
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

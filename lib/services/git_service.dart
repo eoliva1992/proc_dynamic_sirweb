@@ -157,6 +157,59 @@ class GitService {
     }
   }
 
+  /// Verifica de forma síncrona si una ruta en disco contiene un repositorio Git (`.git`)
+  static bool hasDotGitSync(String path) =>
+      GitRepositoryConfigService.hasDotGitSync(path);
+
+  /// Determina si la salida o stderr de un comando Git corresponde a un error de autenticación / credenciales.
+  static bool isAuthenticationError(String outputOrStderr) {
+    final lower = outputOrStderr.toLowerCase();
+    if (lower.isEmpty) return false;
+    const indicators = <String>[
+      'authentication failed',
+      'could not read username',
+      'could not read password',
+      'terminal prompts disabled',
+      'invalid credentials',
+      'bad credentials',
+      'logon failed',
+      'permission denied (publickey)',
+      'permission denied, please try again',
+      'host key verification failed',
+      'http basic: access denied',
+      'the requested url returned error: 401',
+      'the requested url returned error: 403',
+      'status code 401',
+      'status code 403',
+      'tf400813',
+      'unauthorized',
+      'error de autenticación',
+    ];
+    for (final marker in indicators) {
+      if (lower.contains(marker)) return true;
+    }
+    if (RegExp(r'\b(401|403)\b').hasMatch(lower) &&
+        (lower.contains('fatal:') ||
+            lower.contains('remote:') ||
+            lower.contains('http') ||
+            lower.contains('auth'))) {
+      return true;
+    }
+    return false;
+  }
+
+  static String _buildBasicAuthHeader({
+    required String token,
+    String? username,
+  }) {
+    final cleanUser = (username ?? '').trim().isEmpty
+        ? 'pat'
+        : username!.trim();
+    final cleanPat = token.trim();
+    final basicAuth = base64Encode(utf8.encode('$cleanUser:$cleanPat'));
+    return 'http.extraHeader=Authorization: Basic $basicAuth';
+  }
+
   /// Valida si el directorio configurado es un repositorio Git válido
   Future<bool> isGitRepository() async {
     if (workingDirectory.trim().isEmpty) return false;
@@ -290,12 +343,13 @@ class GitService {
   }
 
   /// Ejecuta un pull desde el remoto (`git pull <remote> <branch>`) con soporte
-  /// para autenticación segura (PAT / SSH).
+  /// para autenticación segura (PAT / SSH / Sistema GCM).
   Future<GitCommandResult> pull({
     String remote = 'origin',
     String? branch,
     String? remoteUrl,
     GitAuthType authType = GitAuthType.token,
+    String? username,
     String? token,
     String? description,
   }) async {
@@ -309,11 +363,15 @@ class GitService {
     if (authType == GitAuthType.token &&
         token != null &&
         token.trim().isNotEmpty) {
-      final pat = token.trim();
-      final basicAuth = base64Encode(utf8.encode('pat:$pat'));
-      args.addAll(['-c', 'http.extraHeader=Authorization: Basic $basicAuth']);
+      args.addAll([
+        '-c',
+        _buildBasicAuthHeader(token: token, username: username),
+      ]);
     } else if (authType == GitAuthType.ssh) {
       env['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes';
+    } else if (authType == GitAuthType.system) {
+      env['GIT_TERMINAL_PROMPT'] = '1';
+      env['GCM_INTERACTIVE'] = 'always';
     }
 
     args.addAll(['pull', remote]);
@@ -336,11 +394,13 @@ class GitService {
   /// - `GitAuthType.token` (Personal Access Token): inyecta un encabezado HTTP efímero
   ///   `Authorization: Basic <base64>` sin exponer el token de forma permanente en .git/config.
   /// - `GitAuthType.ssh`: ejecuta con `GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'` para evitar prompts.
+  /// - `GitAuthType.system`: permite a Git Credential Manager / navegador abrir login interactivo.
   Future<GitCommandResult> push({
     required String branchName,
     String remote = 'origin',
     String? remoteUrl,
     GitAuthType authType = GitAuthType.token,
+    String? username,
     String? token,
     String? description,
   }) async {
@@ -355,12 +415,15 @@ class GitService {
     if (authType == GitAuthType.token &&
         token != null &&
         token.trim().isNotEmpty) {
-      final pat = token.trim();
-      // Codificar en Basic Auth: "pat:<token>"
-      final basicAuth = base64Encode(utf8.encode('pat:$pat'));
-      args.addAll(['-c', 'http.extraHeader=Authorization: Basic $basicAuth']);
+      args.addAll([
+        '-c',
+        _buildBasicAuthHeader(token: token, username: username),
+      ]);
     } else if (authType == GitAuthType.ssh) {
       env['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes';
+    } else if (authType == GitAuthType.system) {
+      env['GIT_TERMINAL_PROMPT'] = '1';
+      env['GCM_INTERACTIVE'] = 'always';
     }
 
     args.addAll(['push', '-u', remote, branchName]);
@@ -392,6 +455,87 @@ class GitService {
 
     final base = sanitizedSol.isNotEmpty ? sanitizedSol : 'ticket';
     return 'hf_${base}_$dateStr';
+  }
+
+  /// Construye una URL web navegable para abrir el repositorio remoto en el navegador,
+  /// limpiando credenciales embebidas o formatos SSH y apuntando opcionalmente a [branchName].
+  static String buildWebRepositoryUrl({
+    required String remoteUrl,
+    String? branchName,
+  }) {
+    var raw = remoteUrl.trim();
+    if (raw.isEmpty) return '';
+
+    // 1. Convertir formatos SSH comunes a HTTPS
+    final azureSsh = RegExp(
+      r'^(?:ssh://)?git@ssh\.dev\.azure\.com:v3/([^/]+)/([^/]+)/(.+?)(?:\.git)?$',
+      caseSensitive: false,
+    ).firstMatch(raw);
+    if (azureSsh != null) {
+      raw =
+          'https://dev.azure.com/${azureSsh.group(1)}/${azureSsh.group(2)}/_git/${azureSsh.group(3)}';
+    } else {
+      final scpSsh = RegExp(r'^git@([^:]+):(.+?)(?:\.git)?$').firstMatch(raw);
+      if (scpSsh != null) {
+        raw = 'https://${scpSsh.group(1)}/${scpSsh.group(2)}';
+      } else if (raw.startsWith('ssh://')) {
+        final sshUri = Uri.tryParse(raw);
+        if (sshUri != null && sshUri.host.isNotEmpty) {
+          final cleanPath = sshUri.path.replaceFirst(RegExp(r'\.git$'), '');
+          raw = 'https://${sshUri.host}$cleanPath';
+        }
+      }
+    }
+
+    if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
+      raw = 'https://$raw';
+    }
+
+    // 2. Limpiar userInfo (ej: https://humanoseguros@dev.azure.com/...) y sufijos .git / barras finales
+    final parsed = Uri.tryParse(raw);
+    if (parsed == null || parsed.host.isEmpty) return '';
+
+    var cleanPath = parsed.path.replaceFirst(RegExp(r'/+$'), '');
+    if (!cleanPath.contains('/_git/')) {
+      cleanPath = cleanPath.replaceFirst(RegExp(r'\.git$'), '');
+    }
+
+    final baseUri = Uri(
+      scheme: parsed.scheme,
+      host: parsed.host,
+      port: parsed.hasPort ? parsed.port : null,
+      path: cleanPath,
+    );
+
+    final cleanBranch = branchName?.trim() ?? '';
+    if (cleanBranch.isEmpty) {
+      return baseUri.toString();
+    }
+
+    final hostLower = parsed.host.toLowerCase();
+    if (hostLower.contains('dev.azure.com') ||
+        hostLower.contains('visualstudio.com') ||
+        cleanPath.contains('/_git/')) {
+      return baseUri
+          .replace(queryParameters: {'version': 'GB$cleanBranch'})
+          .toString();
+    }
+    if (hostLower.contains('github.com')) {
+      final encodedBranch = cleanBranch
+          .split('/')
+          .map(Uri.encodeComponent)
+          .join('/');
+      return '${baseUri.toString()}/tree/$encodedBranch';
+    }
+    if (hostLower.contains('gitlab')) {
+      final encodedBranch = cleanBranch
+          .split('/')
+          .map(Uri.encodeComponent)
+          .join('/');
+      return '${baseUri.toString()}/-/tree/$encodedBranch';
+    }
+
+    return baseUri.toString();
   }
 
   /// Limpia y traduce un mensaje de error devuelto por `git ls-remote`
@@ -455,6 +599,7 @@ class GitService {
   static Future<GitRemoteValidationResult> validateRemoteAccessToken({
     required String remoteUrl,
     required String personalAccessToken,
+    String? username,
     Duration timeout = const Duration(seconds: 15),
   }) async {
     final trimmedUrl = remoteUrl.trim();
@@ -474,25 +619,84 @@ class GitService {
       );
     }
 
-    final basicAuth = base64Encode(utf8.encode('pat:$trimmedPat'));
     final args = <String>[
       '-c',
-      'http.extraHeader=Authorization: Basic $basicAuth',
+      _buildBasicAuthHeader(token: trimmedPat, username: username),
       'ls-remote',
       '--heads',
       trimmedUrl,
     ];
 
+    return _executeLsRemote(
+      args: args,
+      environment: const {'GIT_TERMINAL_PROMPT': '0'},
+      timeout: timeout,
+    );
+  }
+
+  /// Valida acceso al repositorio remoto mediante clave SSH local (`BatchMode=yes`).
+  static Future<GitRemoteValidationResult> validateSshAccess({
+    required String remoteUrl,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final trimmedUrl = remoteUrl.trim();
+    if (trimmedUrl.isEmpty) {
+      return const GitRemoteValidationResult(
+        isValid: false,
+        message: 'La URL SSH del repositorio remoto no puede estar vacía.',
+      );
+    }
+
+    return _executeLsRemote(
+      args: ['ls-remote', '--heads', trimmedUrl],
+      environment: const {
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_SSH_COMMAND': 'ssh -o BatchMode=yes',
+      },
+      timeout: timeout,
+    );
+  }
+
+  /// Lanza autenticación interactiva usando el gestor de credenciales del sistema
+  /// (Git Credential Manager / ventana OAuth de navegador en Windows) mediante `git ls-remote`.
+  static Future<GitRemoteValidationResult> authenticateInteractiveWithSystem({
+    required String remoteUrl,
+    Duration timeout = const Duration(minutes: 2),
+  }) async {
+    final trimmedUrl = remoteUrl.trim();
+    if (trimmedUrl.isEmpty) {
+      return const GitRemoteValidationResult(
+        isValid: false,
+        message: 'La URL del repositorio remoto no puede estar vacía.',
+      );
+    }
+
+    return _executeLsRemote(
+      args: ['ls-remote', '--heads', trimmedUrl],
+      environment: const {
+        'GIT_TERMINAL_PROMPT': '1',
+        'GCM_INTERACTIVE': 'always',
+      },
+      timeout: timeout,
+    );
+  }
+
+  static Future<GitRemoteValidationResult> _executeLsRemote({
+    required List<String> args,
+    required Map<String, String> environment,
+    required Duration timeout,
+  }) async {
     try {
       final processResult = await Process.run(
         'git',
         args,
-        environment: {'GIT_TERMINAL_PROMPT': '0'},
+        runInShell: true,
+        environment: environment,
       ).timeout(timeout);
 
       final isSuccess = processResult.exitCode == 0;
-      final stdout = (processResult.stdout as String?) ?? '';
-      final stderr = (processResult.stderr as String?) ?? '';
+      final stdout = (processResult.stdout ?? '').toString();
+      final stderr = (processResult.stderr ?? '').toString();
 
       if (isSuccess) {
         final branches = stdout
@@ -523,7 +727,7 @@ class GitService {
       return const GitRemoteValidationResult(
         isValid: false,
         message:
-            'Tiempo de espera agotado al intentar conectar con el servidor remoto.',
+            'Tiempo de espera agotado al intentar conectar o completar el inicio de sesión.',
       );
     } catch (e) {
       return GitRemoteValidationResult(

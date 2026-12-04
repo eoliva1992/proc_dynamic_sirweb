@@ -12,6 +12,25 @@ typedef BackupData = ({
   int version,
 });
 
+enum DynamicScriptMode {
+  merge('MERGE'),
+  insert('INSERT'),
+  update('UPDATE');
+
+  final String label;
+  const DynamicScriptMode(this.label);
+
+  static DynamicScriptMode fromName(String? value) {
+    if (value == null) return DynamicScriptMode.merge;
+    for (final mode in DynamicScriptMode.values) {
+      if (mode.name.toLowerCase() == value.trim().toLowerCase()) {
+        return mode;
+      }
+    }
+    return DynamicScriptMode.merge;
+  }
+}
+
 abstract final class BackupService {
   // ── Export (Procedimiento dinámico) ──────────────────────────────────────
 
@@ -20,9 +39,10 @@ abstract final class BackupService {
   static Future<String?> exportar(
     Procedimiento proc,
     String ambiente,
-    String cdUsuario,
-  ) async {
-    final script = _buildScript(proc, ambiente, cdUsuario);
+    String cdUsuario, {
+    DynamicScriptMode mode = DynamicScriptMode.merge,
+  }) async {
+    final script = _buildScript(proc, ambiente, cdUsuario, mode: mode);
 
     final path = await FilePicker.saveFile(
       dialogTitle: 'Guardar backup — ${proc.cdProcedimiento}',
@@ -36,7 +56,12 @@ abstract final class BackupService {
     AppLog.instance.transaction(
       'Backup ${proc.cdProcedimiento}',
       source: 'Backup',
-      datos: {'Ambiente': ambiente, 'Usuario': cdUsuario, 'Archivo': path},
+      datos: {
+        'Ambiente': ambiente,
+        'Usuario': cdUsuario,
+        'Modo': mode.label,
+        'Archivo': path,
+      },
     );
     return path;
   }
@@ -288,8 +313,9 @@ abstract final class BackupService {
   static String buildDynamicScript(
     Procedimiento proc,
     String ambiente,
-    String cdUsuario,
-  ) {
+    String cdUsuario, {
+    DynamicScriptMode mode = DynamicScriptMode.merge,
+  }) {
     final now = DateTime.now();
     String p(int v) => v.toString().padLeft(2, '0');
     final fecha =
@@ -298,25 +324,9 @@ abstract final class BackupService {
 
     final safeTextoLiteral = formatClobLiteral(proc.deTexto);
 
-    return """-- ============================================================
--- BACKUP ProcDynamic SirWeb
--- Procedimiento : ${proc.cdProcedimiento}
--- Ambiente      : $ambiente
--- Version       : ${proc.version}
--- Estado        : $estado
--- Config        : ${proc.inConfiguracion}
--- Usuario       : $cdUsuario
--- FechaBackup   : $fecha
--- ============================================================
--- Para restaurar: ejecutar en SQL*Plus o herramienta Oracle
--- ============================================================
-
-DECLARE
-  v_texto CLOB;
-BEGIN
-  v_texto := $safeTextoLiteral;
-
-  MERGE INTO SIR.PROCEDIMIENTODINAMICO T
+    final statement = switch (mode) {
+      DynamicScriptMode.merge =>
+        """  MERGE INTO SIR.PROCEDIMIENTODINAMICO T
   USING DUAL ON (T.CD_PROCEDIMIENTO = '${proc.cdProcedimiento}')
   WHEN MATCHED THEN UPDATE SET
     T.DE_TEXTO         = v_texto,
@@ -330,7 +340,46 @@ BEGIN
   ) VALUES (
     ${proc.version}, '${proc.cdProcedimiento}', '$estado',
     v_texto, '${proc.inConfiguracion}', '$cdUsuario', SYSDATE
-  );
+  );""",
+      DynamicScriptMode.insert =>
+        """  INSERT INTO SIR.PROCEDIMIENTODINAMICO (
+    VERSION, CD_PROCEDIMIENTO, ST_PROCEDIMIENTO,
+    DE_TEXTO, IN_CONFIGURACION, CD_USUARIO, FE_MODIFICACION
+  ) VALUES (
+    ${proc.version}, '${proc.cdProcedimiento}', '$estado',
+    v_texto, '${proc.inConfiguracion}', '$cdUsuario', SYSDATE
+  );""",
+      DynamicScriptMode.update =>
+        """  UPDATE SIR.PROCEDIMIENTODINAMICO
+  SET
+    DE_TEXTO         = v_texto,
+    ST_PROCEDIMIENTO = '$estado',
+    IN_CONFIGURACION = '${proc.inConfiguracion}',
+    CD_USUARIO       = '$cdUsuario',
+    FE_MODIFICACION  = SYSDATE
+  WHERE CD_PROCEDIMIENTO = '${proc.cdProcedimiento}';""",
+    };
+
+    return """-- ============================================================
+-- BACKUP ProcDynamic SirWeb
+-- Procedimiento : ${proc.cdProcedimiento}
+-- Ambiente      : $ambiente
+-- Version       : ${proc.version}
+-- Estado        : $estado
+-- Config        : ${proc.inConfiguracion}
+-- TipoScript    : ${mode.label}
+-- Usuario       : $cdUsuario
+-- FechaBackup   : $fecha
+-- ============================================================
+-- Para restaurar: ejecutar en SQL*Plus o herramienta Oracle
+-- ============================================================
+
+DECLARE
+  v_texto CLOB;
+BEGIN
+  v_texto := $safeTextoLiteral;
+
+$statement
 END;
 /
 """;
@@ -339,8 +388,9 @@ END;
   static String _buildScript(
     Procedimiento proc,
     String ambiente,
-    String cdUsuario,
-  ) => buildDynamicScript(proc, ambiente, cdUsuario);
+    String cdUsuario, {
+    DynamicScriptMode mode = DynamicScriptMode.merge,
+  }) => buildDynamicScript(proc, ambiente, cdUsuario, mode: mode);
 
   // ── Script parsing ────────────────────────────────────────────────────────
 
@@ -365,14 +415,14 @@ END;
     // Extract procedure code: content of the CLOB assignment v_texto := q'[...]' or '...';
     String deTexto = '';
     final qMatch = RegExp(
-      r"v_texto\s*:=\s*q'([\[<{([~])([\s\S]*?)([\s\S])';\s*\n\s*MERGE",
+      r"v_texto\s*:=\s*q'([\[<{([~])([\s\S]*?)([\s\S])';\s*\n\s*(?:MERGE|INSERT|UPDATE)",
     ).firstMatch(content);
 
     if (qMatch != null) {
       deTexto = qMatch.group(2)!;
     } else {
       final assignMatch = RegExp(
-        r"v_texto\s*:=\s*'([\s\S]*?)';\s*\n\s*MERGE",
+        r"v_texto\s*:=\s*'([\s\S]*?)';\s*\n\s*(?:MERGE|INSERT|UPDATE)",
       ).firstMatch(content);
       if (assignMatch != null) {
         // Unescape doubled single quotes

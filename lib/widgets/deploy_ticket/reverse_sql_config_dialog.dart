@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, LogicalKeyboardKey;
 import '../../models/reverse_sql_config.dart';
 import '../../providers/procedimientos_provider.dart';
+import '../../services/deploy_ticket_exporter_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart';
@@ -32,6 +34,9 @@ class ReverseSqlConfigDialog extends StatefulWidget {
   /// Ambiente Oracle para resolución de metadatos de esquema y columnas ('Desa', 'Prod', etc.).
   final String? ambiente;
 
+  /// Servicio exportador opcional (útil para inyección en pruebas).
+  final DeployTicketExporterService? exporterService;
+
   /// Callback para cerrar la ventana modal cuando se muestra como floating window o dialog.
   final VoidCallback? onClose;
 
@@ -50,6 +55,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
     this.scriptName,
     this.title = 'Configuración de Extracción RSQL (YAML)',
     this.ambiente,
+    this.exporterService,
     this.onClose,
     this.onSave,
   });
@@ -62,6 +68,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
     String? scriptName,
     String title = 'Configuración de Extracción RSQL (YAML)',
     String? ambiente,
+    DeployTicketExporterService? exporterService,
     FutureOr<void> Function(
       String yamlContent,
       String? filePath,
@@ -77,6 +84,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
         scriptName: scriptName,
         title: title,
         ambiente: ambiente,
+        exporterService: exporterService,
         onClose: close,
         onSave: onSave,
       ),
@@ -95,7 +103,14 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
   late String _currentScriptName;
   late final TextEditingController _scriptNameCtrl;
   bool _isLoading = false;
+  bool _isGeneratingAllDml = false;
   bool _isDirty = false;
+
+  String get _effectiveAmbiente =>
+      widget.ambiente ?? procedimientosProvider.ambiente;
+
+  DeployTicketExporterService get _exporterService =>
+      widget.exporterService ?? DeployTicketExporterService.instance;
 
   // ── Gestión de ventana flotante (arrastre, minimizar, maximizar) ──
   int? _slot;
@@ -328,6 +343,96 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
     }
   }
 
+  Future<void> _copyDmlForTables(
+    List<ReverseSqlTableConfig> tables, {
+    String? label,
+  }) async {
+    final ambiente = _effectiveAmbiente;
+    try {
+      final dml = await _exporterService.generarDmlDesdeTablas(
+        tables: tables,
+        ambiente: ambiente,
+      );
+      await Clipboard.setData(ClipboardData(text: dml));
+      final target = (label != null && label.trim().isNotEmpty)
+          ? label.trim().toUpperCase()
+          : '${tables.length} tabla${tables.length == 1 ? '' : 's'}';
+      AppToast.success(
+        'DML de $target copiado al portapapeles (BD: $ambiente)',
+      );
+    } catch (e) {
+      AppToast.error('Error al generar DML: $e');
+    }
+  }
+
+  Future<void> _copyAllDml() async {
+    if (_isGeneratingAllDml) return;
+    ReverseSqlConfig effectiveConfig = _config;
+    if (_mode == _ConfigMode.yaml) {
+      try {
+        effectiveConfig = ReverseSqlConfig.parseYaml(_yamlContent);
+      } catch (e) {
+        AppToast.error('No se pudo parsear el YAML actual: $e');
+        return;
+      }
+    }
+
+    if (effectiveConfig.tables.isEmpty) {
+      AppToast.warning('No hay tablas configuradas para generar DML.');
+      return;
+    }
+
+    setState(() => _isGeneratingAllDml = true);
+    try {
+      await _copyDmlForTables(effectiveConfig.tables);
+    } finally {
+      if (mounted) {
+        setState(() => _isGeneratingAllDml = false);
+      }
+    }
+  }
+
+  Future<void> _copyVerificationSelectForTables(
+    List<ReverseSqlTableConfig> tables, {
+    String? label,
+  }) async {
+    try {
+      final selectSql = DeployTicketExporterService.generarSelectsVerificacion(
+        tables: tables,
+      );
+      await Clipboard.setData(ClipboardData(text: selectSql));
+      final target = (label != null && label.trim().isNotEmpty)
+          ? label.trim().toUpperCase()
+          : '${tables.length} tabla${tables.length == 1 ? '' : 's'}';
+      AppToast.success(
+        'SELECT de verificación de $target copiado al portapapeles',
+      );
+    } catch (e) {
+      AppToast.error('Error al generar SELECT de verificación: $e');
+    }
+  }
+
+  Future<void> _copyAllVerificationSelects() async {
+    ReverseSqlConfig effectiveConfig = _config;
+    if (_mode == _ConfigMode.yaml) {
+      try {
+        effectiveConfig = ReverseSqlConfig.parseYaml(_yamlContent);
+      } catch (e) {
+        AppToast.error('No se pudo parsear el YAML actual: $e');
+        return;
+      }
+    }
+
+    if (effectiveConfig.tables.isEmpty) {
+      AppToast.warning(
+        'No hay tablas configuradas para generar verificación SELECT.',
+      );
+      return;
+    }
+
+    await _copyVerificationSelectForTables(effectiveConfig.tables);
+  }
+
   Future<void> _onConfirm() async {
     if (_isLoading) return;
 
@@ -470,9 +575,15 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
                                   child: _mode == _ConfigMode.visual
                                       ? ReverseSqlVisualForm(
                                           config: _config,
-                                          ambiente:
-                                              widget.ambiente ??
-                                              procedimientosProvider.ambiente,
+                                          ambiente: _effectiveAmbiente,
+                                          onCopyTableDml: (table) =>
+                                              _copyDmlForTables([
+                                                table,
+                                              ], label: table.name),
+                                          onCopyTableVerificationSelect: (table) =>
+                                              _copyVerificationSelectForTables([
+                                                table,
+                                              ], label: table.name),
                                           onChanged: (updated) {
                                             setState(() {
                                               _config = updated;
@@ -719,11 +830,11 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 6),
 
               // Campo para el nombre del archivo / script
               SizedBox(
-                width: 170,
+                width: 118,
                 height: 30,
                 child: TextField(
                   controller: _scriptNameCtrl,
@@ -778,10 +889,10 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
               ),
               if (_isDirty)
                 Padding(
-                  padding: const EdgeInsets.only(left: 6),
+                  padding: const EdgeInsets.only(left: 4),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
+                      horizontal: 5,
                       vertical: 2,
                     ),
                     decoration: BoxDecoration(
@@ -793,7 +904,7 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
                       ),
                     ),
                     child: const Text(
-                      'Modificado',
+                      'Mod.',
                       style: TextStyle(
                         fontSize: 10,
                         fontWeight: FontWeight.bold,
@@ -802,7 +913,7 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
                     ),
                   ),
                 ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               if (_isLoading)
                 const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 4),
@@ -854,6 +965,32 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
               ),
               const SizedBox(width: 6),
 
+              IconButton(
+                tooltip: 'Copiar SELECT de verificación de todas las tablas',
+                icon: const Icon(Icons.fact_check_outlined, size: 17),
+                color: Colors.white,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: _copyAllVerificationSelects,
+              ),
+              IconButton(
+                tooltip:
+                    'Copiar DML de todas las tablas (BD: $_effectiveAmbiente)',
+                icon: _isGeneratingAllDml
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.data_object_rounded, size: 17),
+                color: Colors.white,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: _isGeneratingAllDml ? null : _copyAllDml,
+              ),
               IconButton(
                 tooltip: 'Cargar desde archivo .yaml',
                 icon: const Icon(Icons.folder_open_rounded, size: 17),

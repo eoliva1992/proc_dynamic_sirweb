@@ -16,6 +16,7 @@ class SqlOutputConsole extends StatefulWidget {
     super.key,
     required this.entries,
     this.onReplay,
+    this.onJumpToError,
     this.onClear,
   });
 
@@ -23,6 +24,9 @@ class SqlOutputConsole extends StatefulWidget {
 
   /// Reinserta la sentencia de la entrada en el editor (usado también por Historial).
   final void Function(SqlExecutionLogEntry entry)? onReplay;
+
+  /// Dirige el cursor del editor SQL a la línea y columna exactas donde ocurrió el error.
+  final void Function(int line, int col)? onJumpToError;
 
   /// Limpia los mensajes/historial de ejecución.
   final VoidCallback? onClear;
@@ -536,6 +540,69 @@ class _SqlOutputConsoleState extends State<SqlOutputConsole> {
                               ),
                             ),
                           ),
+                          if (entry.status == SqlLogStatus.error &&
+                              entry.errorLine != null) ...[
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: widget.onJumpToError != null
+                                  ? 'Ir a la línea ${entry.errorLine}'
+                                        '${entry.errorCol != null && entry.errorCol! > 1 ? ', columna ${entry.errorCol}' : ''} en el editor'
+                                  : 'Error en línea ${entry.errorLine}',
+                              child: Material(
+                                color: Colors.transparent,
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(4),
+                                  onTap: widget.onJumpToError != null
+                                      ? () => widget.onJumpToError!(
+                                          entry.errorLine!,
+                                          entry.errorCol ?? 1,
+                                        )
+                                      : null,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: statusColor.withValues(
+                                        alpha: 0.14,
+                                      ),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: statusColor.withValues(
+                                          alpha: 0.55,
+                                        ),
+                                        width: 0.8,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.my_location_rounded,
+                                          size: 10.5,
+                                          color: statusColor,
+                                        ),
+                                        const SizedBox(width: 3.5),
+                                        Text(
+                                          entry.errorCol != null &&
+                                                  entry.errorCol! > 1
+                                              ? 'L${entry.errorLine}:${entry.errorCol}'
+                                              : 'L${entry.errorLine}',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontFamily: 'Consolas',
+                                            fontWeight: FontWeight.w700,
+                                            color: statusColor,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                           const SizedBox(width: 8),
                           Expanded(
                             child: SingleChildScrollView(

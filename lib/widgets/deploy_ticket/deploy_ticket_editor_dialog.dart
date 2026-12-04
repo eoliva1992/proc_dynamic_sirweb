@@ -20,6 +20,7 @@ import 'artifact_list_editor.dart';
 import 'create_ticket_folder_dialog.dart';
 import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
+import 'deploy_ticket_order_tab.dart';
 import 'link_existing_notes_dialog.dart';
 import 'reverse_sql_config_dialog.dart';
 import 'script_code_editor_dialog.dart';
@@ -103,6 +104,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   List<String> _objetos = [];
   List<String> _triggers = [];
   List<DeployTicketScript> _bloqueLogico = [];
+  List<DeployTicketOrderItem> _ordenEjecucion = [];
   List<String> _noteIds = [];
 
   String? _selectedDb;
@@ -126,7 +128,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 6, vsync: this);
+    _tabController = TabController(length: 7, vsync: this);
 
     final t = widget.initialTicket;
 
@@ -151,6 +153,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     _objetos = List<String>.from(t?.objetos ?? []);
     _triggers = List<String>.from(t?.triggers ?? []);
     _bloqueLogico = List<DeployTicketScript>.from(t?.bloqueLogico ?? []);
+    _ordenEjecucion = List<DeployTicketOrderItem>.from(t?.ordenEjecucion ?? []);
     _noteIds = List<String>.from(t?.noteIds ?? []);
 
     _selectedDb = t?.database ?? 'DESA';
@@ -304,6 +307,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       objetos: _objetos,
       triggers: _triggers,
       bloqueLogico: _bloqueLogico,
+      ordenEjecucion: _ordenEjecucion,
       noteIds: _noteIds,
       database: _selectedDb?.trim().isEmpty ?? true
           ? null
@@ -433,6 +437,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       _objetos = List<String>.from(parsed.objetos);
       _triggers = List<String>.from(parsed.triggers);
       _bloqueLogico = List<DeployTicketScript>.from(parsed.bloqueLogico);
+      _ordenEjecucion = List<DeployTicketOrderItem>.from(parsed.ordenEjecucion);
     });
   }
 
@@ -605,6 +610,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                                             _buildCodeTab(cs, isDark),
                                             _buildScriptsTab(cs, isDark),
                                             _buildSchemaTab(cs, isDark),
+                                            _buildOrderTab(isDark),
                                             _buildNotesTab(cs, isDark),
                                             _buildPreviewTab(
                                               cs,
@@ -942,6 +948,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                     'Esquema & Objetos (${_objetos.length + _triggers.length})',
               ),
               Tab(
+                icon: const Icon(Icons.low_priority_rounded, size: 16),
+                text: 'Orden ($_totalArtifacts)',
+              ),
+              Tab(
                 icon: const Icon(Icons.sticky_note_2_outlined, size: 16),
                 text: 'Notas (${_noteIds.length})',
               ),
@@ -953,6 +963,25 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildOrderTab(bool isDark) {
+    final ticket = _buildTicketFromInputs();
+    final resolved = ticket.resolvedExecutionOrder();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
+      child: DeployTicketOrderTab(
+        items: resolved,
+        isDark: isDark,
+        ticket: ticket,
+        onChanged: (next) {
+          setState(() => _ordenEjecucion = next);
+        },
+        onResetDefaultOrder: () {
+          setState(() => _ordenEjecucion = []);
+        },
+      ),
     );
   }
 
@@ -1382,8 +1411,8 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               child: TextFormField(
                 controller: _rutaDirectorioLocalCtrl,
                 decoration: InputDecoration(
-                  labelText: 'Directorio Raíz Local (Opcional)',
-                  hintText: 'Ej. C:\\Proyectos\\RepoHotfix',
+                  labelText: 'Directorio Raíz de Archivos / Exportación (Opcional)',
+                  hintText: 'Carpeta de archivos del ticket (independiente del clon Git)',
                   prefixIcon: const Icon(Icons.folder_outlined, size: 18),
                   filled: true,
                   fillColor: inputBg,
@@ -1472,6 +1501,35 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     );
   }
 
+  void _renameOrderItem(String categoria, String oldName, String newName) {
+    final targetKey =
+        '${categoria.trim().toUpperCase()}::${DeployTicketOrderItem.normalizeNameForIdentity(categoria, oldName)}';
+    _ordenEjecucion = _ordenEjecucion.map((item) {
+      if (item.identityKey == targetKey) {
+        return item.copyWith(nombre: newName);
+      }
+      return item;
+    }).toList();
+  }
+
+  List<String> _replaceStringItem(
+    List<String> list,
+    String oldName,
+    String newName,
+  ) {
+    return list.map((e) => e == oldName ? newName : e).toList();
+  }
+
+  List<DeployTicketScript> _renameScriptItem(
+    List<DeployTicketScript> list,
+    String oldName,
+    String newName,
+  ) {
+    return list
+        .map((s) => s.nombre == oldName ? s.copyWith(nombre: newName) : s)
+        .toList();
+  }
+
   Widget _buildCodeTab(ColorScheme cs, bool isDark) {
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
@@ -1483,6 +1541,14 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.amber.shade700,
           items: _reglasNegocio,
           onChanged: (val) => setState(() => _reglasNegocio = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _reglasNegocio = _replaceStringItem(
+              _reglasNegocio,
+              oldName,
+              newName,
+            );
+            _renameOrderItem('RN', oldName, newName);
+          }),
           emptyMessage: 'No hay reglas de negocio asignadas.',
         ),
         const SizedBox(height: 14),
@@ -1493,6 +1559,14 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.deepOrange.shade600,
           items: _procedimientos,
           onChanged: (val) => setState(() => _procedimientos = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _procedimientos = _replaceStringItem(
+              _procedimientos,
+              oldName,
+              newName,
+            );
+            _renameOrderItem('PROC', oldName, newName);
+          }),
           emptyMessage: 'No hay procedimientos asignados.',
         ),
         const SizedBox(height: 14),
@@ -1503,6 +1577,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.blue.shade600,
           items: _paquetes,
           onChanged: (val) => setState(() => _paquetes = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _paquetes = _replaceStringItem(_paquetes, oldName, newName);
+            _renameOrderItem('PCK', oldName, newName);
+          }),
           emptyMessage: 'No hay paquetes asignados.',
         ),
         const SizedBox(height: 14),
@@ -1513,6 +1591,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.purple.shade600,
           items: _funciones,
           onChanged: (val) => setState(() => _funciones = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _funciones = _replaceStringItem(_funciones, oldName, newName);
+            _renameOrderItem('FUN', oldName, newName);
+          }),
           emptyMessage: 'No hay funciones asignadas.',
         ),
       ],
@@ -1539,6 +1621,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               }).toList();
             });
           },
+          onItemRenamed: (oldName, newName) => setState(() {
+            _sql = _renameScriptItem(_sql, oldName, newName);
+            _renameOrderItem('SQL', oldName, newName);
+          }),
           emptyMessage: 'No hay scripts SQL asignados.',
           trailingHeaderAction: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
@@ -1599,6 +1685,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               }).toList();
             });
           },
+          onItemRenamed: (oldName, newName) => setState(() {
+            _reverseSql = _renameScriptItem(_reverseSql, oldName, newName);
+            _renameOrderItem('RSQL', oldName, newName);
+          }),
           emptyMessage: 'No hay configuraciones YAML asignadas.',
           trailingHeaderAction: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
@@ -1691,6 +1781,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               }).toList();
             });
           },
+          onItemRenamed: (oldName, newName) => setState(() {
+            _bloqueLogico = _renameScriptItem(_bloqueLogico, oldName, newName);
+            _renameOrderItem('BLK', oldName, newName);
+          }),
           emptyMessage: 'No hay bloques lógicos asignados.',
           trailingHeaderAction: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
@@ -1751,6 +1845,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.indigo.shade600,
           items: _objetos,
           onChanged: (val) => setState(() => _objetos = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _objetos = _replaceStringItem(_objetos, oldName, newName);
+            _renameOrderItem('OBJ', oldName, newName);
+          }),
           emptyMessage: 'No hay objetos ni tipos asignados.',
         ),
         const SizedBox(height: 14),
@@ -1761,6 +1859,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.orange.shade700,
           items: _triggers,
           onChanged: (val) => setState(() => _triggers = val),
+          onItemRenamed: (oldName, newName) => setState(() {
+            _triggers = _replaceStringItem(_triggers, oldName, newName);
+            _renameOrderItem('TRG', oldName, newName);
+          }),
           emptyMessage: 'No hay disparadores asignados.',
         ),
       ],

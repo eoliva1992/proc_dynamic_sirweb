@@ -8,6 +8,7 @@ import '../models/sql_execution.dart';
 import '../models/sql_http_trace.dart';
 import '../providers/procedimientos_provider.dart';
 import '../services/sirweb_service.dart' show SirwebCancelledException;
+import '../services/sql_error_locator.dart';
 import '../services/sql_executor_service.dart';
 import '../services/sql_session_manager.dart';
 import '../services/sql_statement_analyzer.dart';
@@ -118,6 +119,12 @@ class SqlExecutorStateController extends ChangeNotifier {
   /// el editor Monaco (o `null`/vacío si no hay selección).
   Future<String?> Function()? getSelectedText;
 
+  /// Inyectado por la página: devuelve el texto seleccionado junto con la
+  /// línea y columna de inicio (1-based) en el documento, para desplazar
+  /// exactamente los errores ocurridos dentro de una selección.
+  Future<({String text, int startLine, int startColumn})?> Function()?
+  getSelectionRange;
+
   /// Inyectado por la página: si no hay `cdUsuario` configurado, muestra el
   /// diálogo de identificación y devuelve `true` si quedó configurado al
   /// cerrarse (para reintentar la acción pendiente).
@@ -140,6 +147,15 @@ class SqlExecutorStateController extends ChangeNotifier {
   void Function(SqlStatement stmt, List<SqlDdlError> errors)?
   onDdlCompilationErrors;
 
+  /// Inyectado por la página: recibe la lista consolidada de errores (1-based
+  /// en el documento completo) tras iniciar, actualizar o finalizar una corrida
+  /// de PL/SQL, DML, DDL o SQL, para mostrar marcadores/resalte en Monaco.
+  void Function(List<SqlResolvedError> errors)? onExecutionErrorsChanged;
+
+  /// Inyectado por la página: solicita mover el cursor, centrar la línea y
+  /// enfocar el editor en la ubicación exacta del error detectado (1-based).
+  void Function(int line, int column)? onNavigateToError;
+
   DateTime? _runStartedAt;
   DateTime? get runStartedAt => _runStartedAt;
 
@@ -157,6 +173,7 @@ class SqlExecutorStateController extends ChangeNotifier {
   int _resultSeq = 0;
   final List<SqlNamedResult> _results = [];
   int _selectedResultIndex = 0;
+  final List<SqlResolvedError> _activeRunErrors = [];
 
   // Caché de `splitStatements(_text)`, invalidada solo cuando `_text` cambia
   // (evita repetir el escaneo completo del script en cada rebuild/getter).
@@ -203,6 +220,8 @@ class SqlExecutorStateController extends ChangeNotifier {
   List<SqlExplainPlanNode>? get explainNodes => _explainNodes;
   List<SqlExecutionLogEntry> get log => List.unmodifiable(_log);
   List<SqlHttpTraceEntry> get httpTraces => List.unmodifiable(_httpTraces);
+  List<SqlResolvedError> get activeRunErrors =>
+      List.unmodifiable(_activeRunErrors);
 
   // Se incrementa en cada `notifyListeners()` salvo `setText`/`setCursor`:
   // permite a la UI cachear el subárbol del workspace (panel de resultados,
@@ -604,27 +623,67 @@ class SqlExecutorStateController extends ChangeNotifier {
         return s;
       }
     }
+    if (low < stmts.length) return stmts[low];
     return stmts.last;
   }
 
   // ─── Ejecución ─────────────────────────────────────────────────────────────
+  Future<({String text, int startLine, int startColumn})?>
+  _resolveSelection() async {
+    if (getSelectionRange != null) {
+      final info = await getSelectionRange!();
+      if (info != null && info.text.trim().isNotEmpty) {
+        return info;
+      }
+    }
+    final raw = await getSelectedText?.call();
+    if (raw != null && raw.trim().isNotEmpty) {
+      return (text: raw, startLine: 1, startColumn: 1);
+    }
+    return null;
+  }
+
+  void _recordResolvedErrors(
+    SqlExecutionLogEntry entry,
+    List<SqlResolvedError> resolved,
+  ) {
+    if (resolved.isEmpty) return;
+    entry
+      ..errorLine = resolved.first.line
+      ..errorCol = resolved.first.column;
+    _activeRunErrors.addAll(resolved);
+    onExecutionErrorsChanged?.call(List.unmodifiable(_activeRunErrors));
+  }
+
+  void _navigateToFirstRunError() {
+    if (_activeRunErrors.isEmpty) return;
+    final first = _activeRunErrors.first;
+    onNavigateToError?.call(first.line, first.column);
+  }
+
   Future<void> runCurrentOrSelection() async {
-    final selected = (await getSelectedText?.call())?.trim();
-    if (selected != null && selected.isNotEmpty) {
+    final selection = await _resolveSelection();
+    if (selection != null) {
       // Se divide igual que un script (no requiere ';' final) y cada
-      // sentencia resultante se ejecuta por separado, ignorando el resto
-      // del texto del editor.
-      final statements = splitStatements(selected);
-      if (statements.isEmpty) {
+      // sentencia resultante se ejecuta por separado, desplazando las
+      // coordenadas a la línea/columna real de la selección en el editor.
+      final rawStatements = splitStatements(selection.text);
+      if (rawStatements.isEmpty) {
         AppToast.info('No hay ninguna sentencia para ejecutar');
         return;
       }
+      final statements = offsetStatementsForSelection(
+        rawStatements,
+        selectionStartLine: selection.startLine,
+        selectionStartColumn: selection.startColumn,
+      );
       _clearResultsForRun();
       for (final stmt in statements) {
         if (_cancelRequested) break;
-        await _executeStatement(stmt);
+        await _executeStatement(stmt, autoNavigateOnError: false);
         if (_cancelRequested) break;
       }
+      _navigateToFirstRunError();
       return;
     }
     final stmt = currentStatement();
@@ -645,9 +704,10 @@ class SqlExecutorStateController extends ChangeNotifier {
     _clearResultsForRun();
     for (final stmt in statements) {
       if (_cancelRequested) break;
-      await _executeStatement(stmt);
+      await _executeStatement(stmt, autoNavigateOnError: false);
       if (_cancelRequested) break;
     }
+    _navigateToFirstRunError();
   }
 
   /// Cancela la ejecución de la sentencia o lote de sentencias actualmente
@@ -666,6 +726,8 @@ class SqlExecutorStateController extends ChangeNotifier {
   void _clearResultsForRun() {
     _results.clear();
     _selectedResultIndex = 0;
+    _activeRunErrors.clear();
+    onExecutionErrorsChanged?.call(const []);
   }
 
   Future<void> runStatement(
@@ -678,7 +740,10 @@ class SqlExecutorStateController extends ChangeNotifier {
     await _executeStatement(stmt);
   }
 
-  Future<void> _executeStatement(SqlStatement stmt) async {
+  Future<void> _executeStatement(
+    SqlStatement stmt, {
+    bool autoNavigateOnError = true,
+  }) async {
     if (_running) return;
     final owner = await _requireOwner();
     if (owner == null) return;
@@ -691,14 +756,25 @@ class SqlExecutorStateController extends ChangeNotifier {
       if (!confirmed) return;
     }
 
-    // Detectar si la sentencia utiliza bind variables (:variable o :gen.variable)
+    // Detectar si la sentencia utiliza bind variables (:variable o :gen.variable).
+    // Las sentencias DDL (CREATE/ALTER TRIGGER, PROCEDURE, PACKAGE, etc.) se
+    // compilan directamente en Oracle y no solicitan variables de entrada.
     Map<String, dynamic>? binds;
-    final detectedBinds = extractBindVariables(stmt.text);
-    if (detectedBinds.isNotEmpty && onRequestBindVariables != null) {
-      binds = await onRequestBindVariables!(detectedBinds, _preview(stmt.text));
-      if (binds == null) {
-        // Usuario canceló el modal de entrada
-        return;
+    final supportsBinds =
+        stmt.kind == SqlStatementKind.select ||
+        stmt.kind == SqlStatementKind.dml ||
+        stmt.kind == SqlStatementKind.plsql;
+    if (supportsBinds) {
+      final detectedBinds = extractBindVariables(stmt.text);
+      if (detectedBinds.isNotEmpty && onRequestBindVariables != null) {
+        binds = await onRequestBindVariables!(
+          detectedBinds,
+          _preview(stmt.text),
+        );
+        if (binds == null) {
+          // Usuario canceló el modal de entrada
+          return;
+        }
       }
     }
 
@@ -809,6 +885,19 @@ class SqlExecutorStateController extends ChangeNotifier {
                     ? result.errors.map((e) => e.toString()).join('\n')
                     : 'OK';
               onDdlCompilationErrors?.call(stmt, result.errors);
+              if (hasErrors) {
+                final resolved = resolveDdlCompilationErrors(
+                  stmt,
+                  result.errors,
+                );
+                _recordResolvedErrors(entry, resolved);
+                if (autoNavigateOnError && resolved.isNotEmpty) {
+                  onNavigateToError?.call(
+                    resolved.first.line,
+                    resolved.first.column,
+                  );
+                }
+              }
               _switchTab(1);
 
             case SqlStatementKind.plsql:
@@ -872,10 +961,11 @@ class SqlExecutorStateController extends ChangeNotifier {
 
             case SqlStatementKind.explainPlan:
               await _explainPlanFor(
-                stmt.text,
+                stmt,
                 entry,
                 client: client,
                 cancelado: () => _cancelRequested,
+                autoNavigateOnError: autoNavigateOnError,
               );
 
             case SqlStatementKind.unknown:
@@ -919,9 +1009,26 @@ class SqlExecutorStateController extends ChangeNotifier {
               ..status = SqlLogStatus.warning
               ..message = 'Operación cancelada por el usuario';
           } else {
+            final executedSql =
+                (stmt.kind == SqlStatementKind.select ||
+                    stmt.kind == SqlStatementKind.dml)
+                ? stripTrailingSemicolon(stmt.text)
+                : stmt.text;
+            final resolved = resolveStatementExecutionErrors(
+              stmt,
+              e,
+              executedSql: executedSql,
+            );
             entry
               ..status = SqlLogStatus.error
               ..message = e.toString().replaceFirst('Exception: ', '');
+            _recordResolvedErrors(entry, resolved);
+            if (autoNavigateOnError && resolved.isNotEmpty) {
+              onNavigateToError?.call(
+                resolved.first.line,
+                resolved.first.column,
+              );
+            }
           }
           _switchTab(1);
           break;
@@ -940,14 +1047,15 @@ class SqlExecutorStateController extends ChangeNotifier {
   }
 
   Future<void> _explainPlanFor(
-    String sql,
+    SqlStatement stmt,
     SqlExecutionLogEntry entry, {
     http.Client? client,
     bool Function()? cancelado,
+    bool autoNavigateOnError = true,
   }) async {
     try {
       final explainRes = await _svc.explainPlan(
-        sql,
+        stmt.text,
         ambiente: _ambiente,
         timeoutSegundos: _timeoutSeconds,
         client: client,
@@ -977,9 +1085,14 @@ class SqlExecutorStateController extends ChangeNotifier {
           ..status = SqlLogStatus.warning
           ..message = 'Operación cancelada por el usuario';
       } else {
+        final resolved = resolveStatementExecutionErrors(stmt, e);
         entry
           ..status = SqlLogStatus.error
           ..message = e.toString().replaceFirst('Exception: ', '');
+        _recordResolvedErrors(entry, resolved);
+        if (autoNavigateOnError && resolved.isNotEmpty) {
+          onNavigateToError?.call(resolved.first.line, resolved.first.column);
+        }
       }
     } finally {
       _running = false;
@@ -991,11 +1104,30 @@ class SqlExecutorStateController extends ChangeNotifier {
 
   Future<void> runExplainPlan() async {
     if (_running) return;
-    final stmt = currentStatement();
-    if (stmt == null || stmt.kind != SqlStatementKind.select) {
-      AppToast.info('Ubicá el cursor sobre un SELECT para ver su plan');
-      return;
+    SqlStatement? targetStmt;
+    final selection = await _resolveSelection();
+    if (selection != null) {
+      final selectedStmts = offsetStatementsForSelection(
+        splitStatements(selection.text),
+        selectionStartLine: selection.startLine,
+        selectionStartColumn: selection.startColumn,
+      );
+      if (selectedStmts.length != 1 ||
+          selectedStmts.first.kind != SqlStatementKind.select) {
+        AppToast.info('Seleccioná un único SELECT para ver su plan');
+        return;
+      }
+      targetStmt = selectedStmts.first;
+    } else {
+      final stmt = currentStatement();
+      if (stmt == null || stmt.kind != SqlStatementKind.select) {
+        AppToast.info('Ubicá el cursor sobre un SELECT para ver su plan');
+        return;
+      }
+      targetStmt = stmt;
     }
+    _activeRunErrors.clear();
+    onExecutionErrorsChanged?.call(const []);
     _running = true;
     _cancelRequested = false;
     final client = http.Client();
@@ -1008,14 +1140,14 @@ class SqlExecutorStateController extends ChangeNotifier {
       timestamp: DateTime.now(),
       ambiente: _ambiente,
       kind: SqlStatementKind.explainPlan,
-      statementPreview: _preview(stmt.text),
+      statementPreview: _preview(targetStmt.text),
       status: SqlLogStatus.running,
     );
     _log.add(entry);
     notifyListeners();
     try {
       await _explainPlanFor(
-        stmt.text,
+        targetStmt,
         entry,
         client: client,
         cancelado: () => _cancelRequested,
@@ -1038,6 +1170,8 @@ class SqlExecutorStateController extends ChangeNotifier {
     _selectedResultIndex = 0;
     _lastExplainResult = null;
     _explainNodes = null;
+    _activeRunErrors.clear();
+    onExecutionErrorsChanged?.call(const []);
     _savePersistedLog();
     notifyListeners();
   }

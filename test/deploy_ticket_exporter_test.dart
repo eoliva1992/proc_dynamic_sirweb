@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import 'package:proc_dynamic_sirweb/models/deploy_script_config.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
+import 'package:proc_dynamic_sirweb/models/reverse_sql_config.dart';
 import 'package:proc_dynamic_sirweb/models/sql_execution.dart';
 import 'package:proc_dynamic_sirweb/models/sql_http_trace.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_script_config_service.dart';
@@ -90,7 +91,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('ExcelExporterService', () {
-    test('genera archivo XLSX válido con cabeceras y filas', () {
+    test('genera archivo XLSX estándar OpenXML con sharedStrings y metadatos', () {
       final headers = ['NM_SCRIPT', 'FE_PASE', 'VERSION'];
       final rows = [
         ['01-eoliva-Calculo-20261026-V1.sql', '26/10/2026', 1],
@@ -105,30 +106,95 @@ void main() {
 
       expect(bytes, isA<Uint8List>());
       expect(bytes.isNotEmpty, isTrue);
+      // Verificar cabecera ZIP estándar sin Data Descriptor (bit 3 = 0x08 en byte 6)
+      expect(bytes[0], equals(0x50)); // 'P'
+      expect(bytes[1], equals(0x4B)); // 'K'
+      expect(bytes[6] & 0x08, equals(0));
 
       // Descomprimir el archivo ZIP para verificar los archivos OpenXML generados
       final archive = ZipDecoder().decodeBytes(bytes);
       final fileNames = archive.files.map((f) => f.name).toList();
 
       expect(fileNames.contains('[Content_Types].xml'), isTrue);
+      expect(fileNames.contains('_rels/.rels'), isTrue);
+      expect(fileNames.contains('docProps/core.xml'), isTrue);
+      expect(fileNames.contains('docProps/app.xml'), isTrue);
       expect(fileNames.contains('xl/workbook.xml'), isTrue);
+      expect(fileNames.contains('xl/_rels/workbook.xml.rels'), isTrue);
       expect(fileNames.contains('xl/worksheets/sheet1.xml'), isTrue);
       expect(fileNames.contains('xl/styles.xml'), isTrue);
+      expect(fileNames.contains('xl/sharedStrings.xml'), isTrue);
 
-      final sheetXml = String.fromCharCodes(
-        archive.findFile('xl/worksheets/sheet1.xml')!.content as List<int>,
-      );
-      expect(sheetXml.contains('NM_SCRIPT'), isTrue);
-      expect(sheetXml.contains('01-eoliva-Calculo-20261026-V1.sql'), isTrue);
+      String readXml(String name) =>
+          utf8.decode(archive.findFile(name)!.content as List<int>);
+
+      final sheetXml = readXml('xl/worksheets/sheet1.xml');
+      expect(sheetXml.contains('<dimension ref="A1:C3"/>'), isTrue);
+      expect(sheetXml.contains('<sheetViews>'), isTrue);
+      expect(sheetXml.contains('t="s"'), isTrue);
+      expect(sheetXml.contains('inlineStr'), isFalse);
       expect(
         sheetXml.contains('Pase Git'),
         isFalse,
       ); // el nombre está en workbook.xml
 
-      final workbookXml = String.fromCharCodes(
-        archive.findFile('xl/workbook.xml')!.content as List<int>,
+      final sharedStringsXml = readXml('xl/sharedStrings.xml');
+      // 3 headers + 4 celdas de texto (2 fechas repetidas) => count=7, uniqueCount=6
+      expect(sharedStringsXml.contains('count="7"'), isTrue);
+      expect(sharedStringsXml.contains('uniqueCount="6"'), isTrue);
+      expect(sharedStringsXml.contains('<t>NM_SCRIPT</t>'), isTrue);
+      expect(
+        sharedStringsXml.contains('<t>01-eoliva-Calculo-20261026-V1.sql</t>'),
+        isTrue,
       );
+      expect(sharedStringsXml.contains('<t>26/10/2026</t>'), isTrue);
+
+      final workbookXml = readXml('xl/workbook.xml');
       expect(workbookXml.contains('name="Pase Git"'), isTrue);
+
+      final contentTypesXml = readXml('[Content_Types].xml');
+      expect(
+        contentTypesXml.contains('PartName="/xl/sharedStrings.xml"'),
+        isTrue,
+      );
+      expect(contentTypesXml.contains('PartName="/docProps/core.xml"'), isTrue);
+      expect(contentTypesXml.contains('PartName="/docProps/app.xml"'), isTrue);
+    });
+
+    test('maneja caracteres especiales XML, espacios y hojas sin filas', () {
+      final bytes = ExcelExporterService.instance.generateXlsx(
+        sheetName: 'Hoja & <1>',
+        headers: ['COL A', 'COL B'],
+        rows: [
+          [' texto con espacios ', 'a & b < c > d'],
+        ],
+      );
+
+      final archive = ZipDecoder().decodeBytes(bytes);
+      final sharedStringsXml = utf8.decode(
+        archive.findFile('xl/sharedStrings.xml')!.content as List<int>,
+      );
+      expect(
+        sharedStringsXml.contains(
+          '<t xml:space="preserve"> texto con espacios </t>',
+        ),
+        isTrue,
+      );
+      expect(
+        sharedStringsXml.contains('<t>a &amp; b &lt; c &gt; d</t>'),
+        isTrue,
+      );
+
+      final emptyBytes = ExcelExporterService.instance.generateXlsx(
+        sheetName: 'Vacia',
+        headers: const ['A', 'B'],
+        rows: const [],
+      );
+      final emptyArchive = ZipDecoder().decodeBytes(emptyBytes);
+      final emptySheetXml = utf8.decode(
+        emptyArchive.findFile('xl/worksheets/sheet1.xml')!.content as List<int>,
+      );
+      expect(emptySheetXml.contains('<dimension ref="A1:B1"/>'), isTrue);
     });
   });
 
@@ -303,11 +369,14 @@ void main() {
         '${targetFolder.path}/$excelFile',
       ).readAsBytes();
       final excelArchive = ZipDecoder().decodeBytes(excelBytes);
-      final sheetXml = String.fromCharCodes(
+      final sheetXml = utf8.decode(
         excelArchive.findFile('xl/worksheets/sheet1.xml')!.content as List<int>,
       );
+      final sharedStringsXml = utf8.decode(
+        excelArchive.findFile('xl/sharedStrings.xml')!.content as List<int>,
+      );
       expect(sheetXml.contains('<c r="I1"'), isTrue);
-      expect(sheetXml.contains('<t>HR_EJECUCION</t>'), isTrue);
+      expect(sharedStringsXml.contains('<t>HR_EJECUCION</t>'), isTrue);
       expect(sheetXml.contains('<c r="I2"'), isFalse);
     });
 
@@ -351,13 +420,16 @@ void main() {
         final excelFile = files.firstWhere((f) => f.categoria == 'EXCEL');
         final excelBytes = await File(excelFile.rutaCompleta).readAsBytes();
         final excelArchive = ZipDecoder().decodeBytes(excelBytes);
-        final sheetXml = String.fromCharCodes(
+        final sheetXml = utf8.decode(
           excelArchive.findFile('xl/worksheets/sheet1.xml')!.content
               as List<int>,
         );
+        final sharedStringsXml = utf8.decode(
+          excelArchive.findFile('xl/sharedStrings.xml')!.content as List<int>,
+        );
         expect(sheetXml.contains('<c r="I1"'), isTrue);
         expect(sheetXml.contains('<c r="I2"'), isTrue);
-        expect(sheetXml.contains('<t>14:30</t>'), isTrue);
+        expect(sharedStringsXml.contains('<t>14:30</t>'), isTrue);
 
         final auditFile = files.firstWhere(
           (f) => f.categoria == 'SCRIPT_AUDITORIA',
@@ -1181,6 +1253,66 @@ dbconfig:
     );
 
     test(
+      'exportarTicket limpia extensiones en mayusculas (.YML, .YAML, .SQL) en RSQL, SQL y BLK',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_case_ext_test_',
+        );
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        final now = DateTime.now();
+        final fechaDdmmyyyy = DeployTicketExporterService.formatDateDdmmyyyy(
+          now,
+        );
+        final fechaYmd = DeployTicketExporterService.formatDateYmd(now);
+
+        final ticket = DeployTicket(
+          id: 'ticket-case-ext',
+          version: 1,
+          autoriza: 'TESTUSER',
+          tipoSolicitud: 'Normal',
+          numeroSolicitud: '7777',
+          usuarioCrea: 'EOLIVA',
+          sql: const [
+            DeployTicketScript(
+              nombre: 'parche.SQL',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+          reverseSql: const [
+            DeployTicketScript(nombre: 'config.YML', contenido: ''),
+            DeployTicketScript(nombre: 'catalogo.YAML', contenido: ''),
+          ],
+          bloqueLogico: const [
+            DeployTicketScript(nombre: 'bloque.PLS', contenido: 'NULL;'),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService();
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+        );
+
+        final fileNames = files.map((f) => f.nombreArchivo).toList();
+
+        expect(fileNames, contains('01-eoliva-parche-$fechaDdmmyyyy-V1.sql'));
+        expect(
+          fileNames,
+          contains('02-eoliva-configReverse$fechaDdmmyyyy-$fechaYmd-V1.sql'),
+        );
+        expect(
+          fileNames,
+          contains('03-eoliva-catalogoReverse$fechaDdmmyyyy-$fechaYmd-V1.sql'),
+        );
+        expect(
+          fileNames,
+          contains('block-eoliva-bloque$fechaDdmmyyyy-$fechaYmd-V1.sql'),
+        );
+      },
+    );
+
+    test(
       'exportarTicket anexa GRANT y PUBLIC SYNONYM si el procedimiento NO existe en destino',
       () async {
         final tempDir = await Directory.systemTemp.createTemp(
@@ -1539,14 +1671,12 @@ dbconfig:
         final archive = ZipDecoder().decodeBytes(
           await File(excelFile.rutaCompleta).readAsBytes(),
         );
-        final sheetXml = utf8.decode(
-          archive
-                  .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
-                  .content
+        final sharedStringsXml = utf8.decode(
+          archive.firstWhere((f) => f.name == 'xl/sharedStrings.xml').content
               as List<int>,
         );
-        expect(sheetXml, contains('01-eoliva-script_a.sql'));
-        expect(sheetXml, contains('15:30'));
+        expect(sharedStringsXml, contains('01-eoliva-script_a.sql'));
+        expect(sharedStringsXml, contains('15:30'));
 
         final auditFile = generated.firstWhere(
           (f) => f.categoria == 'SCRIPT_AUDITORIA',
@@ -1554,6 +1684,231 @@ dbconfig:
         final auditContent = await File(auditFile.rutaCompleta).readAsString();
         expect(auditContent, contains('01-eoliva-script_a.sql'));
         expect(auditContent, contains("'15:30'"));
+      },
+    );
+
+    test(
+      'exportarTicket respeta ordenEjecucion, columna NU_ORDEN y reordenamiento/visibilidad de columnas en Excel y Auditoría',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_custom_cols_order_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        // Configurar columnas personalizadas:
+        // Excel: mover NU_ORDEN al inicio y desactivar FE_ACTU
+        // Auditoría: activar NU_ORDEN al inicio y desactivar NU_SOLICITUD
+        var colsCfg = DeployExportColumnsConfig.defaults();
+        colsCfg = colsCfg
+            .reorderExcel(10, 0) // NU_ORDEN -> posición 0
+            .toggleExcel('FE_ACTU', false);
+        colsCfg = colsCfg
+            .toggleAudit('NU_ORDEN', true)
+            .reorderAudit(13, 0) // NU_ORDEN -> posición 0
+            .toggleAudit('NU_SOLICITUD', false);
+
+        final config = DeployScriptConfig.empty().copyWithColumns(colsCfg);
+
+        final ticket = DeployTicket(
+          version: 2,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '777',
+          usuarioCrea: 'EOLIVA',
+          database: 'DESA',
+          databaseDestino: 'PROD',
+          reglasNegocio: ['RN_SEGUNDA'],
+          sql: const [
+            DeployTicketScript(
+              nombre: 'primero.sql',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+          ordenEjecucion: const [
+            DeployTicketOrderItem(
+              categoria: 'SQL',
+              nombre: 'primero.sql',
+              nuOrden: 1,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'RN',
+              nombre: 'RN_SEGUNDA',
+              nuOrden: 2,
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: config,
+          ),
+        );
+
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+        );
+
+        // Validar Excel: A1 debe ser NU_ORDEN, B1 NM_SCRIPT, no debe contener FE_ACTU
+        final excelFile = files.firstWhere((f) => f.categoria == 'EXCEL');
+        final excelBytes = await File(excelFile.rutaCompleta).readAsBytes();
+        final excelArchive = ZipDecoder().decodeBytes(excelBytes);
+        final sheetXml = utf8.decode(
+          excelArchive.findFile('xl/worksheets/sheet1.xml')!.content
+              as List<int>,
+        );
+        final sharedStringsXml = utf8.decode(
+          excelArchive.findFile('xl/sharedStrings.xml')!.content as List<int>,
+        );
+        expect(sheetXml.contains('<c r="A1"'), isTrue);
+        expect(sharedStringsXml.contains('<t>NU_ORDEN</t>'), isTrue);
+        expect(sharedStringsXml.contains('<t>FE_ACTU</t>'), isFalse);
+        // Fila 2 (primer script: SQL primero.sql) debe tener NU_ORDEN = 1 en A2
+        expect(sheetXml.contains('<c r="A2" s="0"><v>1</v></c>'), isTrue);
+        // Fila 3 (segundo script: RN RN_SEGUNDA) debe tener NU_ORDEN = 2 en A3
+        expect(sheetXml.contains('<c r="A3" s="0"><v>2</v></c>'), isTrue);
+
+        // Validar Script de Auditoría: NU_ORDEN al inicio, sin NU_SOLICITUD
+        final auditFile = files.firstWhere(
+          (f) => f.categoria == 'SCRIPT_AUDITORIA',
+        );
+        final auditContent = await File(auditFile.rutaCompleta).readAsString();
+        expect(
+          auditContent.contains(
+            'INSERT INTO PASEAMBIENTESCRIPT (NU_ORDEN,Version,NM_SCRIPT,',
+          ),
+          isTrue,
+        );
+        expect(auditContent.contains('NU_SOLICITUD'), isFalse);
+        expect(
+          auditContent.contains('VALUES (1,2,\'01-eoliva-primero'),
+          isTrue,
+        );
+        expect(
+          auditContent.contains('VALUES (2,2,\'block-eoliva-RNSEGUNDA'),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'generarDmlDesdeTablas genera DML real para una tabla y valida entradas vacías',
+      () async {
+        final exporter = DeployTicketExporterService(
+          schemaService: _FakeSchemaService(),
+          sqlExecutorService: _FakeSqlExecutorService(),
+        );
+
+        final dml = await exporter.generarDmlDesdeTablas(
+          ambiente: 'DESA',
+          usuario: 'EOLIVA',
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'PRODUCTO',
+              filters: {'CD_PRODUCTO': '= 10'},
+            ),
+          ],
+        );
+
+        expect(dml, contains('-- Tabla: PRODUCTO (DML: INSERT)'));
+        expect(
+          dml,
+          contains(
+            "INSERT INTO PRODUCTO (CD_PRODUCTO, DE_PRODUCTO) VALUES (10, 'SEGURO MEDICO');",
+          ),
+        );
+
+        await expectLater(
+          () => exporter.generarDmlDesdeTablas(
+            ambiente: 'DESA',
+            tables: const [
+              ReverseSqlTableConfig(dml: ReverseSqlDml.merge, name: '   '),
+            ],
+          ),
+          throwsArgumentError,
+        );
+      },
+    );
+
+    test(
+      'generarSelectsVerificacion genera SELECT de verificación para UPDATE, DELETE, SQL custom y múltiples tablas',
+      () {
+        final updateSelect =
+            DeployTicketExporterService.generarSelectVerificacionTabla(
+              const ReverseSqlTableConfig(
+                dml: ReverseSqlDml.update,
+                name: 'PRODUCTO',
+                columns: 'CD_PRODUCTO, DE_PRODUCTO',
+                filters: {'CD_PRODUCTO': '= 10', 'ST_ACTIVO': 'S'},
+                ins: {'CD_RAMO': '1, 2'},
+                orderBy: 'CD_PRODUCTO ASC',
+                limit: 50,
+              ),
+            );
+
+        expect(updateSelect, contains('-- Verificación UPDATE: PRODUCTO'));
+        expect(
+          updateSelect,
+          contains('SELECT CD_PRODUCTO, DE_PRODUCTO\n  FROM PRODUCTO'),
+        );
+        expect(updateSelect, contains('WHERE CD_PRODUCTO = 10'));
+        expect(updateSelect, contains("AND ST_ACTIVO = 'S'"));
+        expect(updateSelect, contains('AND CD_RAMO IN (1, 2)'));
+        expect(updateSelect, contains('ORDER BY CD_PRODUCTO ASC'));
+        expect(updateSelect, contains('FETCH FIRST 50 ROWS ONLY;'));
+
+        final deleteSelect =
+            DeployTicketExporterService.generarSelectVerificacionTabla(
+              const ReverseSqlTableConfig(
+                dml: ReverseSqlDml.delete,
+                name: 'TARIFA',
+                filters: {'ID_TARIFA': '= 99'},
+              ),
+            );
+        expect(deleteSelect, contains('-- Verificación DELETE: TARIFA'));
+        expect(deleteSelect, contains('Esperado tras DELETE: 0 registros'));
+        expect(deleteSelect, contains('SELECT *\n  FROM TARIFA'));
+
+        final customSqlSelect =
+            DeployTicketExporterService.generarSelectVerificacionTabla(
+              const ReverseSqlTableConfig(
+                dml: ReverseSqlDml.merge,
+                name: 'PRODUCTO',
+                sql: 'SELECT * FROM PRODUCTO WHERE CD_PRODUCTO = 5',
+              ),
+            );
+        expect(
+          customSqlSelect,
+          contains('SELECT * FROM PRODUCTO WHERE CD_PRODUCTO = 5;'),
+        );
+
+        final multi = DeployTicketExporterService.generarSelectsVerificacion(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.update,
+              name: 'PRODUCTO',
+              filters: {'CD_PRODUCTO': '= 10'},
+            ),
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'COTIZACION',
+              filters: {'ID_COTIZACION': '= 20'},
+            ),
+          ],
+        );
+        expect(multi, contains('Script de verificación SELECT'));
+        expect(multi, contains('-- Verificación UPDATE: PRODUCTO'));
+        expect(multi, contains('-- Verificación INSERT: COTIZACION'));
+
+        expect(
+          () => DeployTicketExporterService.generarSelectsVerificacion(
+            tables: const [
+              ReverseSqlTableConfig(dml: ReverseSqlDml.merge, name: ''),
+            ],
+          ),
+          throwsArgumentError,
+        );
       },
     );
   });

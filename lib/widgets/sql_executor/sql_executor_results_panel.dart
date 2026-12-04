@@ -29,6 +29,7 @@ class SqlExecutorResultsPanel extends StatelessWidget {
   final ValueChanged<int> onMaxRowsChanged;
   final void Function(List<int> rowIndexes) onGenerateDml;
   final void Function(SqlExecutionLogEntry entry)? onReplay;
+  final void Function(int line, int col)? onJumpToError;
   final VoidCallback? onClearLog;
   final VoidCallback? onClearHttpTraces;
   final bool isDetached;
@@ -57,6 +58,7 @@ class SqlExecutorResultsPanel extends StatelessWidget {
     required this.onMaxRowsChanged,
     required this.onGenerateDml,
     this.onReplay,
+    this.onJumpToError,
     this.onClearLog,
     this.onClearHttpTraces,
     this.isDetached = false,
@@ -451,7 +453,11 @@ class SqlExecutorResultsPanel extends StatelessWidget {
                         ],
                       ),
                       // Tab 1: Mensajes / Salida
-                      SqlOutputConsole(entries: log, onClear: onClearLog),
+                      SqlOutputConsole(
+                        entries: log,
+                        onJumpToError: onJumpToError,
+                        onClear: onClearLog,
+                      ),
                       // Tab 2: Plan de ejecución
                       SqlExplainPlanView(
                         nodes: explainNodes,
@@ -466,6 +472,7 @@ class SqlExecutorResultsPanel extends StatelessWidget {
                       SqlOutputConsole(
                         entries: log,
                         onReplay: onReplay,
+                        onJumpToError: onJumpToError,
                         onClear: onClearLog,
                       ),
                     ],

@@ -165,13 +165,94 @@ class SqlExecutorService {
       trace.status = SqlHttpTraceStatus.error;
       trace.error = msg;
       traceCb?.call(trace);
-      throw Exception(msg);
+      final errMeta = _extractErrorMetadata(envelope);
+      throw SqlStatementExecutionException(
+        msg,
+        line: errMeta.line,
+        column: errMeta.column,
+        errorOffset: errMeta.errorOffset,
+        errors: errMeta.errors,
+      );
     }
 
     trace.status = SqlHttpTraceStatus.success;
     traceCb?.call(trace);
 
     return envelope['data'] as Map<String, dynamic>? ?? const {};
+  }
+
+  static ({int? line, int? column, int? errorOffset, List<SqlDdlError> errors})
+  _extractErrorMetadata(Map<String, dynamic> envelope) {
+    final data = envelope['data'];
+    final dataMap = data is Map<String, dynamic>
+        ? data
+        : const <String, dynamic>{};
+
+    int? readInt(Map<String, dynamic> src, List<String> keys) {
+      for (final k in keys) {
+        final v = src[k];
+        if (v is num) return v.toInt();
+        if (v != null) {
+          final parsed = int.tryParse(v.toString());
+          if (parsed != null) return parsed;
+        }
+      }
+      return null;
+    }
+
+    const lineKeys = ['errorLine', 'line', 'LINE', 'Line'];
+    const colKeys = [
+      'errorColumn',
+      'column',
+      'col',
+      'position',
+      'POSITION',
+      'Position',
+    ];
+    const offsetKeys = ['errorOffset', 'errorPosition', 'offset', 'OFFSET'];
+
+    var line = readInt(envelope, lineKeys) ?? readInt(dataMap, lineKeys);
+    var col = readInt(envelope, colKeys) ?? readInt(dataMap, colKeys);
+    var offset = readInt(envelope, offsetKeys) ?? readInt(dataMap, offsetKeys);
+
+    for (final nestedKey in const ['dml', 'ddl', 'plSql', 'query']) {
+      final nested = dataMap[nestedKey];
+      if (nested is Map<String, dynamic>) {
+        line ??= readInt(nested, lineKeys);
+        col ??= readInt(nested, colKeys);
+        offset ??= readInt(nested, offsetKeys);
+      }
+    }
+
+    var structuredErrors = const <SqlDdlError>[];
+    for (final mapCandidate in <dynamic>[
+      envelope,
+      dataMap,
+      dataMap['ddl'],
+      dataMap['plSql'],
+    ]) {
+      if (mapCandidate is Map<String, dynamic>) {
+        final hasErrList =
+            mapCandidate['errors'] is List ||
+            mapCandidate['compileErrors'] is List ||
+            mapCandidate['compilationErrors'] is List ||
+            mapCandidate['compile_errors'] is List;
+        if (hasErrList) {
+          final parsed = SqlDdlResult.fromJson(mapCandidate).errors;
+          if (parsed.isNotEmpty) {
+            structuredErrors = parsed;
+            break;
+          }
+        }
+      }
+    }
+
+    return (
+      line: line,
+      column: col,
+      errorOffset: offset,
+      errors: structuredErrors,
+    );
   }
 
   /// Ejecuta un SELECT y devuelve columnas + filas (`data.query`).

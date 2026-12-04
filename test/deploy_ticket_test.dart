@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
+import 'package:proc_dynamic_sirweb/models/reverse_sql_config.dart';
 
 void main() {
   group('DeployTicket', () {
@@ -184,7 +185,10 @@ DBD:PROD
         );
 
         final text = ticket.toIndexTxt();
-        expect(text.contains('SQL:fix_poliza,ajuste_cartera,script_sin_ext'), isTrue);
+        expect(
+          text.contains('SQL:fix_poliza,ajuste_cartera,script_sin_ext'),
+          isTrue,
+        );
         expect(text.contains('BLK:BLK1,BLK2'), isTrue);
         // Garantizar que no quedó ningún .sql en SQL: ni en BLK:
         expect(text.contains('.sql'), isFalse);
@@ -236,6 +240,172 @@ DBD:PROD
           tipoSolicitud: 'Fix',
         );
         expect(ticketSinNum.suggestedFolderName, '12345');
+      },
+    );
+
+    test(
+      'ordenEjecucion serializa en JSON, index.txt y resolvedExecutionOrder preserva orden y agrega nuevos al final',
+      () {
+        const ticket = DeployTicket(
+          version: 1,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '1305',
+          reglasNegocio: ['RN_1'],
+          sql: [DeployTicketScript(nombre: '01_alter.sql')],
+          objetos: ['TY_ITEM'],
+          ordenEjecucion: [
+            DeployTicketOrderItem(
+              categoria: 'SQL',
+              nombre: '01_alter.sql',
+              nuOrden: 1,
+            ),
+            DeployTicketOrderItem(categoria: 'RN', nombre: 'RN_1', nuOrden: 2),
+          ],
+        );
+
+        final resolved = ticket.resolvedExecutionOrder();
+        expect(resolved.length, 3);
+        expect(resolved[0].categoria, 'SQL');
+        expect(resolved[0].nombre, '01_alter.sql');
+        expect(resolved[0].nuOrden, 1);
+        expect(resolved[1].categoria, 'RN');
+        expect(resolved[1].nombre, 'RN_1');
+        expect(resolved[1].nuOrden, 2);
+        expect(resolved[2].categoria, 'OBJ');
+        expect(resolved[2].nombre, 'TY_ITEM');
+        expect(resolved[2].nuOrden, 3);
+
+        final jsonPayload = ticket.toJsonForCreate();
+        expect(jsonPayload['ordenEjecucion'], isA<List>());
+        expect((jsonPayload['ordenEjecucion'] as List).length, 3);
+
+        final parsedFromJson = DeployTicket.fromJson({
+          ...jsonPayload,
+          'sql': ['01_alter.sql'],
+        });
+        expect(parsedFromJson.ordenEjecucion.length, 3);
+        expect(parsedFromJson.ordenEjecucion.first.categoria, 'SQL');
+
+        final indexTxt = ticket.toIndexTxt();
+        expect(
+          indexTxt.contains('ORDEN:SQL|01_alter,RN|RN_1,OBJ|TY_ITEM'),
+          isTrue,
+        );
+
+        final parsedIndex = DeployTicket.parseIndexTxt(indexTxt);
+        expect(parsedIndex.ordenEjecucion.length, 3);
+        expect(parsedIndex.ordenEjecucion[0].categoria, 'SQL');
+        expect(parsedIndex.ordenEjecucion[1].categoria, 'RN');
+        expect(parsedIndex.ordenEjecucion[2].categoria, 'OBJ');
+        // Y al resolver sobre el ticket original empata sin importar extensión .sql
+        final roundTripResolved = ticket
+            .copyWith(ordenEjecucion: parsedIndex.ordenEjecucion)
+            .resolvedExecutionOrder();
+        expect(
+          roundTripResolved.map((e) => '${e.categoria}:${e.nombre}').toList(),
+          ['SQL:01_alter.sql', 'RN:RN_1', 'OBJ:TY_ITEM'],
+        );
+      },
+    );
+
+    test(
+      'permite intercalar libremente PROC, SQL, RSQL (.yaml) y RN en cualquier orden global',
+      () {
+        const ticket = DeployTicket(
+          version: 1,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '1500',
+          procedimientos: ['PR_UNO', 'PR_DOS'],
+          sql: [DeployTicketScript(nombre: 'script_1.sql')],
+          reverseSql: [
+            DeployTicketScript(nombre: 'script_2.yaml'),
+            DeployTicketScript(nombre: 'script_3.yaml'),
+          ],
+          reglasNegocio: ['RN_4'],
+          ordenEjecucion: [
+            DeployTicketOrderItem(
+              categoria: 'PROC',
+              nombre: 'PR_UNO',
+              nuOrden: 1,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'PROC',
+              nombre: 'PR_DOS',
+              nuOrden: 2,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'SQL',
+              nombre: 'script_1',
+              nuOrden: 3,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'RSQL',
+              nombre: 'script_2.yaml',
+              nuOrden: 4,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'RSQL',
+              nombre: 'script_3.yaml',
+              nuOrden: 5,
+            ),
+            DeployTicketOrderItem(categoria: 'RN', nombre: 'RN_4', nuOrden: 6),
+          ],
+        );
+
+        final resolved = ticket.resolvedExecutionOrder();
+        expect(resolved.map((e) => '${e.categoria}:${e.nombre}').toList(), [
+          'PROC:PR_UNO',
+          'PROC:PR_DOS',
+          'SQL:script_1.sql',
+          'RSQL:script_2.yaml',
+          'RSQL:script_3.yaml',
+          'RN:RN_4',
+        ]);
+        expect(resolved.map((e) => e.nuOrden).toList(), [1, 2, 3, 4, 5, 6]);
+      },
+    );
+
+    test(
+      'ReverseSqlConfig.fileGroups calcula grupos independientes y conteo de split_file',
+      () {
+        const emptyCfg = ReverseSqlConfig();
+        expect(emptyCfg.fileGroups, isEmpty);
+        expect(emptyCfg.splitFileCount, 0);
+        expect(emptyCfg.generatedFileCount, 1);
+
+        final mixed = ReverseSqlConfig.parseYaml('''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_A
+    - dml: merge
+      name: TABLA_B
+    - dml: insert
+      name: TABLA_SPLIT_1
+      split_file: true
+    - dml: update
+      name: TABLA_SPLIT_2
+      split_file: true
+    - dml: merge
+      name: TABLA_C
+''');
+
+        expect(mixed.splitFileCount, 2);
+        expect(mixed.generatedFileCount, 4);
+        expect(mixed.fileGroups.length, 4);
+        expect(mixed.fileGroups[0].map((t) => t.name).toList(), [
+          'TABLA_A',
+          'TABLA_B',
+        ]);
+        expect(mixed.fileGroups[1].map((t) => t.name).toList(), [
+          'TABLA_SPLIT_1',
+        ]);
+        expect(mixed.fileGroups[2].map((t) => t.name).toList(), [
+          'TABLA_SPLIT_2',
+        ]);
+        expect(mixed.fileGroups[3].map((t) => t.name).toList(), ['TABLA_C']);
       },
     );
   });

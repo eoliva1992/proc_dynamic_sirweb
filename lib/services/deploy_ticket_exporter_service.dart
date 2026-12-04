@@ -139,23 +139,30 @@ class DeployTicketExporterService {
     return null;
   }
 
-  static const List<String> _excelHeaders = [
-    'NM_SCRIPT',
-    'FE_ACTU',
-    'FE_PASE',
-    'CD_USUARIO_AUTORIZADOR',
-    'CD_USUARIO_PASE',
-    'VERSION',
-    'Tipo Solicitud',
-    'Solicitud',
-    'HR_EJECUCION',
-    'NU_APROBACION_AZURE_DEVOP',
-  ];
-
   /// Limpia un nombre de regla de negocio para que contenga únicamente letras,
   /// eliminando guiones, guiones bajos, espacios y números.
   static String sanitizeRuleName(String name) {
     return name.replaceAll(RegExp(r'[^a-zA-Z]'), '');
+  }
+
+  /// Limpia el nombre base de un archivo Reverse SQL (YAML) eliminando
+  /// extensiones `.yaml`, `.yml` o `.sql` (sin importar mayúsculas/minúsculas)
+  /// y reemplazando espacios por guión bajo.
+  static String cleanReverseSqlBaseName(String rawName) {
+    return rawName
+        .trim()
+        .replaceAll(RegExp(r'\.(yaml|yml|sql)$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), '_');
+  }
+
+  /// Limpia el nombre base de un script SQL o bloque lógico eliminando
+  /// extensiones `.sql` o `.pls` (sin importar mayúsculas/minúsculas)
+  /// y reemplazando espacios por guión bajo.
+  static String cleanSqlScriptBaseName(String rawName) {
+    return rawName
+        .trim()
+        .replaceAll(RegExp(r'\.(sql|pls)$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), '_');
   }
 
   /// Formatea la fecha en formato yyyymmdd (ej. 20261026).
@@ -261,19 +268,15 @@ class DeployTicketExporterService {
 
     final exportedFiles = <ExportedDeployFile>[];
     final excelRows = <List<dynamic>>[];
+    final scriptAuditEntries = <({String nombreArchivo, int nuOrden})>[];
+    final columnsConfig = configService.config.columnsConfig;
+    final excelHeaders = columnsConfig.activeExcelColumnNames;
+    final auditColumnNames = columnsConfig.activeAuditColumnNames;
+
+    final executionOrder = ticket.resolvedExecutionOrder();
 
     // Calcular total aproximado de tareas para la barra de progreso
-    final totalItems =
-        ticket.reglasNegocio.length +
-        ticket.procedimientos.length +
-        ticket.sql.length +
-        ticket.reverseSql.length +
-        ticket.objetos.length +
-        ticket.triggers.length +
-        ticket.funciones.length +
-        ticket.paquetes.length +
-        ticket.bloqueLogico.length +
-        2; // Excel + script de auditoría
+    final totalItems = executionOrder.length + 2; // Excel + script de auditoría
 
     var currentProgress = 0;
     void report(String msg) {
@@ -288,6 +291,7 @@ class DeployTicketExporterService {
     }
 
     var posicion = 1;
+    var nuOrden = 1;
 
     // Helper para guardar archivo de script directamente en PaseScriptAmbiente{yyyymmdd} y registrar en el Excel
     Future<void> registrarScript({
@@ -314,337 +318,295 @@ class DeployTicketExporterService {
         ),
       );
 
-      // Fila para el Excel 'Pase Git' (10 columnas):
-      // NM_SCRIPT, FE_ACTU, FE_PASE, CD_USUARIO_AUTORIZADOR, CD_USUARIO_PASE,
-      // VERSION, Tipo Solicitud, Solicitud, HR_EJECUCION, NU_APROBACION_AZURE_DEVOP
-      excelRows.add([
-        fileName,
-        null, // FE_ACTU
-        formatDateDdMmYyyy(now), // FE_PASE
-        autorizaMayus,
-        usuarioMayus,
-        ticket.version,
-        capitalize(ticket.tipoSolicitud),
-        ticket.numeroSolicitud,
-        hrEjecucionValue, // HR_EJECUCION
-        ticket.url?.trim().isNotEmpty == true ? ticket.url!.trim() : null,
-      ]);
-    }
+      final currentOrder = nuOrden++;
+      scriptAuditEntries.add((nombreArchivo: fileName, nuOrden: currentOrder));
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // 1. Reglas de Negocio (RN) -> Bloque lógico con Merge DML
-    // Nomenclatura: block-{usuario}-{nombreReglaLimpio}-{yyyymmdd}-V{version}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final rn in ticket.reglasNegocio) {
-      if (rn.trim().isEmpty) continue;
-      final rnName = rn.trim();
-      report('Consultando regla de negocio $rnName...');
-
-      String scriptMerge;
-      try {
-        final proc = await sirwebService.obtenerProcedimiento(
-          rnName,
-          ambiente: dbOrigen,
-        );
-        scriptMerge = BackupService.buildDynamicScript(
-          proc,
-          dbOrigen,
-          usuarioMayus,
-        );
-      } catch (e) {
-        debugPrint('Error al consultar procedimiento $rnName: $e');
-        // Si no se encuentra en el servicio, generar merge con placeholder
-        scriptMerge = _buildFallbackDynamicMerge(
-          cdProcedimiento: rnName,
-          version: ticket.version,
-          usuario: usuarioMayus,
-        );
-      }
-
-      final cleanName = sanitizeRuleName(rnName);
-      final fileName =
-          'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: scriptMerge,
-        categoria: 'RN',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 2. Scripts SQL (SQL)
-    // Nomenclatura: {posicion:00}-{usuario}-{nombre}-{ddmmyyyy}-V{version}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final s in ticket.sql) {
-      if (s.nombre.trim().isEmpty) continue;
-      report('Exportando script SQL ${s.nombre}...');
-      final posStr = posicion.toString().padLeft(2, '0');
-      final cleanBaseName = s.nombre
-          .replaceAll('.sql', '')
-          .replaceAll(' ', '_');
-      final fileName =
-          '$posStr-$usuario-$cleanBaseName-$fechaDdmmyyyy-V${ticket.version}.sql';
-      posicion++;
-
-      await registrarScript(
-        fileName: fileName,
-        content: s.contenido,
-        categoria: 'SQL',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 3. Reverse SQL (RSQL) -> Extracción desde BD Origen según YAML
-    // Nomenclatura:
-    // Primer archivo / único: {posicion:00}-{usuario}-{nombre}Reverse{ddmmyyyy}-{yyyymmdd}-V{version}.sql
-    // Siguientes particiones: {posicion:00}-{usuario}-{nombre}Reverse{ddmmyyyy}P{N}-{yyyymmdd}-V{version}.sql
-    // El orden de las tablas en el YAML es respetado estrictamente:
-    // Tablas con split_file: true generan su archivo individual en su orden exacto.
-    // Tablas contiguas sin split_file se agrupan en un archivo conjunto.
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final r in ticket.reverseSql) {
-      if (r.nombre.trim().isEmpty) continue;
-      report('Extrayendo RSQL ${r.nombre} desde BD $dbOrigen...');
-
-      final cleanBaseName = r.nombre
-          .replaceAll('.yaml', '')
-          .replaceAll('.yml', '')
-          .replaceAll('.sql', '')
-          .replaceAll(' ', '_');
-
-      ReverseSqlConfig rsqlConfig;
-      try {
-        rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
-      } catch (_) {
-        rsqlConfig = const ReverseSqlConfig();
-      }
-
-      // Agrupar tablas de manera estrictamente secuencial:
-      // - Si splitFile == true: grupo individual de 1 tabla.
-      // - Si splitFile != true: se agrupan tablas contiguas en el mismo grupo.
-      final tableGroups = <List<ReverseSqlTableConfig>>[];
-      for (final table in rsqlConfig.tables) {
-        if (table.splitFile == true) {
-          tableGroups.add([table]);
-        } else {
-          if (tableGroups.isNotEmpty &&
-              tableGroups.last.first.splitFile != true) {
-            tableGroups.last.add(table);
-          } else {
-            tableGroups.add([table]);
-          }
-        }
-      }
-
-      if (tableGroups.isEmpty) {
-        final posStr = posicion.toString().padLeft(2, '0');
-        final fileName =
-            '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
-        posicion++;
-
-        String rsqlContent;
-        try {
-          rsqlContent = await _generarRsqlDesdeYaml(
-            yamlContent: r.contenido,
-            ambiente: dbOrigen,
-            owner: 'SIR',
-            usuario: usuarioMayus,
-          );
-        } catch (e) {
-          debugPrint('Error extrayendo RSQL desde BD: $e');
-          rsqlContent =
-              '-- Error al extraer datos desde $dbOrigen: $e\n'
-              '-- Contenido YAML original:\n'
-              '${r.contenido.split('\n').map((l) => '-- $l').join('\n')}\n';
-        }
-
-        await registrarScript(
+      excelRows.add(
+        _buildExcelRow(
+          activeColumnNames: excelHeaders,
           fileName: fileName,
-          content: rsqlContent,
-          categoria: 'RSQL',
-        );
-      } else {
-        var groupIndex = 1;
-        for (final group in tableGroups) {
-          final posStr = posicion.toString().padLeft(2, '0');
-          final suffix = groupIndex == 1 ? '' : 'P$groupIndex';
-          final fileName =
-              '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
-          posicion++;
-          groupIndex++;
+          now: now,
+          autorizaMayus: autorizaMayus,
+          usuarioMayus: usuarioMayus,
+          ticket: ticket,
+          hrEjecucionValue: hrEjecucionValue,
+          nuOrden: currentOrder,
+        ),
+      );
+    }
 
-          String rsqlContent;
+    final sqlPool = List<DeployTicketScript>.from(ticket.sql);
+    final rsqlPool = List<DeployTicketScript>.from(ticket.reverseSql);
+    final blkPool = List<DeployTicketScript>.from(ticket.bloqueLogico);
+
+    DeployTicketScript? takeScript(
+      List<DeployTicketScript> pool,
+      String categoria,
+      String nombre,
+    ) {
+      final targetNorm = DeployTicketOrderItem.normalizeNameForIdentity(
+        categoria,
+        nombre,
+      );
+      final idx = pool.indexWhere(
+        (s) =>
+            DeployTicketOrderItem.normalizeNameForIdentity(
+              categoria,
+              s.nombre,
+            ) ==
+            targetNorm,
+      );
+      if (idx == -1) return null;
+      return pool.removeAt(idx);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Exportación en orden general unificado (RN, SQL, RSQL, OBJ, TRG, FUN, PROC, PCK, BLK)
+    // ─────────────────────────────────────────────────────────────────────────
+    for (final orderItem in executionOrder) {
+      final cat = orderItem.categoria.trim().toUpperCase();
+      final itemName = orderItem.nombre.trim();
+      if (itemName.isEmpty) continue;
+
+      switch (cat) {
+        case 'RN':
+          report('Consultando regla de negocio $itemName...');
+          String scriptMerge;
           try {
-            rsqlContent = await _generarRsqlDesdeYaml(
-              yamlContent: r.contenido,
+            final proc = await sirwebService.obtenerProcedimiento(
+              itemName,
               ambiente: dbOrigen,
-              owner: 'SIR',
-              usuario: usuarioMayus,
-              tables: group,
+            );
+            scriptMerge = BackupService.buildDynamicScript(
+              proc,
+              dbOrigen,
+              usuarioMayus,
             );
           } catch (e) {
-            final groupDesc = group.map((t) => t.name).join(', ');
-            debugPrint('Error extrayendo RSQL para ($groupDesc): $e');
-            rsqlContent =
-                '-- Error al extraer datos de ($groupDesc) desde $dbOrigen: $e\n';
+            debugPrint('Error al consultar procedimiento $itemName: $e');
+            scriptMerge = _buildFallbackDynamicMerge(
+              cdProcedimiento: itemName,
+              version: ticket.version,
+              usuario: usuarioMayus,
+            );
           }
-
+          final cleanName = sanitizeRuleName(itemName);
+          final fileName =
+              'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
           await registrarScript(
             fileName: fileName,
-            content: rsqlContent,
-            categoria: 'RSQL',
+            content: scriptMerge,
+            categoria: 'RN',
           );
-        }
+          break;
+
+        case 'SQL':
+          final s =
+              takeScript(sqlPool, 'SQL', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          report('Exportando script SQL ${s.nombre}...');
+          final posStr = posicion.toString().padLeft(2, '0');
+          final cleanBaseName = cleanSqlScriptBaseName(s.nombre);
+          final fileName =
+              '$posStr-$usuario-$cleanBaseName-$fechaDdmmyyyy-V${ticket.version}.sql';
+          posicion++;
+          await registrarScript(
+            fileName: fileName,
+            content: s.contenido,
+            categoria: 'SQL',
+          );
+          break;
+
+        case 'RSQL':
+          final r =
+              takeScript(rsqlPool, 'RSQL', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          report('Extrayendo RSQL ${r.nombre} desde BD $dbOrigen...');
+          final cleanBaseName = cleanReverseSqlBaseName(r.nombre);
+
+          ReverseSqlConfig rsqlConfig;
+          try {
+            rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
+          } catch (_) {
+            rsqlConfig = const ReverseSqlConfig();
+          }
+
+          final tableGroups = rsqlConfig.fileGroups;
+
+          if (tableGroups.isEmpty) {
+            final posStr = posicion.toString().padLeft(2, '0');
+            final fileName =
+                '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
+            posicion++;
+
+            String rsqlContent;
+            try {
+              rsqlContent = await _generarRsqlDesdeYaml(
+                yamlContent: r.contenido,
+                ambiente: dbOrigen,
+                owner: 'SIR',
+                usuario: usuarioMayus,
+              );
+            } catch (e) {
+              debugPrint('Error extrayendo RSQL desde BD: $e');
+              rsqlContent =
+                  '-- Error al extraer datos desde $dbOrigen: $e\n'
+                  '-- Contenido YAML original:\n'
+                  '${r.contenido.split('\n').map((l) => '-- $l').join('\n')}\n';
+            }
+
+            await registrarScript(
+              fileName: fileName,
+              content: rsqlContent,
+              categoria: 'RSQL',
+            );
+          } else {
+            var groupIndex = 1;
+            for (final group in tableGroups) {
+              final posStr = posicion.toString().padLeft(2, '0');
+              final suffix = groupIndex == 1 ? '' : 'P$groupIndex';
+              final fileName =
+                  '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
+              posicion++;
+              groupIndex++;
+
+              String rsqlContent;
+              try {
+                rsqlContent = await _generarRsqlDesdeYaml(
+                  yamlContent: r.contenido,
+                  ambiente: dbOrigen,
+                  owner: 'SIR',
+                  usuario: usuarioMayus,
+                  tables: group,
+                );
+              } catch (e) {
+                final groupDesc = group.map((t) => t.name).join(', ');
+                debugPrint('Error extrayendo RSQL para ($groupDesc): $e');
+                rsqlContent =
+                    '-- Error al extraer datos de ($groupDesc) desde $dbOrigen: $e\n';
+              }
+
+              await registrarScript(
+                fileName: fileName,
+                content: rsqlContent,
+                categoria: 'RSQL',
+              );
+            }
+          }
+          break;
+
+        case 'OBJ':
+          final objName = itemName.toUpperCase();
+          report('Extrayendo Type / Objeto $objName...');
+          final source = await _extraerFuenteObjeto(objName, 'TYPE', dbOrigen);
+          final owner = await _resolverDueno(
+            objName,
+            'TYPE',
+            dbOrigen,
+            ddl: source,
+          );
+          await registrarScript(
+            fileName: '$owner.$objName.sql',
+            content: source,
+            categoria: 'OBJ',
+          );
+          break;
+
+        case 'TRG':
+          final trgName = itemName.toUpperCase();
+          report('Extrayendo Trigger $trgName...');
+          final source = await _extraerFuenteObjeto(
+            trgName,
+            'TRIGGER',
+            dbOrigen,
+          );
+          final owner = await _resolverDueno(
+            trgName,
+            'TRIGGER',
+            dbOrigen,
+            ddl: source,
+          );
+          await registrarScript(
+            fileName: '$owner.$trgName.sql',
+            content: source,
+            categoria: 'TRG',
+          );
+          break;
+
+        case 'FUN':
+          final funName = itemName.toUpperCase();
+          report('Extrayendo Función $funName...');
+          final source = await _extraerFuenteObjeto(
+            funName,
+            'FUNCTION',
+            dbOrigen,
+          );
+          final owner = await _resolverDueno(
+            funName,
+            'FUNCTION',
+            dbOrigen,
+            ddl: source,
+          );
+          await registrarScript(
+            fileName: '$owner.$funName.sql',
+            content: source,
+            categoria: 'FUN',
+          );
+          break;
+
+        case 'PROC':
+          final procName = itemName.toUpperCase();
+          report('Extrayendo Procedimiento $procName...');
+          final source = await _extraerFuenteObjeto(
+            procName,
+            'PROCEDURE',
+            dbOrigen,
+          );
+          final owner = await _resolverDueno(
+            procName,
+            'PROCEDURE',
+            dbOrigen,
+            ddl: source,
+          );
+          final grantSynonym = await _generarGrantYSinonimoSiNoExiste(
+            objectName: procName,
+            objectType: 'PROCEDURE',
+            owner: owner,
+            dbDestino: dbDestino,
+          );
+          await registrarScript(
+            fileName: '$owner.$procName.sql',
+            content: '$source$grantSynonym',
+            categoria: 'PROC',
+          );
+          break;
+
+        case 'PCK':
+          final pckName = itemName.toUpperCase();
+          report('Extrayendo Paquete $pckName...');
+          final packageSource = await _extraerFuentePaquete(pckName, dbOrigen);
+          await registrarScript(
+            fileName: '$pckName.sql',
+            content: packageSource,
+            categoria: 'PCK',
+          );
+          break;
+
+        case 'BLK':
+          final blk =
+              takeScript(blkPool, 'BLK', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          report('Exportando bloque lógico ${blk.nombre}...');
+          final cleanBaseName = cleanSqlScriptBaseName(blk.nombre);
+          final fileName =
+              'block-$usuario-$cleanBaseName$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
+          await registrarScript(
+            fileName: fileName,
+            content: _wrapBlockLogic(blk.contenido),
+            categoria: 'BLK',
+          );
+          break;
       }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 4. Objetos / Types (OBJ)
-    // Nomenclatura: {DUENO}.{NOMBRE}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final obj in ticket.objetos) {
-      if (obj.trim().isEmpty) continue;
-      final objName = obj.trim().toUpperCase();
-      report('Extrayendo Type / Objeto $objName...');
-      final source = await _extraerFuenteObjeto(objName, 'TYPE', dbOrigen);
-      final owner = await _resolverDueno(
-        objName,
-        'TYPE',
-        dbOrigen,
-        ddl: source,
-      );
-      final fileName = '$owner.$objName.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: source,
-        categoria: 'OBJ',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 5. Triggers (TRG)
-    // Nomenclatura: {DUENO}.{NOMBRE}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final trg in ticket.triggers) {
-      if (trg.trim().isEmpty) continue;
-      final trgName = trg.trim().toUpperCase();
-      report('Extrayendo Trigger $trgName...');
-      final source = await _extraerFuenteObjeto(trgName, 'TRIGGER', dbOrigen);
-      final owner = await _resolverDueno(
-        trgName,
-        'TRIGGER',
-        dbOrigen,
-        ddl: source,
-      );
-      final fileName = '$owner.$trgName.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: source,
-        categoria: 'TRG',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 7. Funciones (FUN)
-    // Nomenclatura: {DUENO}.{NOMBRE}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final fun in ticket.funciones) {
-      if (fun.trim().isEmpty) continue;
-      final funName = fun.trim().toUpperCase();
-      report('Extrayendo Función $funName...');
-      final source = await _extraerFuenteObjeto(funName, 'FUNCTION', dbOrigen);
-      final owner = await _resolverDueno(
-        funName,
-        'FUNCTION',
-        dbOrigen,
-        ddl: source,
-      );
-      final fileName = '$owner.$funName.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: source,
-        categoria: 'FUN',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 7.5 Procedimientos Almacenados (PROC)
-    // Nomenclatura: {DUENO}.{NOMBRE}.sql
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final proc in ticket.procedimientos) {
-      if (proc.trim().isEmpty) continue;
-      final procName = proc.trim().toUpperCase();
-      report('Extrayendo Procedimiento $procName...');
-      final source = await _extraerFuenteObjeto(
-        procName,
-        'PROCEDURE',
-        dbOrigen,
-      );
-      final owner = await _resolverDueno(
-        procName,
-        'PROCEDURE',
-        dbOrigen,
-        ddl: source,
-      );
-      final grantSynonym = await _generarGrantYSinonimoSiNoExiste(
-        objectName: procName,
-        objectType: 'PROCEDURE',
-        owner: owner,
-        dbDestino: dbDestino,
-      );
-      final finalContent = '$source$grantSynonym';
-      final fileName = '$owner.$procName.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: finalContent,
-        categoria: 'PROC',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 8. Paquetes (PCK)
-    // Nomenclatura: {PAQUETE}.sql (especificación y cuerpo separados por /)
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final pck in ticket.paquetes) {
-      if (pck.trim().isEmpty) continue;
-      final pckName = pck.trim().toUpperCase();
-      report('Extrayendo Paquete $pckName...');
-      final packageSource = await _extraerFuentePaquete(pckName, dbOrigen);
-      final fileName = '$pckName.sql';
-
-      await registrarScript(
-        fileName: fileName,
-        content: packageSource,
-        categoria: 'PCK',
-      );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // 9. Bloques Lógicos (BLK)
-    // Nomenclatura: block-{usuario}-{nombre}{ddmmyyyy}-{yyyymmdd}-V{version}.sql
-    // Contenido: envuelto en BEGIN ... END; /
-    // ─────────────────────────────────────────────────────────────────────────
-    for (final blk in ticket.bloqueLogico) {
-      if (blk.nombre.trim().isEmpty) continue;
-      report('Exportando bloque lógico ${blk.nombre}...');
-      final cleanBaseName = blk.nombre
-          .replaceAll('.sql', '')
-          .replaceAll(' ', '_');
-      final fileName =
-          'block-$usuario-$cleanBaseName$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
-
-      final wrappedContent = _wrapBlockLogic(blk.contenido);
-
-      await registrarScript(
-        fileName: fileName,
-        content: wrappedContent,
-        categoria: 'BLK',
-      );
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -655,18 +617,6 @@ class DeployTicketExporterService {
     final excelFileName = 'pase_archivo_$timestamp.xlsx';
     final excelFilePath =
         '${targetDir.path}${Platform.pathSeparator}$excelFileName';
-    final excelHeaders = [
-      'NM_SCRIPT',
-      'FE_ACTU',
-      'FE_PASE',
-      'CD_USUARIO_AUTORIZADOR',
-      'CD_USUARIO_PASE',
-      'VERSION',
-      'Tipo Solicitud',
-      'Solicitud',
-      'HR_EJECUCION',
-      'NU_APROBACION_AZURE_DEVOP',
-    ];
 
     final excelBytes = excelExporter.generateXlsx(
       sheetName: 'Pase Git',
@@ -696,7 +646,8 @@ class DeployTicketExporterService {
 
     final rawAuditSql = _buildPaseAmbienteScriptSql(
       ticket: ticket,
-      scriptsGenerados: excelRows.map((r) => r[0] as String).toList(),
+      scriptsGenerados: scriptAuditEntries,
+      activeColumnNames: auditColumnNames,
       now: now,
       usuarioPase: usuarioMayus,
       usuarioAutoriza: autorizaMayus,
@@ -760,16 +711,8 @@ class DeployTicketExporterService {
     final fechaYmd = formatDateYmd(now);
     final fechaDdmmyyyy = formatDateDdmmyyyy(now);
 
-    final totalItems =
-        ticket.reglasNegocio.length +
-        ticket.procedimientos.length +
-        ticket.sql.length +
-        ticket.reverseSql.length +
-        ticket.objetos.length +
-        ticket.triggers.length +
-        ticket.funciones.length +
-        ticket.paquetes.length +
-        ticket.bloqueLogico.length;
+    final executionOrder = ticket.resolvedExecutionOrder();
+    final totalItems = executionOrder.length;
 
     var currentProgress = 0;
     void report(String msg) {
@@ -810,240 +753,246 @@ class DeployTicketExporterService {
       );
     }
 
-    // 1. Reglas de Negocio (RN)
-    for (final rn in ticket.reglasNegocio) {
-      if (rn.trim().isEmpty) continue;
-      final rnName = rn.trim();
-      report('Consultando regla de negocio $rnName...');
+    final sqlPool = List<DeployTicketScript>.from(ticket.sql);
+    final rsqlPool = List<DeployTicketScript>.from(ticket.reverseSql);
+    final blkPool = List<DeployTicketScript>.from(ticket.bloqueLogico);
 
-      String scriptMerge;
-      try {
-        final proc = await sirwebService.obtenerProcedimiento(
-          rnName,
-          ambiente: dbOrigen,
-        );
-        scriptMerge = BackupService.buildDynamicScript(
-          proc,
-          dbOrigen,
-          usuarioMayus,
-        );
-      } catch (e) {
-        scriptMerge = _buildFallbackDynamicMerge(
-          cdProcedimiento: rnName,
-          version: ticket.version,
-          usuario: usuarioMayus,
-        );
-      }
-
-      final cleanName = sanitizeRuleName(rnName);
-      final fileName =
-          'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: scriptMerge,
-        categoria: 'RN',
+    DeployTicketScript? takeScript(
+      List<DeployTicketScript> pool,
+      String categoria,
+      String nombre,
+    ) {
+      final targetNorm = DeployTicketOrderItem.normalizeNameForIdentity(
+        categoria,
+        nombre,
       );
+      final idx = pool.indexWhere(
+        (s) =>
+            DeployTicketOrderItem.normalizeNameForIdentity(
+              categoria,
+              s.nombre,
+            ) ==
+            targetNorm,
+      );
+      if (idx == -1) return null;
+      return pool.removeAt(idx);
     }
 
-    // 2. Paquetes (PCK)
-    for (final pck in ticket.paquetes) {
-      if (pck.trim().isEmpty) continue;
-      final pckName = pck.trim().toUpperCase();
-      report('Consultando paquete $pckName...');
-      final ddl = await _extraerFuentePaquete(pckName, dbOrigen);
-      final fileName = '$pckName.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: ddl,
-        categoria: 'PAQUETE',
-      );
-    }
+    for (final orderItem in executionOrder) {
+      final cat = orderItem.categoria.trim().toUpperCase();
+      final itemName = orderItem.nombre.trim();
+      if (itemName.isEmpty) continue;
 
-    // 3. Funciones (FUN)
-    for (final fun in ticket.funciones) {
-      if (fun.trim().isEmpty) continue;
-      final funName = fun.trim().toUpperCase();
-      report('Consultando función $funName...');
-      final dueno = await _resolverDueno(funName, 'FUNCTION', dbOrigen);
-      final ddl = await _extraerFuenteObjeto(funName, 'FUNCTION', dbOrigen);
-      final fileName = '$dueno.$funName.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: ddl,
-        categoria: 'FUNCION',
-      );
-    }
-
-    // 3.5 Procedimientos (PROC)
-    for (final proc in ticket.procedimientos) {
-      if (proc.trim().isEmpty) continue;
-      final procName = proc.trim().toUpperCase();
-      report('Consultando procedimiento $procName...');
-      final dueno = await _resolverDueno(procName, 'PROCEDURE', dbOrigen);
-      final ddl = await _extraerFuenteObjeto(procName, 'PROCEDURE', dbOrigen);
-      final grantSynonym = await _generarGrantYSinonimoSiNoExiste(
-        objectName: procName,
-        objectType: 'PROCEDURE',
-        owner: dueno,
-        dbDestino: dbDestino,
-      );
-      final finalDdl = '$ddl$grantSynonym';
-      final fileName = '$dueno.$procName.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: finalDdl,
-        categoria: 'PROC',
-      );
-    }
-
-    // 4. Scripts SQL Directos (SQL)
-    for (final s in ticket.sql) {
-      if (s.nombre.trim().isEmpty) continue;
-      final scriptName = s.nombre.trim();
-      report('Escribiendo script SQL $scriptName...');
-      final posStr = posicion.toString().padLeft(2, '0');
-      final fileName =
-          '$posStr-$usuario-$scriptName-$fechaDdmmyyyy-V${ticket.version}.sql';
-      var content = s.contenido.trim();
-      if (!content.endsWith('/') && !content.endsWith(';')) {
-        content = '$content\n/';
-      }
-      await registrarScript(
-        fileName: fileName,
-        content: '$content\n',
-        categoria: 'SQL',
-      );
-      posicion++;
-    }
-
-    // 5. Reverse SQL (RSQL)
-    for (final r in ticket.reverseSql) {
-      if (r.nombre.trim().isEmpty) continue;
-      final rName = r.nombre.trim();
-      report('Generando Reverse SQL para $rName...');
-
-      ReverseSqlConfig rsqlConfig;
-      try {
-        rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
-      } catch (_) {
-        rsqlConfig = const ReverseSqlConfig();
-      }
-
-      // Agrupar tablas de manera estrictamente secuencial:
-      // - Si splitFile == true: grupo individual de 1 tabla.
-      // - Si splitFile != true: se agrupan tablas contiguas en el mismo grupo.
-      final tableGroups = <List<ReverseSqlTableConfig>>[];
-      for (final table in rsqlConfig.tables) {
-        if (table.splitFile == true) {
-          tableGroups.add([table]);
-        } else {
-          if (tableGroups.isNotEmpty &&
-              tableGroups.last.first.splitFile != true) {
-            tableGroups.last.add(table);
-          } else {
-            tableGroups.add([table]);
-          }
-        }
-      }
-
-      if (tableGroups.isEmpty) {
-        String dmlGenerado;
-        try {
-          dmlGenerado = await _generarRsqlDesdeYaml(
-            yamlContent: r.contenido,
-            ambiente: dbOrigen,
-            owner: 'SIR',
-            usuario: usuario,
-          );
-        } catch (e) {
-          dmlGenerado = '-- Error al generar DML de RSQL $rName: $e\n';
-        }
-
-        final posStr = posicion.toString().padLeft(2, '0');
-        final fileName =
-            '$posStr-$usuario-${rName}Reverse$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
-        await registrarScript(
-          fileName: fileName,
-          content: dmlGenerado,
-          categoria: 'RSQL',
-        );
-        posicion++;
-      } else {
-        var groupIndex = 1;
-        for (final group in tableGroups) {
-          String dmlGenerado;
+      switch (cat) {
+        case 'RN':
+          report('Consultando regla de negocio $itemName...');
+          String scriptMerge;
           try {
-            dmlGenerado = await _generarRsqlDesdeYaml(
-              yamlContent: r.contenido,
+            final proc = await sirwebService.obtenerProcedimiento(
+              itemName,
               ambiente: dbOrigen,
-              owner: 'SIR',
-              usuario: usuario,
-              tables: group,
+            );
+            scriptMerge = BackupService.buildDynamicScript(
+              proc,
+              dbOrigen,
+              usuarioMayus,
             );
           } catch (e) {
-            final groupDesc = group.map((t) => t.name).join(', ');
-            dmlGenerado =
-                '-- Error al generar DML de RSQL $rName ($groupDesc): $e\n';
+            scriptMerge = _buildFallbackDynamicMerge(
+              cdProcedimiento: itemName,
+              version: ticket.version,
+              usuario: usuarioMayus,
+            );
           }
-
-          final posStr = posicion.toString().padLeft(2, '0');
-          final suffix = groupIndex == 1 ? '' : 'P$groupIndex';
+          final cleanName = sanitizeRuleName(itemName);
           final fileName =
-              '$posStr-$usuario-${rName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
+              'block-$usuario-$cleanName-$fechaYmd-V${ticket.version}.sql';
           await registrarScript(
             fileName: fileName,
-            content: dmlGenerado,
-            categoria: 'RSQL',
+            content: scriptMerge,
+            categoria: 'RN',
+          );
+          break;
+
+        case 'PCK':
+          final pckName = itemName.toUpperCase();
+          report('Consultando paquete $pckName...');
+          final ddl = await _extraerFuentePaquete(pckName, dbOrigen);
+          await registrarScript(
+            fileName: '$pckName.sql',
+            content: ddl,
+            categoria: 'PAQUETE',
+          );
+          break;
+
+        case 'FUN':
+          final funName = itemName.toUpperCase();
+          report('Consultando función $funName...');
+          final dueno = await _resolverDueno(funName, 'FUNCTION', dbOrigen);
+          final ddl = await _extraerFuenteObjeto(funName, 'FUNCTION', dbOrigen);
+          await registrarScript(
+            fileName: '$dueno.$funName.sql',
+            content: ddl,
+            categoria: 'FUNCION',
+          );
+          break;
+
+        case 'PROC':
+          final procName = itemName.toUpperCase();
+          report('Consultando procedimiento $procName...');
+          final dueno = await _resolverDueno(procName, 'PROCEDURE', dbOrigen);
+          final ddl = await _extraerFuenteObjeto(
+            procName,
+            'PROCEDURE',
+            dbOrigen,
+          );
+          final grantSynonym = await _generarGrantYSinonimoSiNoExiste(
+            objectName: procName,
+            objectType: 'PROCEDURE',
+            owner: dueno,
+            dbDestino: dbDestino,
+          );
+          await registrarScript(
+            fileName: '$dueno.$procName.sql',
+            content: '$ddl$grantSynonym',
+            categoria: 'PROC',
+          );
+          break;
+
+        case 'SQL':
+          final s =
+              takeScript(sqlPool, 'SQL', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          final scriptName = s.nombre.trim();
+          final cleanBaseName = cleanSqlScriptBaseName(scriptName);
+          report('Escribiendo script SQL $scriptName...');
+          final posStr = posicion.toString().padLeft(2, '0');
+          final fileName =
+              '$posStr-$usuario-$cleanBaseName-$fechaDdmmyyyy-V${ticket.version}.sql';
+          var content = s.contenido.trim();
+          if (!content.endsWith('/') && !content.endsWith(';')) {
+            content = '$content\n/';
+          }
+          await registrarScript(
+            fileName: fileName,
+            content: '$content\n',
+            categoria: 'SQL',
           );
           posicion++;
-          groupIndex++;
-        }
+          break;
+
+        case 'RSQL':
+          final r =
+              takeScript(rsqlPool, 'RSQL', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          final rName = r.nombre.trim();
+          final cleanBaseName = cleanReverseSqlBaseName(rName);
+          report('Generando Reverse SQL para $rName...');
+
+          ReverseSqlConfig rsqlConfig;
+          try {
+            rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
+          } catch (_) {
+            rsqlConfig = const ReverseSqlConfig();
+          }
+
+          final tableGroups = rsqlConfig.fileGroups;
+
+          if (tableGroups.isEmpty) {
+            String dmlGenerado;
+            try {
+              dmlGenerado = await _generarRsqlDesdeYaml(
+                yamlContent: r.contenido,
+                ambiente: dbOrigen,
+                owner: 'SIR',
+                usuario: usuarioMayus,
+              );
+            } catch (e) {
+              dmlGenerado = '-- Error al generar DML de RSQL $rName: $e\n';
+            }
+
+            final posStr = posicion.toString().padLeft(2, '0');
+            final fileName =
+                '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
+            await registrarScript(
+              fileName: fileName,
+              content: dmlGenerado,
+              categoria: 'RSQL',
+            );
+            posicion++;
+          } else {
+            var groupIndex = 1;
+            for (final group in tableGroups) {
+              String dmlGenerado;
+              try {
+                dmlGenerado = await _generarRsqlDesdeYaml(
+                  yamlContent: r.contenido,
+                  ambiente: dbOrigen,
+                  owner: 'SIR',
+                  usuario: usuarioMayus,
+                  tables: group,
+                );
+              } catch (e) {
+                final groupDesc = group.map((t) => t.name).join(', ');
+                dmlGenerado =
+                    '-- Error al generar DML de RSQL $rName ($groupDesc): $e\n';
+              }
+
+              final posStr = posicion.toString().padLeft(2, '0');
+              final suffix = groupIndex == 1 ? '' : 'P$groupIndex';
+              final fileName =
+                  '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
+              await registrarScript(
+                fileName: fileName,
+                content: dmlGenerado,
+                categoria: 'RSQL',
+              );
+              posicion++;
+              groupIndex++;
+            }
+          }
+          break;
+
+        case 'OBJ':
+          final objName = itemName.toUpperCase();
+          report('Consultando objeto/type $objName...');
+          final dueno = await _resolverDueno(objName, 'TYPE', dbOrigen);
+          final ddl = await _extraerFuenteObjeto(objName, 'TYPE', dbOrigen);
+          await registrarScript(
+            fileName: '$dueno.$objName.sql',
+            content: ddl,
+            categoria: 'OBJETO',
+          );
+          break;
+
+        case 'TRG':
+          final trgName = itemName.toUpperCase();
+          report('Consultando trigger $trgName...');
+          final dueno = await _resolverDueno(trgName, 'TRIGGER', dbOrigen);
+          final ddl = await _extraerFuenteObjeto(trgName, 'TRIGGER', dbOrigen);
+          await registrarScript(
+            fileName: '$dueno.$trgName.sql',
+            content: ddl,
+            categoria: 'TRIGGER',
+          );
+          break;
+
+        case 'BLK':
+          final b =
+              takeScript(blkPool, 'BLK', itemName) ??
+              DeployTicketScript(nombre: itemName);
+          final bName = b.nombre.trim();
+          final cleanBaseName = cleanSqlScriptBaseName(bName);
+          report('Escribiendo bloque lógico $bName...');
+          final fileName =
+              'block-$usuario-$cleanBaseName$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
+          await registrarScript(
+            fileName: fileName,
+            content: _wrapBlockLogic(b.contenido),
+            categoria: 'BLOQUE_LOGICO',
+          );
+          break;
       }
-    }
-
-    // 6. Objetos / Types (OBJ)
-    for (final obj in ticket.objetos) {
-      if (obj.trim().isEmpty) continue;
-      final objName = obj.trim().toUpperCase();
-      report('Consultando objeto/type $objName...');
-      final dueno = await _resolverDueno(objName, 'TYPE', dbOrigen);
-      final ddl = await _extraerFuenteObjeto(objName, 'TYPE', dbOrigen);
-      final fileName = '$dueno.$objName.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: ddl,
-        categoria: 'OBJETO',
-      );
-    }
-
-    // 7. Triggers (TRG)
-    for (final trg in ticket.triggers) {
-      if (trg.trim().isEmpty) continue;
-      final trgName = trg.trim().toUpperCase();
-      report('Consultando trigger $trgName...');
-      final dueno = await _resolverDueno(trgName, 'TRIGGER', dbOrigen);
-      final ddl = await _extraerFuenteObjeto(trgName, 'TRIGGER', dbOrigen);
-      final fileName = '$dueno.$trgName.sql';
-      await registrarScript(
-        fileName: fileName,
-        content: ddl,
-        categoria: 'TRIGGER',
-      );
-    }
-
-    // 8. Bloques Lógicos (BLK)
-    for (final b in ticket.bloqueLogico) {
-      if (b.nombre.trim().isEmpty) continue;
-      final bName = b.nombre.trim();
-      report('Escribiendo bloque lógico $bName...');
-      final fileName =
-          'block-$usuario-$bName$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
-      final wrapped = _wrapBlockLogic(b.contenido);
-      await registrarScript(
-        fileName: fileName,
-        content: wrapped,
-        categoria: 'BLOQUE_LOGICO',
-      );
     }
 
     report('Generación de scripts hotfix completada.');
@@ -1089,22 +1038,23 @@ class DeployTicketExporterService {
         )
         .toList();
 
-    final excelRows = scriptFiles
-        .map<List<dynamic>>(
-          (s) => [
-            s.nombreArchivo,
-            null, // FE_ACTU
-            formatDateDdMmYyyy(now), // FE_PASE
-            autorizaMayus,
-            usuarioMayus,
-            ticket.version,
-            capitalize(ticket.tipoSolicitud),
-            ticket.numeroSolicitud,
-            hrEjecucionValue,
-            ticket.url?.trim().isNotEmpty == true ? ticket.url!.trim() : null,
-          ],
-        )
-        .toList();
+    final columnsConfig = configService.config.columnsConfig;
+    final excelHeaders = columnsConfig.activeExcelColumnNames;
+    final auditColumnNames = columnsConfig.activeAuditColumnNames;
+
+    final excelRows = <List<dynamic>>[
+      for (var i = 0; i < scriptFiles.length; i++)
+        _buildExcelRow(
+          activeColumnNames: excelHeaders,
+          fileName: scriptFiles[i].nombreArchivo,
+          now: now,
+          autorizaMayus: autorizaMayus,
+          usuarioMayus: usuarioMayus,
+          ticket: ticket,
+          hrEjecucionValue: hrEjecucionValue,
+          nuOrden: i + 1,
+        ),
+    ];
 
     final result = <ExportedDeployFile>[];
 
@@ -1114,7 +1064,7 @@ class DeployTicketExporterService {
         '${publishDir.path}${Platform.pathSeparator}$excelFileName';
     final excelBytes = excelExporter.generateXlsx(
       sheetName: 'Pase Git',
-      headers: _excelHeaders,
+      headers: excelHeaders,
       rows: excelRows,
     );
     await File(excelFilePath).writeAsBytes(excelBytes);
@@ -1131,9 +1081,14 @@ class DeployTicketExporterService {
     final auditFileName = 'pase_script_$timestamp.sql';
     final auditFilePath =
         '${publishDir.path}${Platform.pathSeparator}$auditFileName';
+    final auditEntries = <({String nombreArchivo, int nuOrden})>[
+      for (var i = 0; i < scriptFiles.length; i++)
+        (nombreArchivo: scriptFiles[i].nombreArchivo, nuOrden: i + 1),
+    ];
     final rawAuditSql = _buildPaseAmbienteScriptSql(
       ticket: ticket,
-      scriptsGenerados: scriptFiles.map((s) => s.nombreArchivo).toList(),
+      scriptsGenerados: auditEntries,
+      activeColumnNames: auditColumnNames,
       now: now,
       usuarioPase: usuarioMayus,
       usuarioAutoriza: autorizaMayus,
@@ -1735,6 +1690,194 @@ class DeployTicketExporterService {
     return 'BEGIN\n$trimmed\nEND;\n/\n';
   }
 
+  /// Genera el script DML real a partir de una lista de tablas configuradas en Reverse SQL,
+  /// consultando la base de datos del [ambiente] indicado (idéntico al proceso de exportación).
+  Future<String> generarDmlDesdeTablas({
+    required List<ReverseSqlTableConfig> tables,
+    required String ambiente,
+    String owner = 'SIRWEB',
+    String? usuario,
+  }) async {
+    final validTables = tables
+        .where(
+          (t) =>
+              t.name.trim().isNotEmpty ||
+              (t.sql != null && t.sql!.trim().isNotEmpty),
+        )
+        .toList();
+    if (validTables.isEmpty) {
+      throw ArgumentError(
+        'No hay tablas válidas con nombre o consulta SQL configurada para generar DML.',
+      );
+    }
+
+    final effectiveAmbiente = ambiente.trim().isNotEmpty
+        ? ambiente.trim()
+        : 'Desa';
+    final effectiveOwner = owner.trim().isNotEmpty ? owner.trim() : 'SIRWEB';
+    final effectiveUser = (usuario != null && usuario.trim().isNotEmpty)
+        ? usuario.trim()
+        : 'USER';
+
+    final yamlContent = ReverseSqlConfig(tables: validTables).toYaml();
+    return _generarRsqlDesdeYaml(
+      yamlContent: yamlContent,
+      ambiente: effectiveAmbiente,
+      owner: effectiveOwner,
+      usuario: effectiveUser,
+      tables: validTables,
+    );
+  }
+
+  /// Construye las cláusulas WHERE a partir de la configuración de filtros de una tabla RSQL.
+  static List<String> buildWhereClausesForTable(ReverseSqlTableConfig table) {
+    final whereClauses = <String>[];
+    table.filters.forEach((col, expr) {
+      final colTrim = col.trim();
+      final exprTrim = expr.trim();
+      if (colTrim.isNotEmpty && exprTrim.isNotEmpty) {
+        if (exprTrim.startsWith('=') ||
+            exprTrim.startsWith('>') ||
+            exprTrim.startsWith('<') ||
+            exprTrim.startsWith('!=') ||
+            exprTrim.startsWith('<>') ||
+            exprTrim.toUpperCase().startsWith('LIKE') ||
+            exprTrim.toUpperCase().startsWith('NOT LIKE') ||
+            exprTrim.toUpperCase().startsWith('IS') ||
+            exprTrim.toUpperCase().startsWith('BETWEEN')) {
+          whereClauses.add('$colTrim $exprTrim');
+        } else {
+          whereClauses.add("$colTrim = '$exprTrim'");
+        }
+      }
+    });
+
+    table.ins.forEach((col, inList) {
+      final colTrim = col.trim();
+      final inTrim = inList.trim();
+      if (colTrim.isNotEmpty && inTrim.isNotEmpty) {
+        whereClauses.add('$colTrim IN ($inTrim)');
+      }
+    });
+
+    table.notIns.forEach((col, notInList) {
+      final colTrim = col.trim();
+      final notInTrim = notInList.trim();
+      if (colTrim.isNotEmpty && notInTrim.isNotEmpty) {
+        whereClauses.add('$colTrim NOT IN ($notInTrim)');
+      }
+    });
+
+    table.betweens.forEach((col, betweenExpr) {
+      final colTrim = col.trim();
+      final bTrim = betweenExpr.trim();
+      if (colTrim.isNotEmpty && bTrim.isNotEmpty) {
+        if (bTrim.toUpperCase().startsWith('BETWEEN ')) {
+          whereClauses.add('$colTrim $bTrim');
+        } else {
+          whereClauses.add('$colTrim BETWEEN $bTrim');
+        }
+      }
+    });
+
+    for (final ex in table.exists) {
+      final exTrim = ex.trim();
+      if (exTrim.isNotEmpty) {
+        if (exTrim.toUpperCase().startsWith('EXISTS') ||
+            exTrim.toUpperCase().startsWith('NOT EXISTS')) {
+          whereClauses.add(exTrim);
+        } else {
+          whereClauses.add('EXISTS ($exTrim)');
+        }
+      }
+    }
+
+    return whereClauses;
+  }
+
+  /// Genera la sentencia SELECT de verificación correspondiente a una tabla RSQL
+  /// (sin consultar la BD), reflejando columnas, filtros, ORDER BY y límite configurados.
+  static String generarSelectVerificacionTabla(ReverseSqlTableConfig table) {
+    final tableName = table.name.trim().toUpperCase();
+    final customSql = table.sql?.trim() ?? '';
+    if (tableName.isEmpty && customSql.isEmpty) {
+      throw ArgumentError(
+        'La tabla debe tener nombre o consulta SQL para generar el SELECT de verificación.',
+      );
+    }
+
+    final dmlLabel = table.dml.name.toUpperCase();
+    final headerLabel = tableName.isNotEmpty ? tableName : 'SQL_PERSONALIZADO';
+    final buffer = StringBuffer();
+    buffer.writeln('-- Verificación $dmlLabel: $headerLabel');
+
+    if (table.dml == ReverseSqlDml.delete) {
+      buffer.writeln(
+        '-- Esperado tras DELETE: 0 registros devueltos por esta consulta.',
+      );
+    }
+
+    if (customSql.isNotEmpty) {
+      final cleanSql = customSql.endsWith(';') ? customSql : '$customSql;';
+      buffer.write(cleanSql);
+      return buffer.toString();
+    }
+
+    final colsTrim = table.columns?.trim() ?? '';
+    final selectCols = colsTrim.isNotEmpty ? colsTrim : '*';
+    final whereClauses = buildWhereClausesForTable(table);
+    final wherePart = whereClauses.isNotEmpty
+        ? '\n WHERE ${whereClauses.join('\n   AND ')}'
+        : '';
+    final orderTrim = table.orderBy?.trim() ?? '';
+    final orderPart = orderTrim.isNotEmpty ? '\n ORDER BY $orderTrim' : '';
+    final limitPart = (table.limit != null && table.limit! > 0)
+        ? '\n FETCH FIRST ${table.limit} ROWS ONLY'
+        : '';
+
+    buffer.write(
+      'SELECT $selectCols\n  FROM $tableName$wherePart$orderPart$limitPart;',
+    );
+    return buffer.toString();
+  }
+
+  /// Genera el script de verificación (uno o más SELECT) a partir de una lista de tablas RSQL.
+  static String generarSelectsVerificacion({
+    required List<ReverseSqlTableConfig> tables,
+  }) {
+    final validTables = tables
+        .where(
+          (t) =>
+              t.name.trim().isNotEmpty ||
+              (t.sql != null && t.sql!.trim().isNotEmpty),
+        )
+        .toList();
+    if (validTables.isEmpty) {
+      throw ArgumentError(
+        'No hay tablas válidas con nombre o consulta SQL configurada para generar verificación.',
+      );
+    }
+
+    final buffer = StringBuffer();
+    if (validTables.length > 1) {
+      buffer.writeln(
+        '-- =============================================================================',
+      );
+      buffer.writeln(
+        '-- Script de verificación SELECT generado desde configuración RSQL',
+      );
+      buffer.writeln(
+        '-- =============================================================================\n',
+      );
+    }
+
+    for (var i = 0; i < validTables.length; i++) {
+      if (i > 0) buffer.writeln('\n');
+      buffer.write(generarSelectVerificacionTabla(validTables[i]));
+    }
+    return buffer.toString();
+  }
+
   /// Genera DML a partir de una configuración YAML de Reverse SQL consultando la BD origen.
   /// Puede recibir un conjunto específico de [tables] a procesar.
   Future<String> _generarRsqlDesdeYaml({
@@ -1768,66 +1911,7 @@ class DeployTicketExporterService {
       );
 
       // 1. Construir WHERE desde filters, ins, not_ins, betweens y exists
-      final whereClauses = <String>[];
-      table.filters.forEach((col, expr) {
-        final colTrim = col.trim();
-        final exprTrim = expr.trim();
-        if (colTrim.isNotEmpty && exprTrim.isNotEmpty) {
-          if (exprTrim.startsWith('=') ||
-              exprTrim.startsWith('>') ||
-              exprTrim.startsWith('<') ||
-              exprTrim.startsWith('!=') ||
-              exprTrim.startsWith('<>') ||
-              exprTrim.toUpperCase().startsWith('LIKE') ||
-              exprTrim.toUpperCase().startsWith('NOT LIKE') ||
-              exprTrim.toUpperCase().startsWith('IS') ||
-              exprTrim.toUpperCase().startsWith('BETWEEN')) {
-            whereClauses.add('$colTrim $exprTrim');
-          } else {
-            whereClauses.add("$colTrim = '$exprTrim'");
-          }
-        }
-      });
-
-      table.ins.forEach((col, inList) {
-        final colTrim = col.trim();
-        final inTrim = inList.trim();
-        if (colTrim.isNotEmpty && inTrim.isNotEmpty) {
-          whereClauses.add('$colTrim IN ($inTrim)');
-        }
-      });
-
-      table.notIns.forEach((col, notInList) {
-        final colTrim = col.trim();
-        final notInTrim = notInList.trim();
-        if (colTrim.isNotEmpty && notInTrim.isNotEmpty) {
-          whereClauses.add('$colTrim NOT IN ($notInTrim)');
-        }
-      });
-
-      table.betweens.forEach((col, betweenExpr) {
-        final colTrim = col.trim();
-        final bTrim = betweenExpr.trim();
-        if (colTrim.isNotEmpty && bTrim.isNotEmpty) {
-          if (bTrim.toUpperCase().startsWith('BETWEEN ')) {
-            whereClauses.add('$colTrim $bTrim');
-          } else {
-            whereClauses.add('$colTrim BETWEEN $bTrim');
-          }
-        }
-      });
-
-      for (final ex in table.exists) {
-        final exTrim = ex.trim();
-        if (exTrim.isNotEmpty) {
-          if (exTrim.toUpperCase().startsWith('EXISTS') ||
-              exTrim.toUpperCase().startsWith('NOT EXISTS')) {
-            whereClauses.add(exTrim);
-          } else {
-            whereClauses.add('EXISTS ($exTrim)');
-          }
-        }
-      }
+      final whereClauses = buildWhereClausesForTable(table);
 
       String query;
       if (table.sql != null && table.sql!.trim().isNotEmpty) {
@@ -2227,11 +2311,61 @@ END;
 ''';
   }
 
+  /// Construye una fila del archivo Excel `.xlsx` respetando el orden y
+  /// visibilidad de [activeColumnNames].
+  static List<dynamic> _buildExcelRow({
+    required List<String> activeColumnNames,
+    required String fileName,
+    required DateTime now,
+    required String autorizaMayus,
+    required String usuarioMayus,
+    required DeployTicket ticket,
+    required String? hrEjecucionValue,
+    required int nuOrden,
+  }) {
+    final fechaPase = formatDateDdMmYyyy(now);
+    final tipoSol = capitalize(ticket.tipoSolicitud);
+    final urlVal = ticket.url?.trim().isNotEmpty == true
+        ? ticket.url!.trim()
+        : null;
+
+    return activeColumnNames.map<dynamic>((colName) {
+      switch (colName.toUpperCase()) {
+        case 'NM_SCRIPT':
+          return fileName;
+        case 'FE_ACTU':
+          return null;
+        case 'FE_PASE':
+          return fechaPase;
+        case 'CD_USUARIO_AUTORIZADOR':
+          return autorizaMayus;
+        case 'CD_USUARIO_PASE':
+          return usuarioMayus;
+        case 'VERSION':
+          return ticket.version;
+        case 'TIPO SOLICITUD':
+          return tipoSol;
+        case 'SOLICITUD':
+          return ticket.numeroSolicitud;
+        case 'HR_EJECUCION':
+          return hrEjecucionValue;
+        case 'NU_APROBACION_AZURE_DEVOP':
+          return urlVal;
+        case 'NU_ORDEN':
+          return nuOrden;
+        default:
+          return null;
+      }
+    }).toList();
+  }
+
   /// Construye el script SQL de auditoría con los INSERT INTO PASEAMBIENTESCRIPT
-  /// correspondientes a los scripts generados en el pase.
+  /// correspondientes a los scripts generados en el pase, respetando el orden
+  /// y visibilidad de [activeColumnNames].
   static String _buildPaseAmbienteScriptSql({
     required DeployTicket ticket,
-    required List<String> scriptsGenerados,
+    required List<({String nombreArchivo, int nuOrden})> scriptsGenerados,
+    required List<String> activeColumnNames,
     required DateTime now,
     required String usuarioPase,
     required String usuarioAutoriza,
@@ -2256,11 +2390,59 @@ END;
       '-- =============================================================================\n',
     );
 
-    for (final scriptName in scriptsGenerados) {
-      final safeUrl = url.replaceAll("'", "''");
+    if (activeColumnNames.isEmpty) {
       buffer.writeln(
-        "INSERT INTO PASEAMBIENTESCRIPT (Version,NM_SCRIPT,FE_ACTU,FE_PASE,CD_USUARIO_AUTORIZADOR,CD_USUARIO_PASE,ST_PASE,TP_SOLICITUD,NU_SOLICITUD,TX_ERROR,ID_PROCESO,HR_EJECUCION,NU_APROBACION_AZURE_DEVOP) "
-        "VALUES (${ticket.version},'$scriptName',NULL,TO_DATE('$fechaPaseStr','YYYY-MM-DD HH24:MI:SS'),'$usuarioAutoriza','$usuarioPase','1','${capitalize(ticket.tipoSolicitud)}','${ticket.numeroSolicitud}',NULL,NULL,$hrEjecucionSql,'$safeUrl');",
+        '-- No hay columnas activas configuradas para PASEAMBIENTESCRIPT.',
+      );
+      return buffer.toString();
+    }
+
+    final columnsClause = activeColumnNames.join(',');
+    final safeUrl = url.replaceAll("'", "''");
+    final tpSol = capitalize(ticket.tipoSolicitud).replaceAll("'", "''");
+    final nuSol = ticket.numeroSolicitud.replaceAll("'", "''");
+
+    for (final entry in scriptsGenerados) {
+      final scriptName = entry.nombreArchivo.replaceAll("'", "''");
+      final valuesList = activeColumnNames
+          .map((colName) {
+            switch (colName.toUpperCase()) {
+              case 'VERSION':
+                return '${ticket.version}';
+              case 'NM_SCRIPT':
+                return "'$scriptName'";
+              case 'FE_ACTU':
+                return 'NULL';
+              case 'FE_PASE':
+                return "TO_DATE('$fechaPaseStr','YYYY-MM-DD HH24:MI:SS')";
+              case 'CD_USUARIO_AUTORIZADOR':
+                return "'$usuarioAutoriza'";
+              case 'CD_USUARIO_PASE':
+                return "'$usuarioPase'";
+              case 'ST_PASE':
+                return "'1'";
+              case 'TP_SOLICITUD':
+                return "'$tpSol'";
+              case 'NU_SOLICITUD':
+                return "'$nuSol'";
+              case 'TX_ERROR':
+                return 'NULL';
+              case 'ID_PROCESO':
+                return 'NULL';
+              case 'HR_EJECUCION':
+                return hrEjecucionSql;
+              case 'NU_APROBACION_AZURE_DEVOP':
+                return "'$safeUrl'";
+              case 'NU_ORDEN':
+                return '${entry.nuOrden}';
+              default:
+                return 'NULL';
+            }
+          })
+          .join(',');
+
+      buffer.writeln(
+        'INSERT INTO PASEAMBIENTESCRIPT ($columnsClause) VALUES ($valuesList);',
       );
     }
 

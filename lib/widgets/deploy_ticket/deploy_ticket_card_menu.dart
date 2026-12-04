@@ -12,22 +12,26 @@ class DeployTicketCardMenu extends StatefulWidget {
   final DeployTicket ticket;
   final VoidCallback onCreateHotfix;
   final VoidCallback onPushHotfix;
+  final VoidCallback? onOpenRepository;
   final VoidCallback onExport;
   final VoidCallback onCreateFolder;
   final VoidCallback? onOpenRootDir;
   final VoidCallback onCopyIndex;
   final bool canPush;
+  final bool hasRepository;
 
   const DeployTicketCardMenu({
     super.key,
     required this.ticket,
     required this.onCreateHotfix,
     required this.onPushHotfix,
+    this.onOpenRepository,
     required this.onExport,
     required this.onCreateFolder,
     this.onOpenRootDir,
     required this.onCopyIndex,
     this.canPush = true,
+    this.hasRepository = false,
   });
 
   @override
@@ -131,6 +135,21 @@ class _DeployTicketCardMenuState extends State<DeployTicketCardMenu> {
                               label: 'Push Hotfix (sin configurar)',
                               enabled: false,
                               onTap: () {},
+                            ),
+                          if (widget.onOpenRepository != null)
+                            _MenuItem(
+                              icon: Icons.public_rounded,
+                              iconColor: widget.hasRepository
+                                  ? Colors.indigoAccent
+                                  : (isDark ? Colors.white38 : Colors.black38),
+                              label: widget.hasRepository
+                                  ? 'Ir al repositorio Git'
+                                  : 'Ir al repositorio (sin configurar)',
+                              enabled: widget.hasRepository,
+                              onTap: () {
+                                _controller.hide();
+                                widget.onOpenRepository!();
+                              },
                             ),
                           Divider(
                             height: 8,

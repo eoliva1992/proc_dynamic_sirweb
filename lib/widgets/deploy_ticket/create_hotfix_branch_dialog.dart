@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
@@ -12,17 +13,22 @@ import '../../services/git_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
+import '../git_repository_config_dialog.dart';
+import 'git_auth_recovery_dialog.dart';
 import 'git_terminal_console.dart';
+import 'push_hotfix_dialog.dart';
 
 /// Diálogo interactivo para crear una rama Hotfix y enlazarla con el ticket y el repositorio.
 class CreateHotfixBranchDialog extends StatefulWidget {
   final DeployTicket ticket;
   final void Function([DeployTicket? result])? onClose;
+  final bool initiallyCompleted;
 
   const CreateHotfixBranchDialog({
     super.key,
     required this.ticket,
     this.onClose,
+    this.initiallyCompleted = false,
   });
 
   /// Muestra el diálogo usando `showFloatingDialog` para que quede en el overlay superior.
@@ -50,9 +56,13 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
   bool _loading = true;
   bool _submitting = false;
   bool _completed = false;
+  bool _showingPushStep = false;
   DeployTicket? _completedTicket;
   String? _statusMessage;
   String? _errorMessage;
+  bool _isAuthError = false;
+  bool _useTicketOverride = false;
+  String _globalLocalPath = '';
 
   final List<GitCommandLog> _commandLogs = [];
 
@@ -65,6 +75,13 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
     _branchCtrl = TextEditingController(text: defaultBranch);
     _repoCtrl = TextEditingController();
     _localCtrl = TextEditingController();
+
+    if (widget.initiallyCompleted) {
+      _completed = true;
+      _completedTicket = widget.ticket;
+      _statusMessage =
+          '¡Rama hotfix $defaultBranch creada y enlazada correctamente!';
+    }
 
     _loadConfig();
   }
@@ -86,29 +103,93 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
   }
 
   Future<void> _loadConfig() async {
-    final config = await GitRepositoryConfigService().getConfig();
+    final configService = GitRepositoryConfigService();
+    final config = await configService.getConfig();
+    final resolved = await configService.resolveEffectiveLocalRepo(
+      widget.ticket,
+    );
     if (!mounted) return;
 
-    final repoUrl = widget.ticket.rutaRepositorio?.isNotEmpty == true
-        ? widget.ticket.rutaRepositorio!
+    final repoUrl = widget.ticket.rutaRepositorio?.trim().isNotEmpty == true
+        ? widget.ticket.rutaRepositorio!.trim()
         : config.rutaRepositorio;
-
-    final localPath = widget.ticket.rutaDirectorioLocal?.isNotEmpty == true
-        ? widget.ticket.rutaDirectorioLocal!
-        : config.rutaDirectorioLocal;
 
     setState(() {
       _repoCtrl.text = repoUrl;
-      _localCtrl.text = localPath;
+      _globalLocalPath = config.rutaDirectorioLocal;
+      _useTicketOverride = resolved.isTicketOverride;
+      _localCtrl.text = resolved.path;
       _loading = false;
     });
+  }
+
+  Future<void> _openGlobalGitConfig() async {
+    await GitRepositoryConfigDialog.show(
+      context,
+      onConfigChanged: () {
+        _loadConfig();
+      },
+    );
+  }
+
+  Future<void> _openAuthRecoveryAndRetry({
+    String? errorDetail,
+    bool retryAfterAuth = true,
+  }) async {
+    final remoteUrl = _repoCtrl.text.trim();
+    final authenticated = await GitAuthRecoveryDialog.show(
+      context,
+      remoteUrl: remoteUrl,
+      errorDetail: errorDetail,
+    );
+    if (!mounted) return;
+    if (authenticated) {
+      final updatedConfig = await GitRepositoryConfigService().getConfig();
+      if (!mounted) return;
+      if (_repoCtrl.text.trim().isEmpty &&
+          updatedConfig.rutaRepositorio.trim().isNotEmpty) {
+        setState(() {
+          _repoCtrl.text = updatedConfig.rutaRepositorio.trim();
+        });
+      }
+      if (retryAfterAuth) {
+        await _submit(allowAutoAuthPrompt: false);
+      }
+    }
+  }
+
+  Future<void> _openRemoteRepository() async {
+    final webUrl = GitService.buildWebRepositoryUrl(
+      remoteUrl: _repoCtrl.text.trim(),
+      branchName: _completed ? _branchCtrl.text.trim() : null,
+    );
+    if (webUrl.isEmpty) {
+      AppToast.warning('El enlace remoto al repositorio no está configurado');
+      return;
+    }
+    final uri = Uri.tryParse(webUrl);
+    if (uri == null || !uri.hasScheme) {
+      AppToast.error('La URL del repositorio no es válida: $webUrl');
+      return;
+    }
+    try {
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched) {
+        AppToast.error('No se pudo abrir el repositorio en el navegador');
+      }
+    } catch (e) {
+      AppToast.error('Error al abrir el repositorio: $e');
+    }
   }
 
   Future<void> _pickLocalDirectory() async {
     final initial = _localCtrl.text.isNotEmpty ? _localCtrl.text : null;
     final selected = await FilePicker.getDirectoryPath(
       dialogTitle:
-          'Seleccionar carpeta local donde se encuentra el proyecto clonado',
+          'Seleccionar carpeta local donde se encuentra el repositorio Git clonado (.git)',
       initialDirectory: initial,
     );
     if (selected != null && selected.trim().isNotEmpty) {
@@ -118,7 +199,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
     }
   }
 
-  Future<void> _submit() async {
+  Future<void> _submit({bool allowAutoAuthPrompt = true}) async {
     if (!_formKey.currentState!.validate()) return;
 
     final branchName = _branchCtrl.text.trim();
@@ -126,7 +207,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
     final localPath = _localCtrl.text.trim();
 
     if (!Directory(localPath).existsSync()) {
-      AppToast.error('La carpeta local del proyecto no existe en disco');
+      AppToast.error('La carpeta local del repositorio Git no existe en disco');
       return;
     }
 
@@ -139,9 +220,10 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
       testFile.deleteSync();
     } catch (e) {
       AppToast.error(
-        'Sin permisos de escritura en la carpeta local del proyecto',
+        'Sin permisos de escritura en la carpeta local del repositorio',
       );
       setState(() {
+        _isAuthError = false;
         _errorMessage =
             'No hay permisos de escritura en la carpeta seleccionada:\n$localPath\n\nDetalle: $e';
       });
@@ -151,9 +233,12 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
     setState(() {
       _submitting = true;
       _errorMessage = null;
+      _isAuthError = false;
       _statusMessage = 'Verificando repositorio Git local...';
       _commandLogs.clear();
     });
+
+    String? detectedAuthFailureDetail;
 
     try {
       final git = GitService(
@@ -168,12 +253,29 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
       );
       final isRepo = await git.isGitRepository();
       if (!isRepo) {
+        final exportFolder = widget.ticket.rutaDirectorioLocal?.trim() ?? '';
+        final sameAsTicketFolder =
+            exportFolder.isNotEmpty &&
+            exportFolder.toLowerCase() == localPath.toLowerCase();
         throw Exception(
-          'La carpeta local especificada no contiene un repositorio Git inicializado (.git).',
+          sameAsTicketFolder
+              ? 'La carpeta seleccionada coincide con el directorio de archivos del ticket y NO es un repositorio Git (.git).\nSelecciona la carpeta donde tienes clonado el repositorio Git.'
+              : 'La carpeta local especificada no contiene un repositorio Git inicializado (.git).',
         );
       }
 
-      final currentConfig = await GitRepositoryConfigService().getConfig();
+      final configService = GitRepositoryConfigService();
+      final currentConfig = await configService.getConfig();
+      final effectiveRemoteUrl = repoUrl.isNotEmpty
+          ? repoUrl
+          : currentConfig.rutaRepositorio;
+
+      if (currentConfig.authType == GitAuthType.token &&
+          currentConfig.personalAccessToken.trim().isEmpty) {
+        detectedAuthFailureDetail =
+            'El modo de autenticación actual es Token PAT, pero no hay ningún token configurado.';
+        throw Exception(detectedAuthFailureDetail);
+      }
 
       // Sincronizar URL remota si fue suministrada
       if (repoUrl.isNotEmpty) {
@@ -212,16 +314,23 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
       );
       final pullRes = await git.pull(
         branch: baseBranch,
-        remoteUrl: repoUrl.isNotEmpty ? repoUrl : currentConfig.rutaRepositorio,
+        remoteUrl: effectiveRemoteUrl,
         authType: currentConfig.authType,
+        username: currentConfig.gitUsername,
         token: currentConfig.personalAccessToken,
         description:
             'Realizando actualización a la rama $baseBranch desde repositorio remoto (git pull)',
       );
       if (!pullRes.isSuccess) {
+        final pullDetail = pullRes.output.isNotEmpty
+            ? pullRes.output
+            : pullRes.stderr;
+        if (GitService.isAuthenticationError(pullDetail)) {
+          detectedAuthFailureDetail = pullDetail;
+        }
         throw Exception(
           'No se pudo actualizar la rama base local ($baseBranch) desde el repositorio remoto.\n'
-          'Detalle Git: ${pullRes.output.isNotEmpty ? pullRes.output : pullRes.stderr}\n\n'
+          'Detalle Git: $pullDetail\n\n'
           'La operación se canceló para no bifurcar desde una base desactualizada.',
         );
       }
@@ -260,17 +369,37 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
         }
       }
 
-      // Paso 4: Guardar en configuración global
-      await GitRepositoryConfigService().saveConfig(
-        rutaRepositorio: repoUrl.isNotEmpty
-            ? repoUrl
-            : currentConfig.rutaRepositorio,
-        rutaDirectorioLocal: localPath,
-        authType: currentConfig.authType,
-        personalAccessToken: currentConfig.personalAccessToken,
-      );
+      // Paso 4: Guardar ruta Git según preferencia (global vs override por ticket)
+      if (_useTicketOverride && widget.ticket.id.trim().isNotEmpty) {
+        await configService.saveTicketLocalRepoOverride(
+          widget.ticket.id,
+          localPath,
+        );
+        if (repoUrl.isNotEmpty && repoUrl != currentConfig.rutaRepositorio) {
+          await configService.saveConfig(
+            rutaRepositorio: repoUrl,
+            rutaDirectorioLocal: currentConfig.rutaDirectorioLocal,
+            authType: currentConfig.authType,
+            gitUsername: currentConfig.gitUsername,
+            personalAccessToken: currentConfig.personalAccessToken,
+          );
+        }
+      } else {
+        if (widget.ticket.id.trim().isNotEmpty) {
+          await configService.clearTicketLocalRepoOverride(widget.ticket.id);
+        }
+        await configService.saveConfig(
+          rutaRepositorio: effectiveRemoteUrl,
+          rutaDirectorioLocal: localPath,
+          authType: currentConfig.authType,
+          gitUsername: currentConfig.gitUsername,
+          personalAccessToken: currentConfig.personalAccessToken,
+        );
+        _globalLocalPath = localPath;
+      }
 
       // Paso 5: Determinar usuario activo y persistir ticket en backend
+      // IMPORTANTE: No sobreescribir widget.ticket.rutaDirectorioLocal (directorio raíz de archivos del ticket)
       final activeUser =
           (procedimientosProvider.cdUsuario.trim().isNotEmpty
                   ? procedimientosProvider.cdUsuario.trim()
@@ -282,7 +411,6 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
       );
       final updatedTicket = widget.ticket.copyWith(
         rutaRepositorio: repoUrl,
-        rutaDirectorioLocal: localPath,
         usuarioActualiza: activeUser,
       );
 
@@ -305,15 +433,34 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
         source: 'HotfixDialog',
       );
       if (!mounted) return;
+      final cleanError = e.toString().replaceFirst('Exception: ', '');
+      final isAuth =
+          detectedAuthFailureDetail != null ||
+          GitService.isAuthenticationError(cleanError);
       setState(() {
         _submitting = false;
-        _errorMessage = e.toString().replaceFirst('Exception: ', '');
+        _errorMessage = cleanError;
+        _isAuthError = isAuth;
       });
+
+      if (isAuth && allowAutoAuthPrompt) {
+        await _openAuthRecoveryAndRetry(
+          errorDetail: detectedAuthFailureDetail ?? cleanError,
+          retryAfterAuth: true,
+        );
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_showingPushStep) {
+      return PushHotfixDialog(
+        ticket: _completedTicket ?? widget.ticket,
+        onClose: ([result]) => _closeDialog(result ?? _completedTicket),
+      );
+    }
+
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
@@ -407,6 +554,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                         children: [
                           const Text(
                             'Crear / Enlazar Rama Hotfix',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               fontSize: 14.5,
@@ -417,6 +566,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                           const SizedBox(height: 2),
                           Text(
                             'Ticket #${widget.ticket.numeroSolicitud} — Sincroniza local con remoto y crea hotfix',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 11.5,
                               color: Colors.white.withValues(alpha: 0.9),
@@ -424,6 +575,31 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                           ),
                         ],
                       ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.public_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Abrir repositorio remoto en el navegador',
+                      onPressed: _openRemoteRepository,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.lock_person_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Autenticar Git (PAT / Sistema GCM / SSH)',
+                      onPressed: _submitting
+                          ? null
+                          : () => _openAuthRecoveryAndRetry(
+                              retryAfterAuth: false,
+                            ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.settings_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Configurar Repositorio Git Global',
+                      onPressed: _submitting ? null : _openGlobalGitConfig,
                     ),
                     IconButton(
                       icon: const Icon(Icons.close_rounded, size: 20),
@@ -491,7 +667,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                             ),
                                             const SizedBox(height: 4),
                                             Text(
-                                              'La base master/main fue sincronizada y la rama hotfix está activa en tu repositorio local. Puedes revisar el log de comandos abajo y presionar "Listo" para continuar.',
+                                              'La base master/main fue sincronizada y la rama hotfix está activa en tu repositorio local. Puedes presionar "Listo" para cerrar o "Publicar / Push Scripts" para generar los scripts y subir los cambios ahora.',
                                               style: TextStyle(
                                                 fontSize: 11.5,
                                                 color: isDark
@@ -599,31 +775,116 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
 
                               const SizedBox(height: 14),
 
-                              // Campo: Directorio Local de Scripts (rutaDirectorioLocal)
-                              Text(
-                                'Directorio Local en Disco (rutaDirectorioLocal)',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Carpeta en tu PC donde está el repositorio clonado',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: isDark
-                                      ? Colors.white54
-                                      : Colors.black54,
-                                ),
+                              // Campo: Ruta del Repositorio Git Local (separada del directorio de archivos del ticket)
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Ruta del Repositorio Git Local (Clon con .git)',
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          _useTicketOverride
+                                              ? 'Usando ruta Git específica para este ticket (no afecta la carpeta de archivos del ticket)'
+                                              : 'Usando ruta Git global (independiente de la carpeta raíz de archivos del ticket)',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: isDark
+                                                ? Colors.white54
+                                                : Colors.black54,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    onPressed: _submitting
+                                        ? null
+                                        : _openGlobalGitConfig,
+                                    icon: const Icon(
+                                      Icons.settings_outlined,
+                                      size: 14,
+                                    ),
+                                    label: const Text(
+                                      'Config. Git',
+                                      style: TextStyle(fontSize: 11.5),
+                                    ),
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                               const SizedBox(height: 6),
+                              if (widget.ticket.id.trim().isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Wrap(
+                                    spacing: 8,
+                                    runSpacing: 6,
+                                    children: [
+                                      ChoiceChip(
+                                        label: const Text(
+                                          'Ruta Git Global',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                        selected: !_useTicketOverride,
+                                        visualDensity: VisualDensity.compact,
+                                        onSelected: _submitting
+                                            ? null
+                                            : (sel) {
+                                                if (!sel) return;
+                                                setState(() {
+                                                  _useTicketOverride = false;
+                                                  if (_globalLocalPath
+                                                      .trim()
+                                                      .isNotEmpty) {
+                                                    _localCtrl.text =
+                                                        _globalLocalPath;
+                                                  }
+                                                });
+                                              },
+                                      ),
+                                      ChoiceChip(
+                                        label: const Text(
+                                          'Ruta exclusiva para este ticket',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                        selected: _useTicketOverride,
+                                        visualDensity: VisualDensity.compact,
+                                        onSelected: _submitting
+                                            ? null
+                                            : (sel) {
+                                                if (!sel) return;
+                                                setState(() {
+                                                  _useTicketOverride = true;
+                                                });
+                                              },
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               TextFormField(
                                 controller: _localCtrl,
                                 enabled: !_submitting,
                                 style: const TextStyle(fontSize: 12.5),
+                                onChanged: (_) => setState(() {}),
                                 decoration: InputDecoration(
                                   filled: true,
                                   fillColor: inputBg,
+                                  hintText: 'C:\\Proyectos\\ClonRepositorioGit',
                                   prefixIcon: const Icon(
                                     Icons.folder_open_rounded,
                                     size: 20,
@@ -632,7 +893,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                     icon: const Icon(
                                       Icons.drive_folder_upload_rounded,
                                     ),
-                                    tooltip: 'Seleccionar carpeta local...',
+                                    tooltip:
+                                        'Seleccionar carpeta del clon Git...',
                                     onPressed: _submitting
                                         ? null
                                         : _pickLocalDirectory,
@@ -652,9 +914,65 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                 ),
                                 validator: (value) {
                                   if (value == null || value.trim().isEmpty) {
-                                    return 'El directorio local es requerido';
+                                    return 'La ruta del repositorio Git local es requerida';
                                   }
                                   return null;
+                                },
+                              ),
+                              Builder(
+                                builder: (context) {
+                                  final typedPath = _localCtrl.text.trim();
+                                  if (typedPath.isEmpty) {
+                                    return const SizedBox.shrink();
+                                  }
+                                  final exists = Directory(
+                                    typedPath,
+                                  ).existsSync();
+                                  final hasGit =
+                                      exists &&
+                                      GitService.hasDotGitSync(typedPath);
+                                  final ticketFilesDir =
+                                      widget.ticket.rutaDirectorioLocal
+                                          ?.trim() ??
+                                      '';
+                                  final matchesTicketExportDir =
+                                      ticketFilesDir.isNotEmpty &&
+                                      ticketFilesDir.toLowerCase() ==
+                                          typedPath.toLowerCase();
+                                  final color = hasGit
+                                      ? Colors.green.shade600
+                                      : Colors.amber.shade700;
+                                  final msg = !exists
+                                      ? 'La carpeta indicada aún no existe en disco.'
+                                      : hasGit
+                                      ? 'Repositorio Git detectado correctamente (.git).'
+                                      : matchesTicketExportDir
+                                      ? 'Atención: Esta ruta es la carpeta de archivos del ticket y no contiene .git. Elige la carpeta del clon Git.'
+                                      : 'Esta carpeta no contiene un repositorio Git (.git).';
+                                  return Padding(
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          hasGit
+                                              ? Icons.check_circle_rounded
+                                              : Icons.warning_amber_rounded,
+                                          size: 14,
+                                          color: color,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Expanded(
+                                          child: Text(
+                                            msg,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: color,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
                                 },
                               ),
 
@@ -766,23 +1084,71 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                       ),
                                     ),
                                   ),
-                                  child: Row(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
                                     children: [
-                                      Icon(
-                                        Icons.error_outline_rounded,
-                                        color: Colors.red.shade400,
-                                        size: 18,
+                                      Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Icon(
+                                            _isAuthError
+                                                ? Icons.lock_person_rounded
+                                                : Icons.error_outline_rounded,
+                                            color: Colors.red.shade400,
+                                            size: 18,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              _errorMessage!,
+                                              style: TextStyle(
+                                                color: Colors.red.shade300,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          _errorMessage!,
-                                          style: TextStyle(
-                                            color: Colors.red.shade300,
-                                            fontSize: 12,
+                                      if (_isAuthError) ...[
+                                        const SizedBox(height: 10),
+                                        Align(
+                                          alignment: Alignment.centerRight,
+                                          child: FilledButton.icon(
+                                            style: FilledButton.styleFrom(
+                                              backgroundColor:
+                                                  Colors.amber.shade700,
+                                              foregroundColor: Colors.black,
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius:
+                                                    BorderRadius.circular(7),
+                                              ),
+                                            ),
+                                            onPressed: _submitting
+                                                ? null
+                                                : () =>
+                                                      _openAuthRecoveryAndRetry(
+                                                        errorDetail:
+                                                            _errorMessage,
+                                                        retryAfterAuth: true,
+                                                      ),
+                                            icon: const Icon(
+                                              Icons.login_rounded,
+                                              size: 16,
+                                            ),
+                                            label: const Text(
+                                              'Autenticar ahora y reintentar',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
                                           ),
                                         ),
-                                      ),
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -818,8 +1184,11 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                     top: BorderSide(color: borderColor, width: 0.8),
                   ),
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
                   children: [
                     if (!_completed) ...[
                       OutlinedButton(
@@ -833,7 +1202,6 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                             : () => _closeDialog(null),
                         child: const Text('Cancelar'),
                       ),
-                      const SizedBox(width: 12),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(
                           backgroundColor: Colors.amber.shade700,
@@ -842,7 +1210,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                             borderRadius: BorderRadius.circular(8),
                           ),
                         ),
-                        onPressed: _submitting ? null : _submit,
+                        onPressed: _submitting ? null : () => _submit(),
                         icon: _submitting
                             ? const SizedBox(
                                 width: 16,
@@ -856,10 +1224,18 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                         label: const Text('Crear / Activar Rama'),
                       ),
                     ] else ...[
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: Colors.teal.shade700,
-                          foregroundColor: Colors.white,
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: isDark
+                              ? Colors.tealAccent.shade200
+                              : Colors.teal.shade700,
+                          side: BorderSide(
+                            color: isDark
+                                ? Colors.tealAccent.shade200.withValues(
+                                    alpha: 0.5,
+                                  )
+                                : Colors.teal.shade700.withValues(alpha: 0.6),
+                          ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
                           ),
@@ -867,6 +1243,19 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                         onPressed: () => _closeDialog(_completedTicket),
                         icon: const Icon(Icons.check_circle_rounded, size: 18),
                         label: const Text('Listo'),
+                      ),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.greenAccent.shade700,
+                          foregroundColor: Colors.black,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        onPressed: () =>
+                            setState(() => _showingPushStep = true),
+                        icon: const Icon(Icons.cloud_upload_rounded, size: 18),
+                        label: const Text('Publicar / Push Scripts'),
                       ),
                     ],
                   ],

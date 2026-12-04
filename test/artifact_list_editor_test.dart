@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/artifact_list_editor.dart';
 
@@ -165,6 +166,158 @@ void main() {
 
       // Vuelve a estar colapsado
       expect(find.byType(TextField), findsNothing);
+    },
+  );
+
+  testWidgets('ArtifactListEditor copia nombre individual y copia todos', (
+    tester,
+  ) async {
+    String? copiedText;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedText = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    final items = ['PKG_A', 'PKG_B'];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ArtifactListEditor(
+            title: 'Paquetes',
+            hintText: 'Ingresa paquete',
+            icon: Icons.folder_zip_outlined,
+            color: Colors.blue,
+            items: items,
+            onChanged: (_) {},
+          ),
+        ),
+      ),
+    );
+
+    // Copiar un elemento individual
+    await tester.tap(find.byIcon(Icons.content_copy_rounded).first);
+    await tester.pumpAndSettle();
+    expect(copiedText, 'PKG_A');
+
+    // Copiar todos los elementos
+    await tester.tap(find.text('Copiar'));
+    await tester.pumpAndSettle();
+    expect(copiedText, 'PKG_A, PKG_B');
+  });
+
+  testWidgets(
+    'ArtifactListEditor permite renombrar un chip con doble clic y dispara onItemRenamed',
+    (tester) async {
+      List<String> items = ['RN_OLD', 'RN_KEEP'];
+      String? renamedFrom;
+      String? renamedTo;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                return ArtifactListEditor(
+                  title: 'Reglas de Negocio',
+                  hintText: 'Ingresa regla',
+                  icon: Icons.bolt,
+                  color: Colors.amber,
+                  items: items,
+                  onChanged: (updated) => setState(() => items = updated),
+                  onItemRenamed: (oldName, newName) => setState(() {
+                    renamedFrom = oldName;
+                    renamedTo = newName;
+                    items = items
+                        .map((e) => e == oldName ? newName : e)
+                        .toList();
+                  }),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      // Doble clic sobre el primer chip
+      final chipText = find.text('RN_OLD');
+      await tester.tap(chipText);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(chipText);
+      await tester.pumpAndSettle();
+
+      // Aparece el TextField inline con el valor actual
+      final editField = find.byType(TextField).last;
+      await tester.enterText(editField, 'RN_NEW');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+
+      expect(renamedFrom, 'RN_OLD');
+      expect(renamedTo, 'RN_NEW');
+      expect(items, ['RN_NEW', 'RN_KEEP']);
+      expect(find.text('RN_NEW'), findsOneWidget);
+      expect(find.text('RN_OLD'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ArtifactListEditor rechaza duplicados y permite cancelar edicion inline',
+    (tester) async {
+      List<String> items = ['TRG_1', 'TRG_2'];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                return ArtifactListEditor(
+                  title: 'Triggers',
+                  hintText: 'Ingresa trigger',
+                  icon: Icons.alarm_on_rounded,
+                  color: Colors.orange,
+                  items: items,
+                  onChanged: (updated) => setState(() => items = updated),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      // Doble clic sobre TRG_1 e intentar renombrarlo a TRG_2 (duplicado)
+      final chipText = find.text('TRG_1');
+      await tester.tap(chipText);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(chipText);
+      await tester.pumpAndSettle();
+
+      final editField = find.byType(TextField).last;
+      await tester.enterText(editField, 'TRG_2');
+      await tester.tap(find.byIcon(Icons.check_rounded));
+      await tester.pumpAndSettle();
+
+      // No debe cambiar porque es duplicado
+      expect(items, ['TRG_1', 'TRG_2']);
+
+      // Doble clic de nuevo y cancelar con el botón X
+      await tester.tap(find.text('TRG_1'));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('TRG_1'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).last, 'TRG_OTRO');
+      await tester.tap(find.byTooltip('Cancelar (Esc)'));
+      await tester.pumpAndSettle();
+
+      expect(items, ['TRG_1', 'TRG_2']);
+      expect(find.text('TRG_1'), findsOneWidget);
     },
   );
 }

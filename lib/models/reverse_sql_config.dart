@@ -120,6 +120,34 @@ class ReverseSqlConfig {
     return ReverseSqlConfig(tables: tables ?? this.tables);
   }
 
+  /// Agrupa secuencialmente las tablas según `split_file`:
+  /// - Cada tabla con `splitFile == true` genera su propio grupo independiente.
+  /// - Las tablas contiguas con `splitFile != true` se agrupan en un único archivo lote.
+  List<List<ReverseSqlTableConfig>> get fileGroups {
+    final groups = <List<ReverseSqlTableConfig>>[];
+    for (final table in tables) {
+      if (table.splitFile == true) {
+        groups.add([table]);
+      } else {
+        if (groups.isNotEmpty && groups.last.first.splitFile != true) {
+          groups.last.add(table);
+        } else {
+          groups.add([table]);
+        }
+      }
+    }
+    return groups;
+  }
+
+  /// Cantidad de tablas marcadas explícitamente con `split_file: true`.
+  int get splitFileCount => tables.where((t) => t.splitFile == true).length;
+
+  /// Cantidad total de archivos `.sql` independientes que genera este `.yaml`.
+  int get generatedFileCount {
+    final groups = fileGroups;
+    return groups.isEmpty ? 1 : groups.length;
+  }
+
   /// Reordena una tabla de [oldIndex] a [newIndex] respetando el comportamiento estándar de ReorderableListView.
   ReverseSqlConfig reorderTable(int oldIndex, int newIndex) {
     if (oldIndex < 0 || oldIndex >= tables.length) return this;

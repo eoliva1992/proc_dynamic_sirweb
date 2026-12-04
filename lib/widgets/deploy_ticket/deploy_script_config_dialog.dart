@@ -35,6 +35,8 @@ class DeployScriptConfigDialog extends StatefulWidget {
       _DeployScriptConfigDialogState();
 }
 
+enum _ConfigSection { scriptType, excelColumns, auditColumns }
+
 class _DeployScriptConfigDialogState extends State<DeployScriptConfigDialog>
     with SingleTickerProviderStateMixin {
   final _service = DeployScriptConfigService.instance;
@@ -45,6 +47,7 @@ class _DeployScriptConfigDialogState extends State<DeployScriptConfigDialog>
 
   late DeployScriptConfig _draft;
   late DeployScriptArtifactType _selectedType;
+  _ConfigSection _selectedSection = _ConfigSection.scriptType;
   bool _loading = true;
   bool _saving = false;
 
@@ -124,10 +127,21 @@ class _DeployScriptConfigDialogState extends State<DeployScriptConfigDialog>
   }
 
   void _selectType(DeployScriptArtifactType type) {
-    if (type == _selectedType) return;
+    if (_selectedSection == _ConfigSection.scriptType &&
+        type == _selectedType) {
+      return;
+    }
     setState(() {
+      _selectedSection = _ConfigSection.scriptType;
       _selectedType = type;
       _syncControllersForSelectedType();
+    });
+  }
+
+  void _selectColumnsSection(_ConfigSection section) {
+    if (_selectedSection == section) return;
+    setState(() {
+      _selectedSection = section;
     });
   }
 
@@ -688,137 +702,162 @@ UPDATE SIR.PARAMETRO SET VALOR = 'OK' WHERE CD_PARAM = 'ESTADO';''';
                                     ),
                                   );
                                 },
-                                child: ListView(
-                                  key: ValueKey(_selectedType),
-                                  padding: const EdgeInsets.fromLTRB(
-                                    20,
-                                    16,
-                                    20,
-                                    18,
-                                  ),
-                                  children: [
-                                    _buildTypeBanner(cs, isDark, typeColor),
-                                    const SizedBox(height: 16),
-                                    _buildSectionHeader(
-                                      icon: Icons.terminal_rounded,
-                                      title:
-                                          '1. Comandos de Comportamiento (SQL*Plus / SQLcl)',
-                                      subtitle:
-                                          'Activa cada comando, ajusta su valor y elige si se inserta al Inicio o al Final.',
-                                      badgeText:
-                                          '${_currentTypeConfig.activeDirectivesCount} activos',
-                                      badgeActive:
-                                          _currentTypeConfig
-                                              .activeDirectivesCount >
-                                          0,
-                                      cs: cs,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    for (final def
-                                        in SqlScriptDirectivesCatalog.all)
-                                      _buildDirectiveTile(def, cs, isDark),
-                                    const SizedBox(height: 20),
-                                    _buildSectionHeader(
-                                      icon: Icons.article_outlined,
-                                      title:
-                                          '2. Header y Footer Personalizados (Libres)',
-                                      subtitle:
-                                          'Escribe cualquier comentario, PROMPT o sentencia al principio (tras comandos de Inicio) o al final (antes de comandos de Final).',
-                                      badgeText:
-                                          (_currentTypeConfig.customHeader
-                                                  .trim()
-                                                  .isNotEmpty ||
-                                              _currentTypeConfig.customFooter
-                                                  .trim()
-                                                  .isNotEmpty)
-                                          ? 'Configurado'
-                                          : 'Vacío',
-                                      badgeActive:
-                                          _currentTypeConfig.customHeader
-                                              .trim()
-                                              .isNotEmpty ||
-                                          _currentTypeConfig.customFooter
-                                              .trim()
-                                              .isNotEmpty,
-                                      cs: cs,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Expanded(
-                                          child: _buildFreeTextBox(
-                                            label: 'HEADER (AL PRINCIPIO)',
-                                            icon: Icons
-                                                .vertical_align_top_rounded,
-                                            hint:
-                                                'Ej:\n-- Ticket de pase\nPROMPT Ejecutando script...',
-                                            controller: _headerCtrl,
-                                            onChanged: (val) =>
-                                                _updateCurrentTypeConfig(
-                                                  _currentTypeConfig.copyWith(
-                                                    customHeader: val,
-                                                  ),
-                                                ),
-                                            onClear: () {
-                                              _headerCtrl.clear();
-                                              _updateCurrentTypeConfig(
-                                                _currentTypeConfig.copyWith(
-                                                  customHeader: '',
-                                                ),
-                                              );
-                                            },
-                                            cs: cs,
-                                            isDark: isDark,
-                                          ),
+                                child:
+                                    _selectedSection ==
+                                        _ConfigSection.scriptType
+                                    ? ListView(
+                                        key: ValueKey(_selectedType),
+                                        padding: const EdgeInsets.fromLTRB(
+                                          20,
+                                          16,
+                                          20,
+                                          18,
                                         ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: _buildFreeTextBox(
-                                            label: 'FOOTER (AL FINAL)',
-                                            icon: Icons
-                                                .vertical_align_bottom_rounded,
-                                            hint:
-                                                'Ej:\nPROMPT Script finalizado.\n-- Fin del bloque',
-                                            controller: _footerCtrl,
-                                            onChanged: (val) =>
-                                                _updateCurrentTypeConfig(
-                                                  _currentTypeConfig.copyWith(
-                                                    customFooter: val,
-                                                  ),
-                                                ),
-                                            onClear: () {
-                                              _footerCtrl.clear();
-                                              _updateCurrentTypeConfig(
-                                                _currentTypeConfig.copyWith(
-                                                  customFooter: '',
-                                                ),
-                                              );
-                                            },
-                                            cs: cs,
-                                            isDark: isDark,
+                                        children: [
+                                          _buildTypeBanner(
+                                            cs,
+                                            isDark,
+                                            typeColor,
                                           ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 20),
-                                    _buildSectionHeader(
-                                      icon: Icons.preview_rounded,
-                                      title: 'Vista Previa del Script Generado',
-                                      subtitle:
-                                          'Resultado simulado en tiempo real para ${_selectedType.shortLabel}.',
-                                      cs: cs,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    _buildPreviewPanel(
-                                      previewText,
-                                      cs,
-                                      isDark,
-                                      typeColor,
-                                    ),
-                                  ],
-                                ),
+                                          const SizedBox(height: 16),
+                                          _buildSectionHeader(
+                                            icon: Icons.terminal_rounded,
+                                            title:
+                                                '1. Comandos de Comportamiento (SQL*Plus / SQLcl)',
+                                            subtitle:
+                                                'Activa cada comando, ajusta su valor y elige si se inserta al Inicio o al Final.',
+                                            badgeText:
+                                                '${_currentTypeConfig.activeDirectivesCount} activos',
+                                            badgeActive:
+                                                _currentTypeConfig
+                                                    .activeDirectivesCount >
+                                                0,
+                                            cs: cs,
+                                          ),
+                                          const SizedBox(height: 10),
+                                          for (final def
+                                              in SqlScriptDirectivesCatalog.all)
+                                            _buildDirectiveTile(
+                                              def,
+                                              cs,
+                                              isDark,
+                                            ),
+                                          const SizedBox(height: 20),
+                                          _buildSectionHeader(
+                                            icon: Icons.article_outlined,
+                                            title:
+                                                '2. Header y Footer Personalizados (Libres)',
+                                            subtitle:
+                                                'Escribe cualquier comentario, PROMPT o sentencia al principio (tras comandos de Inicio) o al final (antes de comandos de Final).',
+                                            badgeText:
+                                                (_currentTypeConfig.customHeader
+                                                        .trim()
+                                                        .isNotEmpty ||
+                                                    _currentTypeConfig
+                                                        .customFooter
+                                                        .trim()
+                                                        .isNotEmpty)
+                                                ? 'Configurado'
+                                                : 'Vacío',
+                                            badgeActive:
+                                                _currentTypeConfig.customHeader
+                                                    .trim()
+                                                    .isNotEmpty ||
+                                                _currentTypeConfig.customFooter
+                                                    .trim()
+                                                    .isNotEmpty,
+                                            cs: cs,
+                                          ),
+                                          const SizedBox(height: 10),
+                                          Row(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Expanded(
+                                                child: _buildFreeTextBox(
+                                                  label:
+                                                      'HEADER (AL PRINCIPIO)',
+                                                  icon: Icons
+                                                      .vertical_align_top_rounded,
+                                                  hint:
+                                                      'Ej:\n-- Ticket de pase\nPROMPT Ejecutando script...',
+                                                  controller: _headerCtrl,
+                                                  onChanged: (val) =>
+                                                      _updateCurrentTypeConfig(
+                                                        _currentTypeConfig
+                                                            .copyWith(
+                                                              customHeader: val,
+                                                            ),
+                                                      ),
+                                                  onClear: () {
+                                                    _headerCtrl.clear();
+                                                    _updateCurrentTypeConfig(
+                                                      _currentTypeConfig
+                                                          .copyWith(
+                                                            customHeader: '',
+                                                          ),
+                                                    );
+                                                  },
+                                                  cs: cs,
+                                                  isDark: isDark,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 12),
+                                              Expanded(
+                                                child: _buildFreeTextBox(
+                                                  label: 'FOOTER (AL FINAL)',
+                                                  icon: Icons
+                                                      .vertical_align_bottom_rounded,
+                                                  hint:
+                                                      'Ej:\nPROMPT Script finalizado.\n-- Fin del bloque',
+                                                  controller: _footerCtrl,
+                                                  onChanged: (val) =>
+                                                      _updateCurrentTypeConfig(
+                                                        _currentTypeConfig
+                                                            .copyWith(
+                                                              customFooter: val,
+                                                            ),
+                                                      ),
+                                                  onClear: () {
+                                                    _footerCtrl.clear();
+                                                    _updateCurrentTypeConfig(
+                                                      _currentTypeConfig
+                                                          .copyWith(
+                                                            customFooter: '',
+                                                          ),
+                                                    );
+                                                  },
+                                                  cs: cs,
+                                                  isDark: isDark,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 20),
+                                          _buildSectionHeader(
+                                            icon: Icons.preview_rounded,
+                                            title:
+                                                'Vista Previa del Script Generado',
+                                            subtitle:
+                                                'Resultado simulado en tiempo real para ${_selectedType.shortLabel}.',
+                                            cs: cs,
+                                          ),
+                                          const SizedBox(height: 10),
+                                          _buildPreviewPanel(
+                                            previewText,
+                                            cs,
+                                            isDark,
+                                            typeColor,
+                                          ),
+                                        ],
+                                      )
+                                    : _buildColumnsConfigPanel(
+                                        isExcel:
+                                            _selectedSection ==
+                                            _ConfigSection.excelColumns,
+                                        cs: cs,
+                                        isDark: isDark,
+                                      ),
                               ),
                             ),
                           ],
@@ -937,7 +976,9 @@ UPDATE SIR.PARAMETRO SET VALOR = 'OK' WHERE CD_PARAM = 'ESTADO';''';
               itemCount: DeployScriptArtifactType.values.length,
               itemBuilder: (context, index) {
                 final type = DeployScriptArtifactType.values[index];
-                final isSelected = type == _selectedType;
+                final isSelected =
+                    _selectedSection == _ConfigSection.scriptType &&
+                    type == _selectedType;
                 final typeCfg = _draft.configFor(type);
                 final color = _colorForType(type);
                 final ruleCount =
@@ -1044,9 +1085,515 @@ UPDATE SIR.PARAMETRO SET VALOR = 'OK' WHERE CD_PARAM = 'ESTADO';''';
               },
             ),
           ),
+          Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.35)),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+            child: Text(
+              'COLUMNAS EXPORTACIÓN',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.7,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: _buildSidebarColumnItem(
+              label: 'Excel (.xlsx)',
+              badge: 'XLSX',
+              color: Colors.green.shade600,
+              count: _draft.columnsConfig.activeExcelColumnNames.length,
+              total: _draft.columnsConfig.excelColumns.length,
+              isSelected: _selectedSection == _ConfigSection.excelColumns,
+              onTap: () => _selectColumnsSection(_ConfigSection.excelColumns),
+              cs: cs,
+              isDark: isDark,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 10),
+            child: _buildSidebarColumnItem(
+              label: 'Auditoría (SQL)',
+              badge: 'COLS',
+              color: Colors.deepOrange.shade500,
+              count: _draft.columnsConfig.activeAuditColumnNames.length,
+              total: _draft.columnsConfig.auditColumns.length,
+              isSelected: _selectedSection == _ConfigSection.auditColumns,
+              onTap: () => _selectColumnsSection(_ConfigSection.auditColumns),
+              cs: cs,
+              isDark: isDark,
+            ),
+          ),
         ],
       ),
     );
+  }
+
+  Widget _buildSidebarColumnItem({
+    required String label,
+    required String badge,
+    required Color color,
+    required int count,
+    required int total,
+    required bool isSelected,
+    required VoidCallback onTap,
+    required ColorScheme cs,
+    required bool isDark,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? color.withValues(alpha: isDark ? 0.18 : 0.12)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: isSelected
+                    ? color.withValues(alpha: 0.55)
+                    : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isSelected ? color : color.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    badge,
+                    style: TextStyle(
+                      fontSize: 9.8,
+                      fontWeight: FontWeight.w700,
+                      color: isSelected ? Colors.white : color,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    label,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: isSelected
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '$count/$total',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: color,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildColumnsConfigPanel({
+    required bool isExcel,
+    required ColorScheme cs,
+    required bool isDark,
+  }) {
+    final colsCfg = _draft.columnsConfig;
+    final columns = isExcel ? colsCfg.excelColumns : colsCfg.auditColumns;
+    final accentColor = isExcel
+        ? Colors.green.shade600
+        : Colors.deepOrange.shade500;
+    final activeCols = columns.where((c) => c.enabled).toList();
+
+    final previewText = isExcel
+        ? (activeCols.isEmpty
+              ? '-- Ninguna columna activa'
+              : activeCols.map((c) => c.name).join('  |  '))
+        : (activeCols.isEmpty
+              ? '-- Ninguna columna activa'
+              : 'INSERT INTO PASEAMBIENTESCRIPT (\n  ${activeCols.map((c) => c.name).join(', ')}\n)\nVALUES (\n  ${activeCols.map((c) => _sampleAuditValue(c.name)).join(', ')}\n);');
+
+    return ListView(
+      key: ValueKey(_selectedSection),
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 18),
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: accentColor.withValues(alpha: isDark ? 0.10 : 0.06),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: accentColor.withValues(alpha: 0.35)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: accentColor,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  isExcel ? 'XLSX' : 'AUDIT',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isExcel
+                          ? 'Columnas del Archivo Excel (.xlsx)'
+                          : 'Columnas del Script de Auditoría (PASEAMBIENTESCRIPT)',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    Text(
+                      isExcel
+                          ? 'Arrastra para cambiar el orden de las columnas y activa o desactiva las que necesites en pase_archivo_*.xlsx.'
+                          : 'Arrastra para cambiar el orden y decide qué columnas se incluyen en el INSERT de pase_script_*.sql (ej. NU_ORDEN, NU_SOLICITUD, HR_EJECUCION).',
+                      style: TextStyle(
+                        fontSize: 11.2,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () {
+                  setState(() {
+                    _draft = _draft.copyWithColumns(
+                      isExcel
+                          ? colsCfg.setAllExcel(true)
+                          : colsCfg.setAllAudit(true),
+                    );
+                  });
+                },
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                icon: const Icon(Icons.done_all_rounded, size: 15),
+                label: const Text(
+                  'Activar todas',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: () {
+                  setState(() {
+                    _draft = _draft.copyWithColumns(
+                      isExcel ? colsCfg.resetExcel() : colsCfg.resetAudit(),
+                    );
+                  });
+                },
+                child: const Text(
+                  'Restablecer',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        _buildSectionHeader(
+          icon: Icons.drag_indicator_rounded,
+          title: 'Orden y Visibilidad de Columnas',
+          subtitle:
+              'Usa el ícono de arrastre o las flechas para definir la posición exacta de cada columna.',
+          badgeText: '${activeCols.length}/${columns.length} activas',
+          badgeActive: activeCols.isNotEmpty,
+          cs: cs,
+        ),
+        const SizedBox(height: 10),
+        ReorderableListView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
+          itemCount: columns.length,
+          // ignore: deprecated_member_use
+          onReorder: (oldIndex, newIndex) {
+            setState(() {
+              _draft = _draft.copyWithColumns(
+                isExcel
+                    ? colsCfg.reorderExcel(oldIndex, newIndex)
+                    : colsCfg.reorderAudit(oldIndex, newIndex),
+              );
+            });
+          },
+          itemBuilder: (context, index) {
+            final col = columns[index];
+            final isNuOrden = col.name == DeployExportColumnsConfig.colNuOrden;
+            final cardBg = isDark ? const Color(0xFF1F2229) : Colors.white;
+            final borderColor = col.enabled
+                ? accentColor.withValues(alpha: 0.35)
+                : cs.outlineVariant.withValues(alpha: 0.35);
+
+            return Padding(
+              key: ValueKey('${isExcel ? 'xlsx' : 'audit'}_${col.name}'),
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: cardBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: borderColor, width: 0.9),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: ReorderableDragStartListener(
+                        index: index,
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.grab,
+                          child: ColoredBox(
+                            color: Colors.transparent,
+                            child: Row(
+                              children: [
+                                Tooltip(
+                                  message:
+                                      'Arrastrar para cambiar orden de columna',
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(4),
+                                    child: Icon(
+                                      Icons.drag_indicator_rounded,
+                                      size: 18,
+                                      color: cs.onSurfaceVariant.withValues(
+                                        alpha: 0.6,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? const Color(0xFF16181D)
+                                        : Colors.grey.shade200,
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: cs.outlineVariant.withValues(
+                                        alpha: 0.4,
+                                      ),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '#${index + 1}',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          col.name,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            fontFamily: 'Consolas',
+                                            color: col.enabled
+                                                ? cs.onSurface
+                                                : cs.onSurfaceVariant
+                                                      .withValues(alpha: 0.55),
+                                            decoration: col.enabled
+                                                ? null
+                                                : TextDecoration.lineThrough,
+                                          ),
+                                        ),
+                                      ),
+                                      if (isNuOrden) ...[
+                                        const SizedBox(width: 8),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: accentColor.withValues(
+                                              alpha: 0.14,
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              5,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            'Orden ejecución',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                              color: accentColor,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.arrow_upward_rounded, size: 16),
+                      tooltip: 'Mover hacia arriba',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: index > 0
+                          ? () {
+                              setState(() {
+                                _draft = _draft.copyWithColumns(
+                                  isExcel
+                                      ? colsCfg.reorderExcel(index, index - 1)
+                                      : colsCfg.reorderAudit(index, index - 1),
+                                );
+                              });
+                            }
+                          : null,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.arrow_downward_rounded, size: 16),
+                      tooltip: 'Mover hacia abajo',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: index < columns.length - 1
+                          ? () {
+                              setState(() {
+                                _draft = _draft.copyWithColumns(
+                                  isExcel
+                                      ? colsCfg.reorderExcel(index, index + 2)
+                                      : colsCfg.reorderAudit(index, index + 2),
+                                );
+                              });
+                            }
+                          : null,
+                    ),
+                    const SizedBox(width: 4),
+                    Switch.adaptive(
+                      value: col.enabled,
+                      onChanged: (val) {
+                        setState(() {
+                          _draft = _draft.copyWithColumns(
+                            isExcel
+                                ? colsCfg.toggleExcel(col.name, val)
+                                : colsCfg.toggleAudit(col.name, val),
+                          );
+                        });
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 18),
+        _buildSectionHeader(
+          icon: Icons.preview_rounded,
+          title: isExcel
+              ? 'Vista Previa de Encabezados (.xlsx)'
+              : 'Vista Previa de INSERT (PASEAMBIENTESCRIPT)',
+          subtitle: 'Refleja el orden y las columnas activas en tiempo real.',
+          cs: cs,
+        ),
+        const SizedBox(height: 10),
+        _buildPreviewPanel(previewText, cs, isDark, accentColor),
+      ],
+    );
+  }
+
+  static String _sampleAuditValue(String columnName) {
+    switch (columnName.toUpperCase()) {
+      case 'VERSION':
+        return '1';
+      case 'NM_SCRIPT':
+        return "'01_script.sql'";
+      case 'FE_ACTU':
+      case 'TX_ERROR':
+      case 'ID_PROCESO':
+        return 'NULL';
+      case 'FE_PASE':
+        return "TO_DATE('2026-11-30 10:00:00','YYYY-MM-DD HH24:MI:SS')";
+      case 'CD_USUARIO_AUTORIZADOR':
+        return "'AUT'";
+      case 'CD_USUARIO_PASE':
+        return "'USR'";
+      case 'ST_PASE':
+        return "'1'";
+      case 'TP_SOLICITUD':
+        return "'Matriz'";
+      case 'NU_SOLICITUD':
+        return "'1305'";
+      case 'HR_EJECUCION':
+        return "'22:00'";
+      case 'NU_APROBACION_AZURE_DEVOP':
+        return "'https://...'";
+      case 'NU_ORDEN':
+        return '1';
+      default:
+        return 'NULL';
+    }
   }
 
   Widget _buildTypeBanner(ColorScheme cs, bool isDark, Color typeColor) {

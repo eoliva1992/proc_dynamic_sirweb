@@ -207,11 +207,44 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
 
-    case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
-        SetFocus(child_content_);
+    case WM_ACTIVATE: {
+      if (LOWORD(wparam) == WA_INACTIVE) {
+        const HWND current_focus = GetFocus();
+        if (current_focus != nullptr &&
+            (current_focus == child_content_ ||
+             IsChild(window_handle_, current_focus))) {
+          last_focused_child_ = current_focus;
+        } else {
+          // If focus was owned by an out-of-process child HWND (e.g. WebView2
+          // composition input window), GetFocus() on our thread returns null;
+          // mark nullptr so reactivation leaves cross-thread child focus intact
+          // if one already owns focus inside window_handle_.
+          last_focused_child_ = nullptr;
+        }
+      } else {
+        GUITHREADINFO gui_info = {};
+        gui_info.cbSize = sizeof(GUITHREADINFO);
+        const HWND active_focus =
+            GetGUIThreadInfo(0, &gui_info) ? gui_info.hwndFocus : GetFocus();
+
+        // If a descendant window (such as WebView2's Chromium input HWND)
+        // already holds focus inside our top-level window, preserve it instead
+        // of clobbering it with SetFocus(child_content_).
+        if (active_focus != nullptr && active_focus != window_handle_ &&
+            IsChild(window_handle_, active_focus)) {
+          return 0;
+        }
+
+        if (last_focused_child_ != nullptr && IsWindow(last_focused_child_) &&
+            (last_focused_child_ == child_content_ ||
+             IsChild(window_handle_, last_focused_child_))) {
+          SetFocus(last_focused_child_);
+        } else if (child_content_ != nullptr) {
+          SetFocus(child_content_);
+        }
       }
       return 0;
+    }
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);

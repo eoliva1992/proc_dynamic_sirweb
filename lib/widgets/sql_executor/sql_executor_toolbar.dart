@@ -143,7 +143,7 @@ class SqlExecutorToolbar extends StatelessWidget {
             ),
             SqlToolBtn(
               icon: Icons.account_tree_outlined,
-              tooltip: 'Plan de ejecución del SELECT bajo el cursor',
+              tooltip: 'Plan de ejecución del SELECT actual / selección (F10)',
               onPressed: running ? null : onExplainPlan,
             ),
             SqlToolBtn(
@@ -1088,6 +1088,7 @@ class _SqlToolBtnState extends State<SqlToolBtn> {
 const List<(String, String)> _kSqlShortcuts = [
   ('Ctrl + Enter', 'Ejecutar sentencia actual / selección'),
   ('F5', 'Ejecutar todo el script'),
+  ('F10', 'Plan de ejecución (Explain Plan)'),
   ('Escape', 'Detener / cancelar ejecución activa'),
   ('Ctrl + J', 'Retomar snippet interactivo / siguiente parámetro'),
   ('Ctrl + Shift + J', 'Parámetro anterior del snippet interactivo'),
@@ -1111,39 +1112,41 @@ void showSqlShortcutsDialog(BuildContext context) {
       title: const Text('Atajos de teclado'),
       content: SizedBox(
         width: 380,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final (keys, desc) in _kSqlShortcuts)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Theme.of(
-                          ctx,
-                        ).colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                      child: Text(
-                        keys,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontFeatures: [FontFeature.tabularFigures()],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (keys, desc) in _kSqlShortcuts)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Theme.of(
+                            ctx,
+                          ).colorScheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          keys,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(child: Text(desc)),
-                  ],
+                      const SizedBox(width: 12),
+                      Expanded(child: Text(desc)),
+                    ],
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
       actions: [

@@ -55,6 +55,7 @@ const kTypeColors = {
   'FUNCTION': Color(0xFF8764B8),
   'PACKAGE': Color(0xFFC19C00),
   'TYPE': Color(0xFF2E7D9E),
+  'TRIGGER': Color(0xFFD13438),
 };
 
 const kTypeIcons = {
@@ -64,6 +65,7 @@ const kTypeIcons = {
   'FUNCTION': Icons.functions_rounded,
   'PACKAGE': Icons.inventory_2_outlined,
   'TYPE': Icons.data_object_outlined,
+  'TRIGGER': Icons.bolt_outlined,
 };
 
 const _kTiposInvocables = {'PROCEDURE', 'FUNCTION', 'PACKAGE'};
@@ -2308,6 +2310,7 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
       isDark: isDark,
       ambiente: widget.ambiente,
       isPlSql: widget.objectType != 'VIEW' && widget.objectType != 'TABLE',
+      objectType: widget.objectType,
       minimap: _minimap,
       wordWrap: _wordWrap,
       fontSize: _fontSize,
@@ -2870,6 +2873,7 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
     'PACKAGE' => 'Paquete',
     'VIEW' => 'Vista',
     'TYPE' => 'Tipo',
+    'TRIGGER' => 'Trigger',
     _ => type,
   };
 }

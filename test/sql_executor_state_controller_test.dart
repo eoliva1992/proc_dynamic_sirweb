@@ -17,12 +17,16 @@ class _FakeSqlExecutorService implements SqlExecutorService {
   int selectCalls = 0;
   int dmlCalls = 0;
   int ddlCalls = 0;
+  int explainCalls = 0;
   List<SqlDdlError> ddlErrorsToReturn = const [];
   int commitCalls = 0;
   int rollbackCalls = 0;
   String? lastSql;
+  String? lastExplainSql;
   String? lastSessionId;
   String? lastOwner;
+  String? lastDdlObjectName;
+  String? lastDdlObjectType;
   int? lastSelectMaxRows;
   int? lastDmlMaxRows;
   Map<String, dynamic>? lastBinds;
@@ -30,6 +34,8 @@ class _FakeSqlExecutorService implements SqlExecutorService {
   SqlQueryResult? selectResultToReturn;
   void Function(String? sessionId)? onExecuteSelect;
   void Function(String? sessionId)? onExecuteDml;
+  void Function(String sql)? onExecuteDmlSql;
+  void Function(String plsql)? onExecutePlSql;
   void Function(String sessionId)? onCommit;
   void Function(String sessionId)? onRollback;
 
@@ -88,6 +94,7 @@ class _FakeSqlExecutorService implements SqlExecutorService {
     lastDmlMaxRows = maxRows;
     lastBinds = binds;
     onExecuteDml?.call(sessionId);
+    onExecuteDmlSql?.call(sql);
     return SqlDmlResult(
       rowsAffected: 3,
       durationMs: 15,
@@ -113,6 +120,8 @@ class _FakeSqlExecutorService implements SqlExecutorService {
     lastSql = sql;
     lastOwner = owner;
     lastSessionId = sessionId;
+    lastDdlObjectName = objectName;
+    lastDdlObjectType = objectType;
     return SqlDdlResult(
       ambiente: 'Desa',
       confirmed: true,
@@ -138,6 +147,7 @@ class _FakeSqlExecutorService implements SqlExecutorService {
     lastSessionId = sessionId;
     lastOwner = owner;
     lastBinds = binds;
+    onExecutePlSql?.call(plsql);
     return const SqlPlSqlResult(durationMs: 5);
   }
 
@@ -201,6 +211,8 @@ class _FakeSqlExecutorService implements SqlExecutorService {
     bool Function()? cancelado,
     void Function(SqlHttpTraceEntry)? onTrace,
   }) async {
+    explainCalls++;
+    lastExplainSql = sql;
     return const SqlExplainResult(
       ambiente: 'Desa',
       rows: [
@@ -510,6 +522,8 @@ void main() {
 
       await ctrl.runExplainPlan();
 
+      expect(fakeSvc.explainCalls, 1);
+      expect(fakeSvc.lastExplainSql, 'SELECT * FROM EMPLEADOS;');
       expect(ctrl.explainNodes, isNotNull);
       expect(ctrl.explainNodes!.length, 2);
       expect(ctrl.lastExplainResult, isNotNull);
@@ -519,6 +533,58 @@ void main() {
       expect(ctrl.log.first.status, SqlLogStatus.success);
       expect(tabIndex, 2); // Pestaña 'Plan de Ejecución'
     });
+
+    test(
+      'runExplainPlan prioriza el SELECT seleccionado aunque el cursor esté en otra sentencia',
+      () async {
+        final fakeSvc = _FakeSqlExecutorService();
+        final ctrl = SqlExecutorStateController(
+          initialAmbiente: 'Desa',
+          initialSql:
+              'UPDATE CLIENTES SET ACTIVO = 1;\nSELECT ID FROM CLIENTES;',
+          service: fakeSvc,
+        );
+        addTearDown(ctrl.dispose);
+
+        // Cursor posicionado sobre el UPDATE inicial (línea 1, col 1)
+        ctrl.setCursor(1, 1);
+        ctrl.getSelectedText = () async => 'SELECT ID FROM CLIENTES';
+
+        await ctrl.runExplainPlan();
+
+        expect(fakeSvc.explainCalls, 1);
+        expect(fakeSvc.lastExplainSql, 'SELECT ID FROM CLIENTES');
+        expect(ctrl.log.length, 1);
+        expect(ctrl.log.first.kind, SqlStatementKind.explainPlan);
+        expect(ctrl.log.first.status, SqlLogStatus.success);
+      },
+    );
+
+    test(
+      'runExplainPlan rechaza selección cuando no es un único SELECT',
+      () async {
+        final fakeSvc = _FakeSqlExecutorService();
+        final ctrl = SqlExecutorStateController(
+          initialAmbiente: 'Desa',
+          initialSql: 'SELECT * FROM EMPLEADOS;',
+          service: fakeSvc,
+        );
+        addTearDown(ctrl.dispose);
+
+        // Selección DML
+        ctrl.getSelectedText = () async => 'UPDATE EMPLEADOS SET ACTIVO = 1';
+        await ctrl.runExplainPlan();
+        expect(fakeSvc.explainCalls, 0);
+        expect(ctrl.log, isEmpty);
+
+        // Selección con múltiples SELECTs
+        ctrl.getSelectedText = () async =>
+            'SELECT 1 FROM dual; SELECT 2 FROM dual;';
+        await ctrl.runExplainPlan();
+        expect(fakeSvc.explainCalls, 0);
+        expect(ctrl.log, isEmpty);
+      },
+    );
 
     test('clearOutput vacía log y resultados', () async {
       final fakeSvc = _FakeSqlExecutorService();
@@ -1052,20 +1118,14 @@ void main() {
         List<String>? requestedVars;
         ctrl.onRequestBindVariables = (variables, preview) async {
           requestedVars = variables;
-          return {
-            'id': 12345,
-            'gen.cod': 'ABC',
-          };
+          return {'id': 12345, 'gen.cod': 'ABC'};
         };
 
         await ctrl.runCurrentOrSelection();
 
         expect(requestedVars, ['id', 'gen.cod']);
         expect(fakeSvc.selectCalls, 1);
-        expect(fakeSvc.lastBinds, {
-          'id': 12345,
-          'gen.cod': 'ABC',
-        });
+        expect(fakeSvc.lastBinds, {'id': 12345, 'gen.cod': 'ABC'});
       },
     );
 
@@ -1086,6 +1146,50 @@ void main() {
 
         expect(fakeSvc.dmlCalls, 0);
         expect(ctrl.running, isFalse);
+      },
+    );
+
+    test(
+      'compila un CREATE/CREATE OR REPLACE TRIGGER con :NEW y :OLD directamente por DDL sin pedir bind variables',
+      () async {
+        const triggerSql = '''
+CREATE OR REPLACE TRIGGER PRODUCTO.TRG_POLIZA_AUDIT
+BEFORE INSERT OR UPDATE ON PRODUCTO.POLIZA
+FOR EACH ROW
+DECLARE
+  v_usuario VARCHAR2(50) := USER;
+BEGIN
+  IF INSERTING THEN
+    :new.fe_creacion := SYSDATE;
+    :new.cd_usuario := v_usuario;
+  ELSIF UPDATING AND :NEW.st_poliza <> :OLD.st_poliza THEN
+    :NEW.fe_modificacion := SYSDATE;
+  END IF;
+END TRG_POLIZA_AUDIT;
+/''';
+
+        final fakeSvc = _FakeSqlExecutorService();
+        final ctrl = SqlExecutorStateController(
+          initialAmbiente: 'Desa',
+          initialSql: triggerSql,
+          service: fakeSvc,
+        );
+        addTearDown(ctrl.dispose);
+
+        var bindModalCalled = false;
+        ctrl.onRequestBindVariables = (variables, preview) async {
+          bindModalCalled = true;
+          return {};
+        };
+
+        await ctrl.runCurrentOrSelection();
+
+        expect(bindModalCalled, isFalse);
+        expect(fakeSvc.ddlCalls, 1);
+        expect(fakeSvc.lastDdlObjectType, 'TRIGGER');
+        expect(fakeSvc.lastDdlObjectName, 'TRG_POLIZA_AUDIT');
+        expect(ctrl.log.last.kind, SqlStatementKind.ddl);
+        expect(ctrl.log.last.status, SqlLogStatus.success);
       },
     );
 
@@ -1402,5 +1506,103 @@ void main() {
       expect(ctrl.lastResult?.truncated, isFalse);
       expect(fakeSvc.lastSql, contains('OFFSET 4 ROWS FETCH NEXT'));
     });
+
+    test(
+      'runAll continúa ante errores, registra línea/columna en cada error y navega al primer error',
+      () async {
+        const script = '''
+SELECT 1 FROM dual;
+UPDATE TABLA_FALLIDA
+   SET X = 1;
+BEGIN
+  NULL;
+  fallo_plsql := 1;
+END;
+/
+SELECT 2 FROM dual;
+''';
+        final fakeSvc = _FakeSqlExecutorService();
+        fakeSvc.onExecuteDmlSql = (sql) {
+          if (sql.contains('TABLA_FALLIDA')) {
+            throw const SqlStatementExecutionException(
+              'ORA-00942: table or view does not exist',
+              errorOffset: 7, // apunta a TABLA_FALLIDA en línea 2 del script
+            );
+          }
+        };
+        fakeSvc.onExecutePlSql = (plsql) {
+          throw Exception(
+            'ORA-06550: line 3, column 3:\n'
+            'PLS-00201: identifier \'FALLO_PLSQL\' must be declared',
+          );
+        };
+
+        final ctrl = SqlExecutorStateController(
+          initialAmbiente: 'Desa',
+          initialSql: script,
+          service: fakeSvc,
+        );
+        addTearDown(ctrl.dispose);
+
+        final navigated = <(int, int)>[];
+        List<SqlResolvedError> lastEmittedErrors = const [];
+        ctrl.onNavigateToError = (line, col) => navigated.add((line, col));
+        ctrl.onExecutionErrorsChanged = (errors) => lastEmittedErrors = errors;
+
+        await ctrl.runAll();
+
+        // Se ejecutaron las 4 sentencias sin detenerse en el primer fallo
+        expect(fakeSvc.selectCalls, 2);
+        expect(fakeSvc.dmlCalls, 1);
+        expect(ctrl.log, hasLength(4));
+
+        expect(ctrl.log[0].status, SqlLogStatus.success);
+        expect(ctrl.log[1].status, SqlLogStatus.error);
+        expect(ctrl.log[1].errorLine, 2);
+        expect(ctrl.log[1].errorCol, 8);
+        expect(ctrl.log[2].status, SqlLogStatus.error);
+        expect(ctrl.log[2].errorLine, 6); // BEGIN en línea 4 + (3 - 1) = 6
+        expect(ctrl.log[2].errorCol, 3);
+        expect(ctrl.log[3].status, SqlLogStatus.success);
+
+        // Todos los errores del lote quedan marcados
+        expect(lastEmittedErrors, hasLength(2));
+        expect(ctrl.activeRunErrors, hasLength(2));
+
+        // El cursor salta una sola vez al PRIMER error ocurrido
+        expect(navigated, [(2, 8)]);
+      },
+    );
+
+    test(
+      'runCurrentOrSelection con selección desplazada posiciona el error en la línea real del documento',
+      () async {
+        final fakeSvc = _FakeSqlExecutorService();
+        fakeSvc.onExecutePlSql = (_) {
+          throw Exception(
+            'ORA-06550: line 2, column 5:\nPLS-00201: identifier \'ERR\' must be declared',
+          );
+        };
+
+        final ctrl = SqlExecutorStateController(
+          initialAmbiente: 'Desa',
+          initialSql: '-- l1\n-- l2\n-- l3\nBEGIN\n    ERR;\nEND;\n/',
+          service: fakeSvc,
+        );
+        addTearDown(ctrl.dispose);
+
+        ctrl.getSelectionRange = () async =>
+            (text: 'BEGIN\n    ERR;\nEND;\n/', startLine: 4, startColumn: 1);
+
+        (int, int)? jumpedTo;
+        ctrl.onNavigateToError = (l, c) => jumpedTo = (l, c);
+
+        await ctrl.runCurrentOrSelection();
+
+        expect(jumpedTo, (5, 5));
+        expect(ctrl.log.single.errorLine, 5);
+        expect(ctrl.log.single.errorCol, 5);
+      },
+    );
   });
 }

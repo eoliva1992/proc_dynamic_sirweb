@@ -10,11 +10,14 @@ import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
 import '../../services/deploy_ticket_exporter_service.dart';
 import '../../services/deploy_ticket_service.dart';
+import '../../services/git_repository_config_service.dart';
+import '../../services/git_service.dart';
 import '../../services/note_service.dart';
 import '../ambiente_selector.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart';
+import '../git_repository_config_dialog.dart';
 import '../notes/note_editor_window.dart';
 import 'create_hotfix_branch_dialog.dart';
 import 'create_ticket_folder_dialog.dart';
@@ -138,7 +141,24 @@ class _DeployTicketsBrowserDialogState
     super.initState();
     _usuarioCreaCtrl.text = _resolveDefaultUser();
     _loadPreferences();
+    _refreshGitConfigCache();
     _fetchTickets();
+  }
+
+  Future<void> _refreshGitConfigCache() async {
+    await GitRepositoryConfigService().getConfig();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openGitRepositoryConfig() async {
+    await GitRepositoryConfigDialog.show(
+      context,
+      onConfigChanged: () {
+        _refreshGitConfigCache();
+      },
+    );
   }
 
   Future<void> _loadPreferences() async {
@@ -415,8 +435,12 @@ class _DeployTicketsBrowserDialogState
   }
 
   bool _canPushTicket(DeployTicket ticket) {
-    return (ticket.rutaRepositorio?.trim().isNotEmpty ?? false) &&
-        (ticket.rutaDirectorioLocal?.trim().isNotEmpty ?? false);
+    final cfgService = GitRepositoryConfigService();
+    final hasRemote =
+        (ticket.rutaRepositorio?.trim().isNotEmpty ?? false) ||
+        cfgService.getConfigSync().rutaRepositorio.trim().isNotEmpty;
+    final resolvedLocal = cfgService.resolveEffectiveLocalRepoPathSync(ticket);
+    return hasRemote && resolvedLocal.isNotEmpty;
   }
 
   Future<void> _exportDeployProduction(DeployTicket ticket) async {
@@ -603,6 +627,7 @@ class _DeployTicketsBrowserDialogState
       context,
       ticket: ticket,
     );
+    await _refreshGitConfigCache();
     if (updated != null && mounted) {
       setState(() {
         final idx = _items.indexWhere((it) => it.id == updated.id);
@@ -619,6 +644,7 @@ class _DeployTicketsBrowserDialogState
 
   Future<void> _pushHotfix(DeployTicket ticket) async {
     final updated = await PushHotfixDialog.show(context, ticket: ticket);
+    await _refreshGitConfigCache();
     if (updated != null && mounted) {
       setState(() {
         final idx = _items.indexWhere((it) => it.id == updated.id);
@@ -719,6 +745,50 @@ class _DeployTicketsBrowserDialogState
         ),
       ),
     );
+  }
+
+  String _resolveRemoteRepoUrl([DeployTicket? ticket]) {
+    final fromTicket = ticket?.rutaRepositorio?.trim() ?? '';
+    if (fromTicket.isNotEmpty) {
+      return fromTicket;
+    }
+    return GitRepositoryConfigService().getConfigSync().rutaRepositorio.trim();
+  }
+
+  Future<void> _openRemoteRepository([DeployTicket? ticket]) async {
+    var remoteUrl = _resolveRemoteRepoUrl(ticket);
+    if (remoteUrl.isEmpty) {
+      final cfg = await GitRepositoryConfigService().getConfig();
+      remoteUrl = cfg.rutaRepositorio.trim();
+    }
+    if (remoteUrl.isEmpty) {
+      AppToast.warning('El enlace al repositorio Git no está configurado');
+      return;
+    }
+
+    final webUrl = GitService.buildWebRepositoryUrl(remoteUrl: remoteUrl);
+    if (webUrl.isEmpty) {
+      AppToast.error('La URL del repositorio no es válida: $remoteUrl');
+      return;
+    }
+
+    final uri = Uri.tryParse(webUrl);
+    if (uri == null || !uri.hasScheme) {
+      AppToast.error('La URL del repositorio no es válida: $webUrl');
+      return;
+    }
+
+    try {
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched) {
+        AppToast.error('No se pudo abrir el repositorio en el navegador');
+      }
+    } catch (e) {
+      AppToast.error('Error al abrir el repositorio: $e');
+    }
   }
 
   Future<void> _openTicketUrl(String? rawUrl) async {
@@ -1022,6 +1092,41 @@ class _DeployTicketsBrowserDialogState
                 onPressed: _openCreateDialog,
               ),
               const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 0,
+                  ),
+                  minimumSize: const Size(52, 32),
+                ),
+                icon: const Icon(Icons.source_outlined, size: 15),
+                label: const Text(
+                  'Config. Git',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+                onPressed: _openGitRepositoryConfig,
+              ),
+              const SizedBox(width: 4),
+              Builder(
+                builder: (context) {
+                  final hasGlobalRepo = _resolveRemoteRepoUrl().isNotEmpty;
+                  return IconButton(
+                    tooltip: hasGlobalRepo
+                        ? 'Ir al repositorio Git remoto'
+                        : 'Repositorio Git no configurado',
+                    icon: Icon(
+                      Icons.public_rounded,
+                      size: 18,
+                      color: hasGlobalRepo
+                          ? Colors.indigoAccent
+                          : (isDark ? Colors.white38 : Colors.black38),
+                    ),
+                    onPressed: () => _openRemoteRepository(),
+                  );
+                },
+              ),
+              const SizedBox(width: 2),
               IconButton(
                 tooltip: 'Refrescar',
                 icon: const Icon(Icons.refresh_rounded, size: 18),
@@ -2052,6 +2157,24 @@ class _DeployTicketsBrowserDialogState
                     ),
                     onPressed: () => _openTicketUrl(ticket.url),
                   ),
+                Builder(
+                  builder: (context) {
+                    final hasRepo = _resolveRemoteRepoUrl(ticket).isNotEmpty;
+                    return IconButton(
+                      tooltip: hasRepo
+                          ? 'Ir al repositorio Git'
+                          : 'Repositorio Git no configurado',
+                      icon: Icon(
+                        Icons.public_rounded,
+                        size: 16,
+                        color: hasRepo
+                            ? Colors.indigoAccent
+                            : (isDark ? Colors.white24 : Colors.black26),
+                      ),
+                      onPressed: () => _openRemoteRepository(ticket),
+                    );
+                  },
+                ),
                 IconButton(
                   tooltip: 'Crear / Enlazar Hotfix en Git',
                   icon: Icon(
@@ -2256,59 +2379,89 @@ class _DeployTicketsBrowserDialogState
                         color: Colors.grey.shade500,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        '${_countArtifacts(ticket)} artefactos',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey,
-                        ),
-                      ),
-                      const Spacer(),
-                      DeployTicketCardMenu(
-                        ticket: ticket,
-                        canPush: _canPushTicket(ticket),
-                        onCreateHotfix: () => _createHotfixBranch(ticket),
-                        onPushHotfix: () => _pushHotfix(ticket),
-                        onExport: () => _exportDeployProduction(ticket),
-                        onCreateFolder: () => _createTicketFolder(ticket),
-                        onOpenRootDir: () => _openTicketRootDirectory(ticket),
-                        onCopyIndex: () => _copyTicketIndexTxt(ticket),
-                      ),
-                      if (ticket.url != null && ticket.url!.trim().isNotEmpty)
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          tooltip: 'Abrir enlace del ticket (URL)',
-                          icon: const Icon(
-                            Icons.open_in_new_rounded,
-                            size: 15,
-                            color: Colors.cyan,
+                      Expanded(
+                        child: Text(
+                          '${_countArtifacts(ticket)} artefactos',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey,
                           ),
-                          onPressed: () => _openTicketUrl(ticket.url),
+                          overflow: TextOverflow.ellipsis,
                         ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        tooltip: 'Editar ticket',
-                        icon: const Icon(Icons.edit_outlined, size: 15),
-                        onPressed: () => _openEditDialog(ticket),
                       ),
-                      Builder(
-                        builder: (context) {
-                          final canDelete = _canDeleteTicket(ticket);
-                          return IconButton(
+                      IconButtonTheme(
+                        data: IconButtonThemeData(
+                          style: IconButton.styleFrom(
                             visualDensity: VisualDensity.compact,
-                            tooltip: canDelete
-                                ? 'Eliminar ticket'
-                                : 'Solo el creador (${ticket.usuarioCrea}) puede eliminarlo',
-                            icon: Icon(
-                              Icons.delete_outline_rounded,
-                              size: 15,
-                              color: canDelete
-                                  ? Colors.redAccent
-                                  : Colors.grey.shade500,
+                            padding: const EdgeInsets.all(4),
+                            minimumSize: const Size(26, 26),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            DeployTicketCardMenu(
+                              ticket: ticket,
+                              canPush: _canPushTicket(ticket),
+                              hasRepository:
+                                  _resolveRemoteRepoUrl(ticket).isNotEmpty,
+                              onCreateHotfix: () => _createHotfixBranch(ticket),
+                              onPushHotfix: () => _pushHotfix(ticket),
+                              onOpenRepository: () =>
+                                  _openRemoteRepository(ticket),
+                              onExport: () => _exportDeployProduction(ticket),
+                              onCreateFolder: () => _createTicketFolder(ticket),
+                              onOpenRootDir: () =>
+                                  _openTicketRootDirectory(ticket),
+                              onCopyIndex: () => _copyTicketIndexTxt(ticket),
                             ),
-                            onPressed: () => _confirmDelete(ticket),
-                          );
-                        },
+                            if (_resolveRemoteRepoUrl(ticket).isNotEmpty)
+                              IconButton(
+                                tooltip: 'Ir al repositorio Git',
+                                icon: const Icon(
+                                  Icons.public_rounded,
+                                  size: 15,
+                                  color: Colors.indigoAccent,
+                                ),
+                                onPressed: () => _openRemoteRepository(ticket),
+                              ),
+                            if (ticket.url != null &&
+                                ticket.url!.trim().isNotEmpty)
+                              IconButton(
+                                tooltip: 'Abrir enlace del ticket (URL)',
+                                icon: const Icon(
+                                  Icons.open_in_new_rounded,
+                                  size: 15,
+                                  color: Colors.cyan,
+                                ),
+                                onPressed: () => _openTicketUrl(ticket.url),
+                              ),
+                            IconButton(
+                              tooltip: 'Editar ticket',
+                              icon: const Icon(Icons.edit_outlined, size: 15),
+                              onPressed: () => _openEditDialog(ticket),
+                            ),
+                            Builder(
+                              builder: (context) {
+                                final canDelete = _canDeleteTicket(ticket);
+                                return IconButton(
+                                  tooltip: canDelete
+                                      ? 'Eliminar ticket'
+                                      : 'Solo el creador (${ticket.usuarioCrea}) puede eliminarlo',
+                                  icon: Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 15,
+                                    color: canDelete
+                                        ? Colors.redAccent
+                                        : Colors.grey.shade500,
+                                  ),
+                                  onPressed: () => _confirmDelete(ticket),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -2565,9 +2718,79 @@ class _DeployTicketsBrowserDialogState
             t.fechaCreacion!.toLocal().toString().split('.').first,
           ),
         if (t.rutaRepositorio != null && t.rutaRepositorio!.isNotEmpty)
-          _buildDetailRow('Repositorio Git:', t.rutaRepositorio!),
+          _buildDetailRow(
+            'Repositorio Git:',
+            t.rutaRepositorio!,
+            action: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Ir al repositorio en el navegador',
+                  icon: const Icon(
+                    Icons.public_rounded,
+                    size: 15,
+                    color: Colors.indigoAccent,
+                  ),
+                  onPressed: () => _openRemoteRepository(t),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Copiar URL del repositorio',
+                  icon: const Icon(Icons.copy_rounded, size: 14),
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: t.rutaRepositorio!));
+                    AppToast.success('URL del repositorio copiada');
+                  },
+                ),
+              ],
+            ),
+          )
+        else if (GitRepositoryConfigService()
+            .getConfigSync()
+            .rutaRepositorio
+            .trim()
+            .isNotEmpty)
+          _buildDetailRow(
+            'Repositorio Git (Global):',
+            GitRepositoryConfigService().getConfigSync().rutaRepositorio,
+            action: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Ir al repositorio en el navegador',
+                  icon: const Icon(
+                    Icons.public_rounded,
+                    size: 15,
+                    color: Colors.indigoAccent,
+                  ),
+                  onPressed: () => _openRemoteRepository(t),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Copiar URL del repositorio',
+                  icon: const Icon(Icons.copy_rounded, size: 14),
+                  onPressed: () {
+                    final globalUrl = GitRepositoryConfigService()
+                        .getConfigSync()
+                        .rutaRepositorio;
+                    Clipboard.setData(ClipboardData(text: globalUrl));
+                    AppToast.success('URL del repositorio copiada');
+                  },
+                ),
+              ],
+            ),
+          ),
+        if (GitRepositoryConfigService()
+            .resolveEffectiveLocalRepoPathSync(t)
+            .isNotEmpty)
+          _buildDetailRow(
+            'Clon Git Local:',
+            GitRepositoryConfigService().resolveEffectiveLocalRepoPathSync(t),
+          ),
         if (t.rutaDirectorioLocal != null && t.rutaDirectorioLocal!.isNotEmpty)
-          _buildDetailRow('Directorio Scripts:', t.rutaDirectorioLocal!),
+          _buildDetailRow('Carpeta Archivos Ticket:', t.rutaDirectorioLocal!),
         const SizedBox(height: 14),
         Divider(color: divColor, height: 1),
         const SizedBox(height: 12),
@@ -2639,6 +2862,25 @@ class _DeployTicketsBrowserDialogState
                 ),
                 onPressed: () => _createHotfixBranch(t),
               ),
+            OutlinedButton.icon(
+              icon: Icon(
+                Icons.public_rounded,
+                size: 15,
+                color: _resolveRemoteRepoUrl(t).isNotEmpty
+                    ? Colors.indigoAccent
+                    : (isDark ? Colors.white38 : Colors.black38),
+              ),
+              label: Text(
+                'Ir al Repositorio',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _resolveRemoteRepoUrl(t).isNotEmpty
+                      ? null
+                      : (isDark ? Colors.white38 : Colors.black38),
+                ),
+              ),
+              onPressed: () => _openRemoteRepository(t),
+            ),
             OutlinedButton.icon(
               icon: const Icon(Icons.file_download_outlined, size: 15),
               label: const Text(
@@ -3104,9 +3346,37 @@ class _DeployTicketsBrowserDialogState
         initiallyExpanded: true,
         tilePadding: EdgeInsets.zero,
         leading: Icon(icon, size: 18, color: color),
-        title: Text(
-          '$title (${items.length})',
-          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '$title (${items.length})',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Tooltip(
+              message: 'Copiar todos ($title)',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () async {
+                  await Clipboard.setData(
+                    ClipboardData(text: items.join(', ')),
+                  );
+                  AppToast.info(
+                    '${items.length} elemento${items.length == 1 ? '' : 's'} de $title copiado${items.length == 1 ? '' : 's'}',
+                  );
+                },
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.copy_all_rounded, size: 15),
+                ),
+              ),
+            ),
+          ],
         ),
         children: [
           Align(
@@ -3115,23 +3385,50 @@ class _DeployTicketsBrowserDialogState
               spacing: 6,
               runSpacing: 4,
               children: items.map((item) {
-                return InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: onItemTap != null ? () => onItemTap(item) : null,
-                  child: Chip(
-                    label: Text(
-                      item,
-                      style: TextStyle(
-                        fontSize: 11,
-                        decoration: onItemTap != null
-                            ? TextDecoration.underline
-                            : TextDecoration.none,
+                return Container(
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: color.withValues(alpha: 0.3)),
+                  ),
+                  padding: const EdgeInsets.only(
+                    left: 8,
+                    right: 4,
+                    top: 3,
+                    bottom: 3,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      InkWell(
+                        borderRadius: BorderRadius.circular(4),
+                        onTap: onItemTap != null ? () => onItemTap(item) : null,
+                        child: Text(
+                          item,
+                          style: TextStyle(
+                            fontSize: 11,
+                            decoration: onItemTap != null
+                                ? TextDecoration.underline
+                                : TextDecoration.none,
+                          ),
+                        ),
                       ),
-                    ),
-                    backgroundColor: color.withValues(alpha: 0.12),
-                    side: BorderSide(color: color.withValues(alpha: 0.3)),
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: 'Copiar "$item"',
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () async {
+                            await Clipboard.setData(ClipboardData(text: item));
+                            AppToast.info('Copiado: $item');
+                          },
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.content_copy_rounded, size: 12),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 );
               }).toList(),

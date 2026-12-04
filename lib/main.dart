@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:appflowy_editor/appflowy_editor.dart'
     show AppFlowyEditorLocalizations;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:toastification/toastification.dart';
 import 'package:window_manager/window_manager.dart';
@@ -242,6 +243,17 @@ class ProcDynamicApp extends StatelessWidget {
     return _fromPalette(meta.palette, isDark: meta.isDark);
   }
 
+  static Map<ShortcutActivator, Intent> buildAppShortcuts() {
+    return <ShortcutActivator, Intent>{
+      ...WidgetsApp.defaultShortcuts,
+      // Respaldo para el Historial del Portapapeles de Windows (Win + V):
+      // si el evento Ctrl+V sintetizado llega mientras HardwareKeyboard aún
+      // conserva la tecla Meta presionada, ejecuta igualmente PasteTextIntent.
+      const SingleActivator(LogicalKeyboardKey.keyV, control: true, meta: true):
+          const PasteTextIntent(SelectionChangedCause.keyboard),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     return ToastificationWrapper(
@@ -252,6 +264,7 @@ class ProcDynamicApp extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           navigatorKey: rootNavigatorKey,
           theme: ProcDynamicApp.buildThemeFor(editorThemeStore.themeId),
+          shortcuts: ProcDynamicApp.buildAppShortcuts(),
           localizationsDelegates: const [
             ...GlobalMaterialLocalizations.delegates,
             AppFlowyEditorLocalizations.delegate,
@@ -286,6 +299,7 @@ class SourceViewerApp extends StatelessWidget {
           title: '$name — Código fuente',
           debugShowCheckedModeBanner: false,
           theme: ProcDynamicApp.buildThemeFor(editorThemeStore.themeId),
+          shortcuts: ProcDynamicApp.buildAppShortcuts(),
           home: ObjectSourcePage(
             name: name,
             objectType: objectType,

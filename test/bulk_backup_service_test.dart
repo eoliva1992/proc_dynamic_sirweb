@@ -191,4 +191,59 @@ void main() {
     expect(result.written, hasLength(1));
     expect(result.written.single, contains('P_FIRST'));
   });
+
+  group('DynamicScriptMode en BulkBackupService y BulkBackupConfig', () {
+    const procedure = Procedimiento(
+      cdProcedimiento: 'P_MODO_TEST',
+      deTexto: "BEGIN dbms_output.put_line('ok'); END;",
+      inConfiguracion: 'D',
+      version: 5,
+      stProcedimiento: '1',
+    );
+
+    test('genera INSERT dinámico cuando mode es insert', () {
+      final script = BulkBackupService.buildDynamicScript(
+        procedure,
+        'DESA',
+        'USER1',
+        mode: DynamicScriptMode.insert,
+      );
+
+      expect(script, contains('TipoScript    : INSERT'));
+      expect(script, contains('INSERT INTO SIR.PROCEDIMIENTODINAMICO ('));
+      expect(script, isNot(contains('MERGE INTO')));
+      expect(script, isNot(contains('UPDATE SIR.PROCEDIMIENTODINAMICO')));
+    });
+
+    test('genera UPDATE dinámico cuando mode es update', () {
+      final script = BulkBackupService.buildDynamicScript(
+        procedure,
+        'DESA',
+        'USER1',
+        mode: DynamicScriptMode.update,
+      );
+
+      expect(script, contains('TipoScript    : UPDATE'));
+      expect(script, contains('UPDATE SIR.PROCEDIMIENTODINAMICO'));
+      expect(script, contains("WHERE CD_PROCEDIMIENTO = 'P_MODO_TEST';"));
+      expect(script, isNot(contains('MERGE INTO')));
+      expect(script, isNot(contains('INSERT INTO')));
+    });
+
+    test('BulkBackupConfig serializa dynamicScriptMode y usa merge por defecto', () {
+      const defaultConfig = BulkBackupConfig();
+      expect(defaultConfig.dynamicScriptMode, DynamicScriptMode.merge);
+
+      final parsedLegacy = BulkBackupConfig.fromJson(const {
+        'includeSpec': true,
+      });
+      expect(parsedLegacy.dynamicScriptMode, DynamicScriptMode.merge);
+
+      final custom = defaultConfig.copyWith(
+        dynamicScriptMode: DynamicScriptMode.update,
+      );
+      final roundTrip = BulkBackupConfig.fromJson(custom.toJson());
+      expect(roundTrip.dynamicScriptMode, DynamicScriptMode.update);
+    });
+  });
 }

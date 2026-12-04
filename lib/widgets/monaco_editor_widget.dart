@@ -31,10 +31,13 @@ import 'monaco_snippets.dart'
 final Map<String, String> _schemaPayloadCache = {};
 
 // CSS inyectado en la página Monaco para estilizar las decoraciones propias
-// (separador visual entre sentencias del script SQL).
+// (separador visual entre sentencias del script SQL y resalte de líneas con error).
 const String _kEditorCustomCss = '''
 .sql-stmt-separator {
   border-top: 1px dashed rgba(128, 128, 128, 0.35);
+}
+.sql-error-line {
+  background: rgba(229, 72, 77, 0.13) !important;
 }
 ''';
 
@@ -128,6 +131,10 @@ const String _kFindAndFocusGuardJs =
     '    if (window.editor) { try { window.editor.trigger("keyboard", "redo"); } catch(e){} }'
     '  };'
     '  document.addEventListener("keydown",function(e){'
+    '    if (e.key === "F10" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {'
+    '      e.preventDefault();'
+    '      return;'
+    '    }'
     '    var isMod = e.ctrlKey || e.metaKey;'
     '    if (!isMod) return;'
     '    var key = e.key.toLowerCase();'
@@ -249,6 +256,7 @@ const String _kRegisterPlSqlLanguageJs = '''
 enum _CtxMenuAction {
   executeCurrent,
   executeAll,
+  explainPlan,
   find,
   gotoDef,
   infoEvento,
@@ -275,6 +283,19 @@ class MonacoError {
   });
 }
 
+/// Texto seleccionado en Monaco junto con su línea y columna de inicio (1-based).
+class MonacoSelectionInfo {
+  const MonacoSelectionInfo({
+    required this.text,
+    required this.startLine,
+    required this.startColumn,
+  });
+
+  final String text;
+  final int startLine;
+  final int startColumn;
+}
+
 // ─── Controlador ─────────────────────────────────────────────────────────────
 // Encola comandos hasta que Monaco esté listo (onReady).
 // Usa el prefijo `fm.` en todos los tipos de flutter_monaco para evitar
@@ -291,6 +312,8 @@ class MonacoEditorController {
   void attach(fm.MonacoController ctrl) {
     _disposed = false;
     _ctrl = ctrl;
+    _stmtSeparators = null;
+    _errorLineDecorations = null;
     _ready = true;
     for (final cmd in _pending) {
       unawaited(_runCommandSafely(ctrl, cmd));
@@ -324,7 +347,10 @@ class MonacoEditorController {
     }
   }
 
-  /// Muestra squiggles rojos para cada error del checker Dart.
+  // Decoraciones de línea para resaltar visualmente líneas con error de ejecución/compilación.
+  fm.MonacoDecorationSet? _errorLineDecorations;
+
+  /// Muestra squiggles rojos y resalta las líneas correspondientes para cada error.
   void setErrors(List<MonacoError> errors, {String owner = 'plsql-checker'}) {
     _enqueue((ctrl) async {
       final markers = errors
@@ -342,12 +368,39 @@ class MonacoEditorController {
           )
           .toList();
       await ctrl.document.setMarkers(markers, owner: owner);
+      if (owner == 'oracle-compile') {
+        _errorLineDecorations ??= await ctrl.createDecorationSet();
+        if (errors.isEmpty) {
+          await _errorLineDecorations!.clear();
+        } else {
+          final uniqueLines = <int>{
+            for (final e in errors)
+              if (e.line > 0) e.line,
+          };
+          await _errorLineDecorations!.set([
+            for (final line in uniqueLines)
+              fm.DecorationOptions.line(
+                range: fm.Range.lines(line, line),
+                className: 'sql-error-line',
+                additionalOptions: const {
+                  'overviewRuler': {'color': '#E5484D', 'position': 4},
+                  'minimap': {'color': '#E5484D', 'position': 1},
+                },
+              ),
+          ]);
+        }
+      }
     });
   }
 
-  /// Limpia todos los squiggles del checker u owner especificado.
+  /// Limpia todos los squiggles (y decoraciones de línea) del owner especificado.
   void clearErrors({String owner = 'plsql-checker'}) {
-    _enqueue((ctrl) async => ctrl.document.clearMarkers(owner: owner));
+    _enqueue((ctrl) async {
+      await ctrl.document.clearMarkers(owner: owner);
+      if (owner == 'oracle-compile' && _errorLineDecorations != null) {
+        await _errorLineDecorations!.clear();
+      }
+    });
   }
 
   // Decoraciones de línea reutilizadas para los separadores visuales entre
@@ -423,6 +476,37 @@ class MonacoEditorController {
     );
   }
 
+  /// Mueve el cursor a [line] y [column] (ambos 1-based), centra la línea en
+  /// pantalla y opcionalmente enfoca el editor Monaco.
+  void goToPosition(int line, {int column = 1, bool focusEditor = true}) {
+    final safeLine = line > 0 ? line : 1;
+    final safeCol = column > 0 ? column : 1;
+    _enqueue((ctrl) async {
+      try {
+        await ctrl.revealLine(safeLine, center: true);
+        await ctrl.setCursorPosition(
+          fm.Position(line: safeLine, column: safeCol),
+        );
+      } catch (_) {}
+      await ctrl.runJavaScript(
+        'try {'
+        '  if (window.editor) {'
+        '    var m = window.editor.getModel();'
+        '    var maxLine = m ? m.getLineCount() : $safeLine;'
+        '    var ln = Math.min(Math.max(1, $safeLine), Math.max(1, maxLine));'
+        '    var maxCol = m ? m.getLineMaxColumn(ln) : $safeCol;'
+        '    var col = Math.min(Math.max(1, $safeCol), Math.max(1, maxCol));'
+        '    window.editor.setPosition({lineNumber: ln, column: col});'
+        '    window.editor.revealLineInCenter(ln);'
+        '  }'
+        '} catch(_) {}',
+      );
+    });
+    if (focusEditor) {
+      focus();
+    }
+  }
+
   /// Coloca el foco y el cursor dentro del editor Monaco en el WebView y
   /// transfiere el foco nativo de Windows (Win32 HWND) al control WebView2.
   void focus() {
@@ -447,6 +531,42 @@ class MonacoEditorController {
         '} catch(_) {}',
       );
     });
+  }
+
+  /// Devuelve el texto actualmente seleccionado junto con su línea y columna
+  /// de inicio (1-based) dentro del documento, o `null` si no hay selección.
+  Future<MonacoSelectionInfo?> getSelectionInfo() async {
+    final ctrl = _ctrl;
+    if (ctrl == null) return null;
+    try {
+      final raw = await ctrl.evaluateJavaScript<String>(
+        r'(()=>{'
+        r'  try {'
+        r'    const s = window.editor.getSelection();'
+        r'    if (!s || s.isEmpty()) return null;'
+        r'    const txt = window.editor.getModel().getValueInRange(s);'
+        r'    if (!txt) return null;'
+        r'    return JSON.stringify({'
+        r'      text: txt,'
+        r'      startLine: s.startLineNumber || 1,'
+        r'      startColumn: s.startColumn || 1'
+        r'    });'
+        r'  } catch(e) { return null; }'
+        r'})()',
+      );
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final text = decoded['text']?.toString() ?? '';
+      if (text.isEmpty) return null;
+      return MonacoSelectionInfo(
+        text: text,
+        startLine: (decoded['startLine'] as num?)?.toInt() ?? 1,
+        startColumn: (decoded['startColumn'] as num?)?.toInt() ?? 1,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Devuelve el texto actualmente seleccionado en el editor, o `null` si no
@@ -710,6 +830,7 @@ class MonacoEditorWidget extends StatefulWidget {
   final void Function(Object error, StackTrace stackTrace)? onError;
   final VoidCallback? onExecuteCurrent;
   final VoidCallback? onExecuteAll;
+  final VoidCallback? onExplainPlan;
   final VoidCallback? onSave;
   final VoidCallback? onSaveAs;
 
@@ -727,6 +848,7 @@ class MonacoEditorWidget extends StatefulWidget {
     this.onError,
     this.onExecuteCurrent,
     this.onExecuteAll,
+    this.onExplainPlan,
     this.onSave,
     this.onSaveAs,
   });
@@ -1173,7 +1295,21 @@ class _MonacoEditorWidgetState extends State<MonacoEditorWidget> {
               ],
             ),
           ),
-        if (widget.onExecuteCurrent != null || widget.onExecuteAll != null)
+        if (widget.onExplainPlan != null)
+          const PopupMenuItem(
+            value: _CtxMenuAction.explainPlan,
+            child: Row(
+              children: [
+                Icon(Icons.account_tree_outlined, size: 16),
+                SizedBox(width: 8),
+                Expanded(child: Text('Plan de ejecución')),
+                Text('F10', style: TextStyle(fontSize: 11, color: Colors.grey)),
+              ],
+            ),
+          ),
+        if (widget.onExecuteCurrent != null ||
+            widget.onExecuteAll != null ||
+            widget.onExplainPlan != null)
           const PopupMenuDivider(),
         const PopupMenuItem(
           value: _CtxMenuAction.find,
@@ -1360,6 +1496,9 @@ class _MonacoEditorWidgetState extends State<MonacoEditorWidget> {
           break;
         case _CtxMenuAction.executeAll:
           widget.onExecuteAll?.call();
+          break;
+        case _CtxMenuAction.explainPlan:
+          widget.onExplainPlan?.call();
           break;
         case _CtxMenuAction.find:
           unawaited(
@@ -1612,6 +1751,25 @@ class _MonacoEditorWidgetState extends State<MonacoEditorWidget> {
               ),
               () async {
                 widget.onExecuteAll?.call();
+              },
+            )
+            .then((action) => _registeredActions.add(action)),
+      );
+    }
+
+    // F10 para generar Plan de Ejecución (Explain Plan)
+    if (widget.onExplainPlan != null) {
+      unawaited(
+        ctrl
+            .addAction(
+              const fm.MonacoActionDescriptor(
+                id: fm.MonacoAction('sql.explain.plan'),
+                label: 'Plan de ejecución (Explain Plan)',
+                keybindings: [fm.MonacoKeybinding(key: fm.MonacoKey.f10)],
+                precondition: 'editorTextFocus',
+              ),
+              () async {
+                widget.onExplainPlan?.call();
               },
             )
             .then((action) => _registeredActions.add(action)),

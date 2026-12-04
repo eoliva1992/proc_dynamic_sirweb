@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,8 +16,12 @@ import 'package:proc_dynamic_sirweb/services/deploy_ticket_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_editor_dialog.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_order_tab.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/create_hotfix_branch_dialog.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/git_auth_recovery_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/push_hotfix_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/reverse_sql_config_dialog.dart';
+import 'package:proc_dynamic_sirweb/services/git_repository_config_service.dart';
 
 void main() {
   setUp(() {
@@ -500,7 +505,7 @@ dbconfig:
 
       final dirField = find.widgetWithText(
         TextFormField,
-        'Directorio Raíz Local (Opcional)',
+        'Directorio Raíz de Archivos / Exportación (Opcional)',
       );
       expect(dirField, findsOneWidget);
       await tester.enterText(dirField, r'C:\Proyectos\Solicitud-2026');
@@ -736,6 +741,572 @@ dbconfig:
 
       closeWindow();
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketOrderTab muestra etiqueta .yaml en RSQL y permite arrastrar (drag-and-drop) cualquier item del index',
+    (tester) async {
+      tester.view.physicalSize = const Size(1000, 700);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      var items = const <DeployTicketOrderItem>[
+        DeployTicketOrderItem(categoria: 'PROC', nombre: 'PR_UNO', nuOrden: 1),
+        DeployTicketOrderItem(categoria: 'PROC', nombre: 'PR_DOS', nuOrden: 2),
+        DeployTicketOrderItem(
+          categoria: 'SQL',
+          nombre: 'script_1.sql',
+          nuOrden: 3,
+        ),
+        DeployTicketOrderItem(
+          categoria: 'RSQL',
+          nombre: 'script_2.yaml',
+          nuOrden: 4,
+        ),
+        DeployTicketOrderItem(
+          categoria: 'RSQL',
+          nombre: 'script_3',
+          nuOrden: 5,
+        ),
+        DeployTicketOrderItem(categoria: 'RN', nombre: 'RN_4', nuOrden: 6),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setModalState) => DeployTicketOrderTab(
+                items: items,
+                isDark: true,
+                onChanged: (next) {
+                  setModalState(() => items = next);
+                },
+                onResetDefaultOrder: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Debe mostrar los nombres y la insignia de orden interno para los RSQL (.yaml)
+      expect(find.text('PR_UNO'), findsOneWidget);
+      expect(find.text('script_2.yaml'), findsOneWidget);
+      expect(find.text('script_3.yaml'), findsOneWidget);
+      expect(find.text('.yaml cambia orden internamente'), findsNWidgets(2));
+
+      // Arrastrar directamente desde el cuerpo/texto "RN_4" hacia arriba (encima de PR_UNO)
+      final rnCenter = tester.getCenter(find.text('RN_4'));
+      final prUnoCenter = tester.getCenter(find.text('PR_UNO'));
+      final totalDelta = Offset(0, prUnoCenter.dy - rnCenter.dy - 24);
+      await tester.timedDragFrom(
+        rnCenter,
+        totalDelta,
+        const Duration(milliseconds: 400),
+      );
+      await tester.pumpAndSettle();
+
+      expect(items.first.nombre, 'RN_4');
+      expect(items.first.nuOrden, 1);
+      expect(items[1].nombre, 'PR_UNO');
+      expect(items[1].nuOrden, 2);
+    },
+  );
+
+  testWidgets(
+    'DeployTicketEditorDialog pestaña Orden muestra todos los artefactos de un ticket existente',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      const existingTicket = DeployTicket(
+        id: 't-existing-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Matriz',
+        numeroSolicitud: '1501',
+        reglasNegocio: [
+          'VALIDACIONES_PRODUCTO_CANCER',
+          'VALIDACIONES_PRODUCTO_ULGA',
+          'VALIDACIONES_PRODUCTO_AP',
+        ],
+        procedimientos: ['PRO_VALIDA_CLIENTE_DUPLICADO'],
+        reverseSql: [DeployTicketScript(nombre: 'config')],
+      );
+
+      NoteService.setHttpClientForTesting(
+        MockClient((_) async {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {'items': []},
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: DeployTicketEditorDialog(
+              initialTicket: existingTicket,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Orden (5)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Orden (5)'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DeployTicketOrderTab), findsOneWidget);
+      expect(find.text('VALIDACIONES_PRODUCTO_CANCER'), findsOneWidget);
+      expect(find.text('VALIDACIONES_PRODUCTO_ULGA'), findsOneWidget);
+      expect(find.text('VALIDACIONES_PRODUCTO_AP'), findsOneWidget);
+      expect(find.text('PRO_VALIDA_CLIENTE_DUPLICADO'), findsOneWidget);
+      expect(find.text('config.yaml'), findsOneWidget);
+
+      // Abrir visualización previa en vivo dentro de la pestaña Orden
+      await tester.tap(find.text('Vista previa'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Vista previa en tiempo real'), findsOneWidget);
+      expect(find.text('Excel (.xlsx)'), findsOneWidget);
+      expect(find.text('NU_ORDEN'), findsOneWidget);
+
+      // Verificar scroll horizontal con arrastre de ratón en la tabla de Vista Previa (.xlsx)
+      await tester.drag(
+        find.byType(DataTable),
+        const Offset(-250, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+
+      final horizScrollables = tester
+          .widgetList<Scrollable>(find.byType(Scrollable))
+          .where((s) => s.axisDirection == AxisDirection.right)
+          .toList();
+      final scrolledHoriz = horizScrollables.any((s) {
+        final state = tester.state<ScrollableState>(find.byWidget(s));
+        return state.position.pixels > 0;
+      });
+      expect(scrolledHoriz, isTrue);
+
+      await tester.tap(find.text('Auditoría (SQL)'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('INSERT INTO PASEAMBIENTESCRIPT('),
+        findsOneWidget,
+      );
+      expect(find.textContaining('\nValues('), findsOneWidget);
+
+      await tester.tap(find.text('index.txt (ORDEN)'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining(
+          'ORDEN:RN|VALIDACIONES_PRODUCTO_CANCER,RN|VALIDACIONES_PRODUCTO_ULGA',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'DeployTicketOrderTab muestra indicador split_file, rango NU_ORDEN y expande P2/P3 en Vista previa',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      const yamlConSplit = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_UNO
+    - dml: insert
+      name: TABLA_DOS
+      split_file: true
+    - dml: update
+      name: TABLA_TRES
+      split_file: true
+''';
+
+      const ticket = DeployTicket(
+        id: 't-split-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Matriz',
+        numeroSolicitud: '1600',
+        usuarioCrea: 'eoliva',
+        reverseSql: [
+          DeployTicketScript(nombre: 'datos.yaml', contenido: yamlConSplit),
+        ],
+        procedimientos: ['PR_DESPUES'],
+      );
+
+      final items = ticket.resolvedExecutionOrder();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(12),
+              child: DeployTicketOrderTab(
+                items: items,
+                isDark: false,
+                ticket: ticket,
+                onChanged: (_) {},
+                onResetDefaultOrder: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // La fila RSQL mantiene movimiento como bloque pero muestra rango #1–#3 y badge split_file
+      expect(find.text('#1–#3'), findsOneWidget);
+      expect(find.text('split_file: 2 · 3 archivos SQL'), findsOneWidget);
+      // El procedimiento posterior desplaza su NU_ORDEN a #4
+      expect(find.text('#4'), findsOneWidget);
+      expect(find.text('Vista previa (4 SQL)'), findsOneWidget);
+
+      await tester.tap(find.text('Vista previa (4 SQL)'));
+      await tester.pumpAndSettle();
+
+      // En Vista previa Excel se muestran los 3 archivos independientes + PR_DESPUES
+      expect(find.textContaining('datosReverse'), findsNWidgets(3));
+      expect(find.textContaining('P2-'), findsOneWidget);
+      expect(find.textContaining('P3-'), findsOneWidget);
+      expect(find.text('SIR.PR_DESPUES.sql'), findsOneWidget);
+
+      // En Auditoría (SQL) aparecen los 4 INSERT con NU_ORDEN 1..4
+      await tester.tap(find.text('Auditoría (SQL)'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('P2-'), findsOneWidget);
+      expect(find.textContaining('P3-'), findsOneWidget);
+
+      // En index.txt (ORDEN) el .yaml sigue siendo un único ítem en ORDEN:
+      await tester.tap(find.text('index.txt (ORDEN)'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('ORDEN:RSQL|datos.yaml,PROC|PR_DESPUES'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'CreateHotfixBranchDialog usa ruta Git global en lugar de carpeta de archivos del ticket y permite abrir autenticación Git',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const ticketWithFilesFolder = DeployTicket(
+        id: 't-hotfix-path-1',
+        numeroSolicitud: '55100',
+        tipoSolicitud: 'Hotfix',
+        rutaDirectorioLocal: r'C:\ArchivosTicket\Pase_55100',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: CreateHotfixBranchDialog(ticket: ticketWithFilesFolder),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Debe precargar el clon Git global y NO la carpeta de archivos del ticket
+      expect(find.text(r'C:\GitClones\SirwebRepo'), findsOneWidget);
+      expect(find.text(r'C:\ArchivosTicket\Pase_55100'), findsNothing);
+
+      // Abrir el modal de recuperación/autenticación Git desde el encabezado
+      await tester.tap(
+        find.byTooltip('Autenticar Git (PAT / Sistema GCM / SSH)'),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(GitAuthRecoveryDialog), findsOneWidget);
+      expect(
+        find.text('Autenticación de Repositorio Git Requerida'),
+        findsOneWidget,
+      );
+      expect(find.text('Token PAT'), findsOneWidget);
+      expect(find.text('Sistema / Navegador'), findsOneWidget);
+      expect(find.text('SSH Local'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'CreateHotfixBranchDialog muestra botón Publicar / Push Scripts al lado de Listo y transiciona en la misma ventana',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const completedTicket = DeployTicket(
+        id: 't-hotfix-pub-1',
+        numeroSolicitud: '55101',
+        tipoSolicitud: 'Hotfix',
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        reglasNegocio: ['RN_TEST_01'],
+      );
+
+      DeployTicket? closedResult;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: CreateHotfixBranchDialog(
+              ticket: completedTicket,
+              initiallyCompleted: true,
+              onClose: ([res]) => closedResult = res,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Deben mostrarse ambos botones en el footer al completar la creación y el icono de mundo en el header
+      expect(find.text('Listo'), findsOneWidget);
+      expect(find.text('Publicar / Push Scripts'), findsOneWidget);
+      expect(
+        find.byTooltip('Abrir repositorio remoto en el navegador'),
+        findsOneWidget,
+      );
+
+      // Al pulsar "Publicar / Push Scripts", debe cambiar en la misma ventana a PushHotfixDialog
+      await tester.tap(find.text('Publicar / Push Scripts'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PushHotfixDialog), findsOneWidget);
+      expect(find.text('Generar Scripts y Realizar Push'), findsOneWidget);
+      expect(find.text('RN_TEST_01'), findsOneWidget);
+      // Icono de mundo en el header e inline al lado de Autenticar
+      expect(
+        find.byTooltip('Abrir repositorio remoto en el navegador'),
+        findsOneWidget,
+      );
+      expect(
+        find.byTooltip('Ir al repositorio remoto en el navegador'),
+        findsOneWidget,
+      );
+
+      // Si cancela en la vista de Push, debe conservar y retornar el ticket creado previamente
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+
+      expect(closedResult, isNotNull);
+      expect(closedResult!.id, equals('t-hotfix-pub-1'));
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog permite abrir la raíz del repositorio Git desde barra superior, fila y panel de resumen',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final launchedUrls = <String>[];
+      const urlChannel = MethodChannel('plugins.flutter.io/url_launcher');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        urlChannel,
+        (call) async {
+          if (call.method == 'launch' || call.method == 'launchUrl') {
+            final args = call.arguments as Map<dynamic, dynamic>;
+            launchedUrls.add(args['url'] as String);
+            return true;
+          }
+          if (call.method == 'canLaunch') {
+            return true;
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          urlChannel,
+          null,
+        );
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'git@ssh.dev.azure.com:v3/org/proj/global-repo',
+        rutaDirectorioLocal: r'C:\GitClones\GlobalRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      final mockClient = MockClient((request) async {
+        if (request.method == 'GET') {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'items': [
+                  {
+                    'id': 't-repo-btn-1',
+                    'version': 1,
+                    'autoriza': 'ARTORRES',
+                    'tipoSolicitud': 'Hotfix',
+                    'numeroSolicitud': 'SR-77001',
+                    'usuarioCrea': 'EOLIVA',
+                    'rutaRepositorio':
+                        'https://user@dev.azure.com/org/proj/_git/ticket-repo',
+                  },
+                ],
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+      DeployTicketService.setHttpClientForTesting(mockClient);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Botón global en barra superior abre la raíz del repositorio global normalizado
+      final topBarRepoBtn = find.byTooltip('Ir al repositorio Git remoto');
+      expect(topBarRepoBtn, findsOneWidget);
+      await tester.tap(topBarRepoBtn);
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        contains('https://dev.azure.com/org/proj/_git/global-repo'),
+      );
+
+      // 2) Botón en la fila del ticket abre la raíz del repositorio específico del ticket (sin rama)
+      launchedUrls.clear();
+      final rowRepoBtn = find.byTooltip('Ir al repositorio Git');
+      expect(rowRepoBtn, findsOneWidget);
+      await tester.tap(rowRepoBtn);
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
+      );
+
+      // 3) Seleccionar ticket para ver el panel de detalle (Resumen) y probar sus botones
+      await tester.tap(find.textContaining('Autoriza: ARTORRES'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+
+      launchedUrls.clear();
+      final detailRowRepoBtn = find.byTooltip(
+        'Ir al repositorio en el navegador',
+      );
+      expect(detailRowRepoBtn, findsOneWidget);
+      await tester.tap(detailRowRepoBtn);
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
+      );
+
+      launchedUrls.clear();
+      final actionWrapRepoBtn = find.text('Ir al Repositorio');
+      expect(actionWrapRepoBtn, findsOneWidget);
+      await tester.drag(
+        find.byType(ListView).last,
+        const Offset(0, -300),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(actionWrapRepoBtn);
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
+      );
+
+      // 4) Cambiar a vista Tarjetas (Cuadrícula) y probar botón y menú contextual
+      await tester.tap(find.byTooltip('Vista Tarjetas'));
+      await tester.pumpAndSettle();
+
+      launchedUrls.clear();
+      final gridRepoBtn = find.byTooltip('Ir al repositorio Git');
+      expect(gridRepoBtn, findsOneWidget);
+      await tester.tap(gridRepoBtn);
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
+      );
+
+      launchedUrls.clear();
+      await tester.tap(find.byTooltip('Acciones de Git y Pase'));
+      await tester.pumpAndSettle();
+      final menuRepoItem = find.text('Ir al repositorio Git');
+      expect(menuRepoItem, findsOneWidget);
+      await tester.tap(menuRepoItem);
+      await tester.pumpAndSettle();
+      expect(
+        launchedUrls,
+        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
   );
 }

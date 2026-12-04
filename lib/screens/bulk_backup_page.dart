@@ -371,6 +371,7 @@ class _BulkBackupPageState extends State<BulkBackupPage>
             item.procedimiento!,
             _ambiente,
             procedimientosProvider.cdUsuario,
+            mode: _config.dynamicScriptMode,
           );
         } else {
           final source = item.type == 'TABLE'
@@ -523,64 +524,68 @@ class _BulkBackupPageState extends State<BulkBackupPage>
                 'Especificación / DDL',
                 next.includeSpec,
                 (value) => setDialogState(
-                  () => next = BulkBackupConfig(
-                    includeSpec: value,
-                    includeBody: next.includeBody,
-                    includeTableComments: next.includeTableComments,
-                    includeGrants: next.includeGrants,
-                    includeSynonyms: next.includeSynonyms,
-                  ),
+                  () => next = next.copyWith(includeSpec: value),
                 ),
               ),
               _check(
                 'Cuerpo de package/type',
                 next.includeBody,
                 (value) => setDialogState(
-                  () => next = BulkBackupConfig(
-                    includeSpec: next.includeSpec,
-                    includeBody: value,
-                    includeTableComments: next.includeTableComments,
-                    includeGrants: next.includeGrants,
-                    includeSynonyms: next.includeSynonyms,
-                  ),
+                  () => next = next.copyWith(includeBody: value),
                 ),
               ),
               _check(
                 'Comentarios de tabla',
                 next.includeTableComments,
                 (value) => setDialogState(
-                  () => next = BulkBackupConfig(
-                    includeSpec: next.includeSpec,
-                    includeBody: next.includeBody,
-                    includeTableComments: value,
-                    includeGrants: next.includeGrants,
-                    includeSynonyms: next.includeSynonyms,
-                  ),
+                  () => next = next.copyWith(includeTableComments: value),
                 ),
               ),
               _check(
                 'Grants',
                 next.includeGrants,
                 (value) => setDialogState(
-                  () => next = BulkBackupConfig(
-                    includeSpec: next.includeSpec,
-                    includeBody: next.includeBody,
-                    includeTableComments: next.includeTableComments,
-                    includeGrants: value,
-                    includeSynonyms: next.includeSynonyms,
-                  ),
+                  () => next = next.copyWith(includeGrants: value),
                 ),
               ),
               _check(
                 'Sinónimos públicos',
                 next.includeSynonyms,
                 (value) => setDialogState(
-                  () => next = BulkBackupConfig(
-                    includeSpec: next.includeSpec,
-                    includeBody: next.includeBody,
-                    includeTableComments: next.includeTableComments,
-                    includeGrants: next.includeGrants,
-                    includeSynonyms: value,
+                  () => next = next.copyWith(includeSynonyms: value),
+                ),
+              ),
+              const Divider(height: 20),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Reglas de negocio (tipo de script)',
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<DynamicScriptMode>(
+                  segments: const [
+                    ButtonSegment(
+                      value: DynamicScriptMode.merge,
+                      label: Text('MERGE'),
+                    ),
+                    ButtonSegment(
+                      value: DynamicScriptMode.insert,
+                      label: Text('INSERT'),
+                    ),
+                    ButtonSegment(
+                      value: DynamicScriptMode.update,
+                      label: Text('UPDATE'),
+                    ),
+                  ],
+                  selected: {next.dynamicScriptMode},
+                  onSelectionChanged: (selection) => setDialogState(
+                    () => next = next.copyWith(
+                      dynamicScriptMode: selection.first,
+                    ),
                   ),
                 ),
               ),
@@ -1129,7 +1134,8 @@ class _BulkBackupPageState extends State<BulkBackupPage>
     if (_config.includeTableComments) enabled.add('comentarios');
     if (_config.includeGrants) enabled.add('grants');
     if (_config.includeSynonyms) enabled.add('sinónimos');
-    return enabled.isEmpty ? 'sin componentes' : enabled.join(', ');
+    enabled.add('RN: ${_config.dynamicScriptMode.label}');
+    return enabled.join(', ');
   }
 
   Widget _buildCatalog(BuildContext context) {
