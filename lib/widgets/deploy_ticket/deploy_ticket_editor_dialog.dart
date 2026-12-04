@@ -1411,8 +1411,10 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               child: TextFormField(
                 controller: _rutaDirectorioLocalCtrl,
                 decoration: InputDecoration(
-                  labelText: 'Directorio Raíz de Archivos / Exportación (Opcional)',
-                  hintText: 'Carpeta de archivos del ticket (independiente del clon Git)',
+                  labelText:
+                      'Directorio Raíz de Archivos / Exportación (Opcional)',
+                  hintText:
+                      'Carpeta de archivos del ticket (independiente del clon Git)',
                   prefixIcon: const Icon(Icons.folder_outlined, size: 18),
                   filled: true,
                   fillColor: inputBg,

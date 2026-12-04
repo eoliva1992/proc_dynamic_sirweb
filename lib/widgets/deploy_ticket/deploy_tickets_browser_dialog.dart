@@ -2404,8 +2404,9 @@ class _DeployTicketsBrowserDialogState
                             DeployTicketCardMenu(
                               ticket: ticket,
                               canPush: _canPushTicket(ticket),
-                              hasRepository:
-                                  _resolveRemoteRepoUrl(ticket).isNotEmpty,
+                              hasRepository: _resolveRemoteRepoUrl(
+                                ticket,
+                              ).isNotEmpty,
                               onCreateHotfix: () => _createHotfixBranch(ticket),
                               onPushHotfix: () => _pushHotfix(ticket),
                               onOpenRepository: () =>

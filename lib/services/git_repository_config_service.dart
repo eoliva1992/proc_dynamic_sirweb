@@ -278,8 +278,8 @@ class GitRepositoryConfigService {
     String personalAccessToken = '',
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final effectiveUsername =
-        (gitUsername ?? _cachedConfig?.gitUsername ?? '').trim();
+    final effectiveUsername = (gitUsername ?? _cachedConfig?.gitUsername ?? '')
+        .trim();
     await prefs.setString(_prefKeyRepoPath, rutaRepositorio.trim());
     await prefs.setString(_prefKeyLocalPath, rutaDirectorioLocal.trim());
     await prefs.setString(_prefKeyAuthType, authType.name);
@@ -303,7 +303,8 @@ class GitRepositoryConfigService {
     String? rutaRepositorio,
   }) async {
     final current = await getConfig();
-    final nextRemote = (rutaRepositorio != null && rutaRepositorio.trim().isNotEmpty)
+    final nextRemote =
+        (rutaRepositorio != null && rutaRepositorio.trim().isNotEmpty)
         ? rutaRepositorio.trim()
         : current.rutaRepositorio;
     await saveConfig(
