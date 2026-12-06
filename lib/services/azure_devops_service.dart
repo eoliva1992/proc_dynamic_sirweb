@@ -1,0 +1,726 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+
+import '../models/azure_devops_models.dart';
+import 'azure_devops_auth_service.dart';
+import 'server_config_service.dart';
+import 'sirweb_service.dart';
+
+/// Cliente REST para la integración de Azure DevOps vía MCPSirweb.
+///
+/// Todos los endpoints retornan el contrato universal `ToolResult`:
+/// `{ "success": true, "message": "...", "data": { ... } }`
+/// o `{ "success": false, "error": "..." }`.
+class AzureDevOpsService {
+  AzureDevOpsService._();
+
+  static final AzureDevOpsService instance = AzureDevOpsService._();
+
+  static const String apiBasePath = '/tools/azure-devops';
+
+  static final http.Client _defaultClient = http.Client();
+  static http.Client? _overrideClient;
+  static http.Client get _client => _overrideClient ?? _defaultClient;
+
+  /// Permite inyectar un cliente HTTP en pruebas unitarias.
+  static void setHttpClientForTesting(http.Client? client) {
+    _overrideClient = client;
+  }
+
+  static Future<String> getBaseUrl() async {
+    final base = await ServerConfigService().getBaseUrl();
+    final trimmed = base.endsWith('/')
+        ? base.substring(0, base.length - 1)
+        : base;
+    return '$trimmed$apiBasePath';
+  }
+
+  /// Usuario actual normalizado en minúsculas sin dominio (ej. `eoliva`).
+  static String resolveUsuarioEjecuta([String? explicitUser]) {
+    if (explicitUser != null && explicitUser.trim().isNotEmpty) {
+      return AzureDevOpsAuthService.normalizeUser(explicitUser);
+    }
+    return AzureDevOpsAuthService.resolveCurrentUser();
+  }
+
+  Future<Map<String, String>> _buildHeaders({
+    bool includeJsonContentType = false,
+    AzureDevOpsCredentials? overrideCredentials,
+  }) async {
+    final authHeaders = await AzureDevOpsAuthService.instance.buildAuthHeaders(
+      overrideCredentials: overrideCredentials,
+    );
+    return <String, String>{
+      'Accept': 'application/json',
+      if (includeJsonContentType) 'Content-Type': 'application/json',
+      ...authHeaders,
+    };
+  }
+
+  dynamic _parseToolResult(
+    http.Response response, {
+    required bool markAuthOnFailure,
+  }) {
+    Map<String, dynamic>? decoded;
+    try {
+      final raw = jsonDecode(response.body);
+      if (raw is Map<String, dynamic>) {
+        decoded = raw;
+      } else if (raw is Map) {
+        decoded = Map<String, dynamic>.from(raw);
+      }
+    } catch (_) {
+      decoded = null;
+    }
+
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      final msg =
+          decoded?['error']?.toString() ??
+          decoded?['message']?.toString() ??
+          'Credencial de Azure DevOps rechazada (${response.statusCode}).';
+      if (markAuthOnFailure) {
+        AzureDevOpsAuthService.instance.markAuthExpired(msg);
+      }
+      throw AzureDevOpsApiException(
+        msg,
+        isAuthError: true,
+        statusCode: response.statusCode,
+      );
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final msg =
+          decoded?['error']?.toString() ??
+          decoded?['message']?.toString() ??
+          'Error HTTP ${response.statusCode}: ${response.body}';
+      final isAuth = AzureDevOpsApiException.looksLikeAuthError(msg);
+      final isRev = AzureDevOpsApiException.looksLikeRevisionConflict(msg);
+      if (isAuth && markAuthOnFailure) {
+        AzureDevOpsAuthService.instance.markAuthExpired(msg);
+      }
+      throw AzureDevOpsApiException(
+        msg,
+        isAuthError: isAuth,
+        isRevisionConflict: isRev,
+        statusCode: response.statusCode,
+      );
+    }
+
+    if (decoded == null) {
+      throw AzureDevOpsApiException(
+        'Respuesta inválida del servidor Azure DevOps.',
+        statusCode: response.statusCode,
+      );
+    }
+
+    final success = decoded['success'];
+    if (success == false || decoded['error'] != null) {
+      final errMsg =
+          decoded['error']?.toString() ??
+          decoded['message']?.toString() ??
+          'Operación de Azure DevOps rechazada.';
+      final isAuth = AzureDevOpsApiException.looksLikeAuthError(errMsg);
+      final isRev = AzureDevOpsApiException.looksLikeRevisionConflict(errMsg);
+      if (isAuth && markAuthOnFailure) {
+        AzureDevOpsAuthService.instance.markAuthExpired(errMsg);
+      }
+      throw AzureDevOpsApiException(
+        errMsg,
+        isAuthError: isAuth,
+        isRevisionConflict: isRev,
+        statusCode: response.statusCode,
+      );
+    }
+
+    return decoded['data'];
+  }
+
+  // ── 3.1. Verificar conexión / identidad ──────────────────────────────────
+
+  /// `GET /tools/azure-devops/auth-status`
+  ///
+  /// Si se pasa [overrideCredentials], valida esas credenciales sin alterar el
+  /// estado persistido hasta que el usuario confirme guardarlas.
+  Future<AzureDevOpsAuthContext> getAuthStatus({
+    AzureDevOpsCredentials? overrideCredentials,
+    bool updateSharedState = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/auth-status');
+      final headers = await _buildHeaders(
+        overrideCredentials: overrideCredentials,
+      );
+
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(
+        response,
+        markAuthOnFailure: updateSharedState && overrideCredentials == null,
+      );
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      final ctx = AzureDevOpsAuthContext.fromJson(map);
+      if (updateSharedState && overrideCredentials == null) {
+        AzureDevOpsAuthService.instance.setAuthenticatedContext(ctx);
+      }
+      return ctx;
+    }, contexto: 'verificar conexión Azure DevOps');
+  }
+
+  // ── 3.2. Pases registrados consolidados ──────────────────────────────────
+
+  /// `GET /tools/azure-devops/pases-registrados`
+  Future<PasesConsolidadosResult> getPasesRegistrados({
+    String? tipoSolicitud,
+    String? databaseDestino,
+    String? notificarUsuario,
+    String? estados,
+    String? excluirEstados,
+    String? workItemTypes,
+    String? fechaDesde,
+    String? fechaHasta,
+    int top = 50,
+    int pagina = 1,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{
+        'top': top.toString(),
+        'pagina': pagina.toString(),
+      };
+      if (tipoSolicitud != null && tipoSolicitud.trim().isNotEmpty) {
+        params['tipoSolicitud'] = tipoSolicitud.trim();
+      }
+      if (databaseDestino != null && databaseDestino.trim().isNotEmpty) {
+        params['databaseDestino'] = databaseDestino.trim();
+      }
+      if (notificarUsuario != null && notificarUsuario.trim().isNotEmpty) {
+        params['notificarUsuario'] = AzureDevOpsAuthService.normalizeUser(
+          notificarUsuario,
+        );
+      }
+      if (estados != null && estados.trim().isNotEmpty) {
+        params['estados'] = estados.trim();
+      }
+      if (excluirEstados != null && excluirEstados.trim().isNotEmpty) {
+        params['excluirEstados'] = excluirEstados.trim();
+      }
+      if (workItemTypes != null && workItemTypes.trim().isNotEmpty) {
+        params['workItemTypes'] = workItemTypes.trim();
+      }
+      if (fechaDesde != null && fechaDesde.trim().isNotEmpty) {
+        params['fechaDesde'] = fechaDesde.trim();
+      }
+      if (fechaHasta != null && fechaHasta.trim().isNotEmpty) {
+        params['fechaHasta'] = fechaHasta.trim();
+      }
+
+      final uri = Uri.parse(
+        '$base/pases-registrados',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return PasesConsolidadosResult.fromJson(
+        map,
+        fallbackPage: pagina,
+        fallbackTop: top,
+      );
+    }, contexto: 'consultar pases registrados consolidados');
+  }
+
+  // ── 3.3. Detalle completo de un Work Item ────────────────────────────────
+
+  /// `GET /tools/azure-devops/workitems/{workItemId}?incluirComentarios=true`
+  Future<AzureDevOpsWorkItemDetail> getWorkItemDetail(
+    int workItemId, {
+    bool incluirComentarios = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems/$workItemId').replace(
+        queryParameters: {'incluirComentarios': incluirComentarios.toString()},
+      );
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsWorkItemDetail.fromJson(map);
+    }, contexto: 'obtener detalle Work Item #$workItemId');
+  }
+
+  // ── 3.4. Listar Work Items candidatos a pase (WIQL) ──────────────────────
+
+  /// `GET /tools/azure-devops/workitems-pase`
+  Future<List<AzureDevOpsWorkItemSummary>> getWorkItemsPase({
+    String? estados,
+    String? workItemTypes,
+    String? tag,
+    String? iterationPath,
+    String? areaPath,
+    int top = 50,
+    String? notificarUsuario,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{'top': top.toString()};
+      if (estados != null && estados.trim().isNotEmpty) {
+        params['estados'] = estados.trim();
+      }
+      if (workItemTypes != null && workItemTypes.trim().isNotEmpty) {
+        params['workItemTypes'] = workItemTypes.trim();
+      }
+      if (tag != null && tag.trim().isNotEmpty) {
+        params['tag'] = tag.trim();
+      }
+      if (iterationPath != null && iterationPath.trim().isNotEmpty) {
+        params['iterationPath'] = iterationPath.trim();
+      }
+      if (areaPath != null && areaPath.trim().isNotEmpty) {
+        params['areaPath'] = areaPath.trim();
+      }
+      if (notificarUsuario != null && notificarUsuario.trim().isNotEmpty) {
+        params['notificarUsuario'] = AzureDevOpsAuthService.normalizeUser(
+          notificarUsuario,
+        );
+      }
+
+      final uri = Uri.parse(
+        '$base/workitems-pase',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      if (data is List) {
+        return data
+            .whereType<Map>()
+            .map(
+              (e) => AzureDevOpsWorkItemSummary.fromJson(
+                Map<String, dynamic>.from(e),
+              ),
+            )
+            .toList();
+      }
+      return const [];
+    }, contexto: 'consultar work items candidatos a pase');
+  }
+
+  // ── 3.5. Consultar Builds / Pipelines y Classic Releases (solo lectura) ──
+
+  /// `GET /tools/azure-devops/pipelines-pase`
+  Future<AzureDevOpsPipelinesPaseResult> getPipelinesPase({
+    int? workItemId,
+    String? branch,
+    int top = 20,
+    bool incluirReleases = true,
+    String? notificarUsuario,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{
+        'top': top.toString(),
+        'incluirReleases': incluirReleases.toString(),
+      };
+      if (workItemId != null) {
+        params['workItemId'] = workItemId.toString();
+      }
+      if (branch != null && branch.trim().isNotEmpty) {
+        params['branch'] = branch.trim();
+      }
+      if (notificarUsuario != null && notificarUsuario.trim().isNotEmpty) {
+        params['notificarUsuario'] = AzureDevOpsAuthService.normalizeUser(
+          notificarUsuario,
+        );
+      }
+
+      final uri = Uri.parse(
+        '$base/pipelines-pase',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsPipelinesPaseResult.fromJson(map);
+    }, contexto: 'consultar builds y releases de pase');
+  }
+
+  // ── 3.6. Sincronizar una ficha local con DevOps ──────────────────────────
+
+  /// `POST /tools/azure-devops/tickets/{ticketId}/sincronizar?notificarInvolucrados=false`
+  Future<TicketPaseConsolidado> sincronizarTicket(
+    String ticketId, {
+    bool notificarInvolucrados = false,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/tickets/$ticketId/sincronizar').replace(
+        queryParameters: {
+          'notificarInvolucrados': notificarInvolucrados.toString(),
+        },
+      );
+      final headers = await _buildHeaders(includeJsonContentType: true);
+      final response = await _client.post(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return TicketPaseConsolidado.fromJson(map);
+    }, contexto: 'sincronizar ticket $ticketId con DevOps');
+  }
+
+  // ── 3.7. Cambiar estado de un Work Item ──────────────────────────────────
+
+  /// `POST /tools/azure-devops/workitems/{workItemId}/estado`
+  /// o alternativa por `ticketDespliegueId`: `POST /tools/azure-devops/workitems/estado`
+  Future<AzureDevOpsWorkItemSummary> cambiarEstado({
+    int? workItemId,
+    String? ticketDespliegueId,
+    required String nuevoEstado,
+    String? usuarioEjecuta,
+    String? motivo,
+    String? comentario,
+    int? expectedRev,
+    bool notificarInvolucrados = true,
+  }) async {
+    if (workItemId == null &&
+        (ticketDespliegueId == null || ticketDespliegueId.trim().isEmpty)) {
+      throw ArgumentError(
+        'Debe especificar workItemId o ticketDespliegueId para cambiar estado.',
+      );
+    }
+
+    return SirwebService.guardRequest(
+      () async {
+        final base = await getBaseUrl();
+        final uri = workItemId != null
+            ? Uri.parse('$base/workitems/$workItemId/estado')
+            : Uri.parse('$base/workitems/estado');
+
+        final body = <String, dynamic>{
+          'nuevoEstado': nuevoEstado.trim(),
+          'usuarioEjecuta': resolveUsuarioEjecuta(usuarioEjecuta),
+          'ticketDespliegueId':
+              (ticketDespliegueId != null &&
+                  ticketDespliegueId.trim().isNotEmpty)
+              ? ticketDespliegueId.trim()
+              : null,
+          'motivo': (motivo != null && motivo.trim().isNotEmpty)
+              ? motivo.trim()
+              : null,
+          'comentario': (comentario != null && comentario.trim().isNotEmpty)
+              ? comentario.trim()
+              : null,
+          'expectedRev': expectedRev,
+          'notificarInvolucrados': notificarInvolucrados,
+        };
+
+        final headers = await _buildHeaders(includeJsonContentType: true);
+        final response = await _client.post(
+          uri,
+          headers: headers,
+          body: jsonEncode(body),
+        );
+        final data = _parseToolResult(response, markAuthOnFailure: true);
+
+        final map = data is Map
+            ? Map<String, dynamic>.from(data)
+            : <String, dynamic>{};
+        return AzureDevOpsWorkItemSummary.fromJson(map);
+      },
+      contexto: 'cambiar estado Work Item ${workItemId ?? ticketDespliegueId}',
+    );
+  }
+
+  // ── 3.8. Agregar comentario a un Work Item ───────────────────────────────
+
+  /// `POST /tools/azure-devops/workitems/{workItemId}/comentarios`
+  Future<AzureDevOpsComment> agregarComentario(
+    int workItemId, {
+    required String comentario,
+    String? usuarioEjecuta,
+    String? ticketDespliegueId,
+    bool notificarInvolucrados = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems/$workItemId/comentarios');
+
+      final body = <String, dynamic>{
+        'comentario': comentario.trim(),
+        'usuarioEjecuta': resolveUsuarioEjecuta(usuarioEjecuta),
+        'ticketDespliegueId':
+            (ticketDespliegueId != null && ticketDespliegueId.trim().isNotEmpty)
+            ? ticketDespliegueId.trim()
+            : null,
+        'notificarInvolucrados': notificarInvolucrados,
+      };
+
+      final headers = await _buildHeaders(includeJsonContentType: true);
+      final response = await _client.post(
+        uri,
+        headers: headers,
+        body: jsonEncode(body),
+      );
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsComment.fromJson(map);
+    }, contexto: 'agregar comentario Work Item #$workItemId');
+  }
+
+  // ── 3.9. Actualizar campos, reasignar o gestionar tags (PATCH) ───────────
+
+  /// `PATCH /tools/azure-devops/workitems/{workItemId}`
+  ///
+  /// Solo envía los campos que cambian.
+  /// Para desasignar explícitamente, pasar `clearAsignadoA: true` (envía `"asignadoA": ""`).
+  Future<AzureDevOpsWorkItemSummary> actualizarWorkItem(
+    int workItemId, {
+    String? usuarioEjecuta,
+    String? ticketDespliegueId,
+    String? asignadoA,
+    bool clearAsignadoA = false,
+    String? agregarTags,
+    String? quitarTags,
+    String? iterationPath,
+    String? areaPath,
+    int? prioridad,
+    Map<String, dynamic>? camposAdicionalesJson,
+    String? comentario,
+    int? expectedRev,
+    bool notificarInvolucrados = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems/$workItemId');
+
+      final body = <String, dynamic>{
+        'usuarioEjecuta': resolveUsuarioEjecuta(usuarioEjecuta),
+        'notificarInvolucrados': notificarInvolucrados,
+      };
+
+      if (ticketDespliegueId != null && ticketDespliegueId.trim().isNotEmpty) {
+        body['ticketDespliegueId'] = ticketDespliegueId.trim();
+      }
+      if (clearAsignadoA) {
+        body['asignadoA'] = '';
+      } else if (asignadoA != null && asignadoA.trim().isNotEmpty) {
+        body['asignadoA'] = asignadoA.trim();
+      }
+      if (agregarTags != null && agregarTags.trim().isNotEmpty) {
+        body['agregarTags'] = agregarTags.trim();
+      }
+      if (quitarTags != null && quitarTags.trim().isNotEmpty) {
+        body['quitarTags'] = quitarTags.trim();
+      }
+      if (iterationPath != null && iterationPath.trim().isNotEmpty) {
+        body['iterationPath'] = iterationPath.trim();
+      }
+      if (areaPath != null && areaPath.trim().isNotEmpty) {
+        body['areaPath'] = areaPath.trim();
+      }
+      if (prioridad != null) {
+        body['prioridad'] = prioridad;
+      }
+      if (camposAdicionalesJson != null && camposAdicionalesJson.isNotEmpty) {
+        body['camposAdicionalesJson'] = camposAdicionalesJson;
+      }
+      if (comentario != null && comentario.trim().isNotEmpty) {
+        body['comentario'] = comentario.trim();
+      }
+      if (expectedRev != null) {
+        body['expectedRev'] = expectedRev;
+      }
+
+      final headers = await _buildHeaders(includeJsonContentType: true);
+      final response = await _client.patch(
+        uri,
+        headers: headers,
+        body: jsonEncode(body),
+      );
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsWorkItemSummary.fromJson(map);
+    }, contexto: 'actualizar Work Item #$workItemId');
+  }
+
+  // ── 3.10. Metadatos del tipo de Work Item (estados y campos válidos) ─────
+
+  /// `GET /tools/azure-devops/workitems/{workItemId}/metadata`
+  Future<AzureDevOpsWorkItemTypeMetadata> getWorkItemMetadata(
+    int workItemId,
+  ) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems/$workItemId/metadata');
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsWorkItemTypeMetadata.fromJson(map);
+    }, contexto: 'obtener metadatos Work Item #$workItemId');
+  }
+
+  // ── 3.11. Adjuntar archivo a un Work Item ────────────────────────────────
+
+  /// `POST /tools/azure-devops/workitems/{workItemId}/adjuntos`
+  Future<AzureDevOpsAttachmentSummary> uploadAttachment(
+    int workItemId, {
+    required String fileName,
+    required Uint8List bytes,
+    String? usuarioEjecuta,
+    String? comentario,
+    int? expectedRev,
+    bool notificarInvolucrados = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems/$workItemId/adjuntos');
+      final headers = await _buildHeaders();
+
+      final request = http.MultipartRequest('POST', uri);
+      request.headers.addAll(headers);
+      request.fields['usuarioEjecuta'] = resolveUsuarioEjecuta(usuarioEjecuta);
+      request.fields['fileName'] = fileName;
+      request.fields['notificarInvolucrados'] = notificarInvolucrados
+          .toString();
+      if (comentario != null && comentario.trim().isNotEmpty) {
+        request.fields['comentario'] = comentario.trim();
+      }
+      if (expectedRev != null) {
+        request.fields['expectedRev'] = expectedRev.toString();
+      }
+      request.files.add(
+        http.MultipartFile.fromBytes('file', bytes, filename: fileName),
+      );
+
+      final streamed = await _client.send(request);
+      final response = await http.Response.fromStream(streamed);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsAttachmentSummary.fromJson(map);
+    }, contexto: 'adjuntar archivo a Work Item #$workItemId');
+  }
+
+  // ── 3.12. Descargar archivo adjunto ──────────────────────────────────────
+
+  /// `GET /tools/azure-devops/adjuntos/{attachmentId}`
+  Future<Uint8List> downloadAttachment(
+    String attachmentId, {
+    String? fileName,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final encodedId = Uri.encodeComponent(attachmentId.trim());
+      final params = <String, String>{};
+      if (fileName != null && fileName.trim().isNotEmpty) {
+        params['fileName'] = fileName.trim();
+      }
+      final uri = Uri.parse(
+        '$base/adjuntos/$encodedId',
+      ).replace(queryParameters: params.isEmpty ? null : params);
+      final headers = await _buildHeaders();
+
+      final response = await _client.get(uri, headers: headers);
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        final msg = _extractErrorMessage(
+          response.body,
+          'Credencial de Azure DevOps rechazada (${response.statusCode}).',
+        );
+        AzureDevOpsAuthService.instance.markAuthExpired(msg);
+        throw AzureDevOpsApiException(
+          msg,
+          isAuthError: true,
+          statusCode: response.statusCode,
+        );
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final msg = _extractErrorMessage(
+          response.body,
+          'Error descargando adjunto (HTTP ${response.statusCode}).',
+        );
+        throw AzureDevOpsApiException(
+          msg,
+          isAuthError: AzureDevOpsApiException.looksLikeAuthError(msg),
+          statusCode: response.statusCode,
+        );
+      }
+      return response.bodyBytes;
+    }, contexto: 'descargar adjunto $attachmentId');
+  }
+
+  // ── 3.13. Eliminar archivo adjunto de un Work Item ───────────────────────
+
+  /// `DELETE /tools/azure-devops/workitems/{workItemId}/adjuntos/{attachmentId}`
+  Future<AzureDevOpsWorkItemSummary> deleteAttachment(
+    int workItemId,
+    String attachmentId, {
+    String? usuarioEjecuta,
+    int? expectedRev,
+    bool notificarInvolucrados = true,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final encodedId = Uri.encodeComponent(attachmentId.trim());
+      final params = <String, String>{
+        'usuarioEjecuta': resolveUsuarioEjecuta(usuarioEjecuta),
+        'notificarInvolucrados': notificarInvolucrados.toString(),
+      };
+      if (expectedRev != null) {
+        params['expectedRev'] = expectedRev.toString();
+      }
+      final uri = Uri.parse(
+        '$base/workitems/$workItemId/adjuntos/$encodedId',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+
+      final response = await _client.delete(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsWorkItemSummary.fromJson(map);
+    }, contexto: 'eliminar adjunto de Work Item #$workItemId');
+  }
+
+  String _extractErrorMessage(String body, String fallback) {
+    try {
+      final raw = jsonDecode(body);
+      if (raw is Map) {
+        final err = raw['error']?.toString() ?? raw['message']?.toString();
+        if (err != null && err.trim().isNotEmpty) return err;
+      }
+    } catch (_) {
+      // No era JSON
+    }
+    return fallback;
+  }
+}

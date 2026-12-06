@@ -28,6 +28,9 @@ dependencies:
   appflowy_editor: ^6.2.0
   archive: ^4.0.2
   url_launcher: ^6.3.0
+  markdown: ^7.3.1
+  html: ^0.15.7
+  desktop_drop: ^0.7.0
 
 dev_dependencies:
   flutter_test:

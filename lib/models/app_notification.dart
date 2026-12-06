@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum AppNotificationKind { info, success, warning, error }
+enum AppNotificationKind { info, success, warning, error, azureDevOps, auth }
 
 class AppNotification {
   final String id;
@@ -48,6 +48,15 @@ class AppNotification {
         }
       }
       final s = val?.toString().toLowerCase() ?? '';
+      if (s == 'azuredevops' ||
+          s == 'azure_devops' ||
+          s == 'azure-devops' ||
+          s.contains('devops')) {
+        return AppNotificationKind.azureDevOps;
+      }
+      if (s == 'auth' || s == 'authentication' || s == 'authorization') {
+        return AppNotificationKind.auth;
+      }
       if (s.contains('success') || s.contains('éxito')) {
         return AppNotificationKind.success;
       }

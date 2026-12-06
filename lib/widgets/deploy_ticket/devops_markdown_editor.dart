@@ -1,0 +1,860 @@
+import 'dart:io';
+
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../services/clipboard_image_service.dart';
+import '../app_toast.dart';
+import 'devops_markdown_view.dart';
+
+typedef DevOpsImageUploader =
+    Future<String?> Function(String fileName, Uint8List bytes);
+
+/// Editor Markdown reutilizable para campos de contenido y comentarios de
+/// Azure DevOps (Descripción, Criterios de Aceptación, Resolución,
+/// Certificación, Comentarios, etc.).
+///
+/// - En modo **Vista previa** muestra el contenido completo renderizado con
+///   [DevOpsMarkdownView] sin truncar.
+/// - En modo **Escribir** ofrece una barra de herramientas Markdown (Negrita,
+///   Cursiva, Encabezado, Código inline, Bloque de código, Lista, Lista
+///   numerada, Cita, Enlace, Imagen), pegado de imágenes con `Ctrl+V` y
+///   arrastre nativo (drag & drop) desde el Explorador de Windows cuando se
+///   provee [onUploadImage].
+class DevOpsMarkdownEditor extends StatefulWidget {
+  final String title;
+  final String? referenceName;
+  final String? helperText;
+  final TextEditingController controller;
+  final FocusNode? focusNode;
+  final String hintText;
+  final String emptyPreviewText;
+  final IconData? icon;
+  final bool startInPreviewWhenNotEmpty;
+  final bool isModified;
+  final int minLines;
+  final int maxLines;
+  final bool fillAvailableHeight;
+  final bool showExpandToggle;
+  final bool isExpanded;
+  final VoidCallback? onToggleExpand;
+  final VoidCallback? onChanged;
+  final VoidCallback? onSubmitShortcut;
+  final DevOpsImageUploader? onUploadImage;
+  final Widget? footer;
+
+  const DevOpsMarkdownEditor({
+    super.key,
+    required this.title,
+    this.referenceName,
+    this.helperText,
+    required this.controller,
+    this.focusNode,
+    required this.hintText,
+    this.emptyPreviewText =
+        'Sin contenido. Haz clic en "Escribir" para agregar.',
+    this.icon,
+    this.startInPreviewWhenNotEmpty = true,
+    this.isModified = false,
+    this.minLines = 4,
+    this.maxLines = 14,
+    this.fillAvailableHeight = false,
+    this.showExpandToggle = false,
+    this.isExpanded = false,
+    this.onToggleExpand,
+    this.onChanged,
+    this.onSubmitShortcut,
+    this.onUploadImage,
+    this.footer,
+  });
+
+  @override
+  State<DevOpsMarkdownEditor> createState() => _DevOpsMarkdownEditorState();
+}
+
+class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
+  static const _kImageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'};
+
+  FocusNode? _ownedFocusNode;
+  FocusNode get _effectiveFocusNode =>
+      widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
+  late bool _previewMode;
+  bool _focused = false;
+  bool _draggingImage = false;
+  bool _uploadingImage = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _previewMode =
+        widget.startInPreviewWhenNotEmpty &&
+        widget.controller.text.trim().isNotEmpty;
+    _effectiveFocusNode.addListener(_handleFocusChange);
+    widget.controller.addListener(_handleTextChange);
+  }
+
+  @override
+  void didUpdateWidget(covariant DevOpsMarkdownEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_handleTextChange);
+      widget.controller.addListener(_handleTextChange);
+    }
+    if (oldWidget.focusNode != widget.focusNode) {
+      (oldWidget.focusNode ?? _ownedFocusNode)?.removeListener(
+        _handleFocusChange,
+      );
+      _effectiveFocusNode.addListener(_handleFocusChange);
+    }
+  }
+
+  void _handleFocusChange() {
+    if (!mounted) return;
+    setState(() => _focused = _effectiveFocusNode.hasFocus);
+  }
+
+  void _handleTextChange() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _effectiveFocusNode.removeListener(_handleFocusChange);
+    _ownedFocusNode?.dispose();
+    widget.controller.removeListener(_handleTextChange);
+    super.dispose();
+  }
+
+  void _enterEditMode() {
+    setState(() => _previewMode = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _effectiveFocusNode.requestFocus();
+    });
+  }
+
+  void _insertMarkdownSyntax(String prefix, [String suffix = '']) {
+    final text = widget.controller.text;
+    final sel = widget.controller.selection;
+    final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+    final end = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+    final selected = text.substring(start, end);
+    final replacement = '$prefix$selected$suffix';
+    final updated = text.replaceRange(start, end, replacement);
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(
+        offset: start + prefix.length + selected.length,
+      ),
+    );
+    _effectiveFocusNode.requestFocus();
+    widget.onChanged?.call();
+  }
+
+  void _insertTextAtCursor(String snippet) {
+    final text = widget.controller.text;
+    final sel = widget.controller.selection;
+    final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+    final end = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+    final updated = text.replaceRange(start, end, snippet);
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: start + snippet.length),
+    );
+    _effectiveFocusNode.requestFocus();
+    widget.onChanged?.call();
+  }
+
+  bool _isSupportedImageName(String fileName) {
+    final dot = fileName.lastIndexOf('.');
+    if (dot < 0) return false;
+    final ext = fileName.substring(dot + 1).toLowerCase();
+    return _kImageExtensions.contains(ext);
+  }
+
+  Future<void> _uploadAndInsertImages(
+    List<({String fileName, Uint8List bytes})> images,
+  ) async {
+    final uploader = widget.onUploadImage;
+    if (uploader == null || images.isEmpty || _uploadingImage) return;
+
+    if (_previewMode) {
+      setState(() => _previewMode = false);
+    }
+    setState(() => _uploadingImage = true);
+
+    try {
+      final insertedSnippets = <String>[];
+      for (final img in images) {
+        if (img.bytes.isEmpty) continue;
+        final url = await uploader(img.fileName, img.bytes);
+        if (url != null && url.trim().isNotEmpty) {
+          insertedSnippets.add('![${img.fileName}](${url.trim()})');
+        }
+      }
+      if (!mounted) return;
+      if (insertedSnippets.isNotEmpty) {
+        final needsLeadingBreak =
+            widget.controller.text.isNotEmpty &&
+            !widget.controller.text.endsWith('\n');
+        final prefix = needsLeadingBreak ? '\n' : '';
+        _insertTextAtCursor('$prefix${insertedSnippets.join('\n')}\n');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _uploadingImage = false);
+      }
+    }
+  }
+
+  Future<void> _pickAndInsertImage() async {
+    if (widget.onUploadImage == null) {
+      _insertMarkdownSyntax('![', '](https://)');
+      return;
+    }
+    try {
+      final result = await FilePicker.pickFiles(
+        dialogTitle: 'Seleccionar imagen para insertar',
+        type: FileType.custom,
+        allowedExtensions: _kImageExtensions.toList(),
+        allowMultiple: true,
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      final payload = <({String fileName, Uint8List bytes})>[];
+      for (final f in result.files) {
+        Uint8List? bytes = f.bytes;
+        if (bytes == null && f.path != null && f.path!.isNotEmpty) {
+          bytes = await File(f.path!).readAsBytes();
+        }
+        if (bytes != null && bytes.isNotEmpty) {
+          payload.add((fileName: f.name, bytes: bytes));
+        }
+      }
+      if (payload.isNotEmpty) {
+        await _uploadAndInsertImages(payload);
+      }
+    } catch (e) {
+      AppToast.error(
+        'No se pudo cargar la imagen: ${e.toString().replaceFirst('Exception: ', '')}',
+      );
+    }
+  }
+
+  Future<void> _handlePasteShortcut() async {
+    if (widget.onUploadImage != null) {
+      final clipImg = await ClipboardImageService.readImage();
+      if (clipImg != null && clipImg.bytes.isNotEmpty) {
+        await _uploadAndInsertImages([
+          (fileName: clipImg.fileName, bytes: clipImg.bytes),
+        ]);
+        return;
+      }
+    }
+    // Si no hay imagen en el portapapeles, pegar texto plano normalmente.
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty && mounted) {
+      _insertTextAtCursor(text);
+    }
+  }
+
+  Future<void> _handleDropFiles(DropDoneDetails details) async {
+    if (!mounted) return;
+    setState(() => _draggingImage = false);
+    if (widget.onUploadImage == null || details.files.isEmpty) return;
+
+    final images = <({String fileName, Uint8List bytes})>[];
+    int ignoredCount = 0;
+
+    for (final xfile in details.files) {
+      final name = xfile.name.isNotEmpty
+          ? xfile.name
+          : xfile.path.split(Platform.pathSeparator).last;
+      if (!_isSupportedImageName(name)) {
+        ignoredCount++;
+        continue;
+      }
+      try {
+        final bytes = await xfile.readAsBytes();
+        if (bytes.isNotEmpty) {
+          images.add((fileName: name, bytes: bytes));
+        }
+      } catch (_) {
+        ignoredCount++;
+      }
+    }
+
+    if (ignoredCount > 0 && images.isEmpty) {
+      AppToast.warning(
+        'Solo se pueden soltar imágenes (PNG, JPG, GIF, WEBP, BMP) en este editor.',
+      );
+      return;
+    }
+    if (ignoredCount > 0) {
+      AppToast.info(
+        'Se omitieron $ignoredCount archivo(s) que no son imágenes.',
+      );
+    }
+    if (images.isNotEmpty) {
+      await _uploadAndInsertImages(images);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final hasText = widget.controller.text.trim().isNotEmpty;
+    final acceptsImages = widget.onUploadImage != null;
+
+    final borderColor = _draggingImage
+        ? cs.primary
+        : _focused
+        ? cs.primary.withValues(alpha: 0.85)
+        : widget.isModified
+        ? cs.tertiary.withValues(alpha: 0.7)
+        : cs.outlineVariant.withValues(alpha: isDark ? 0.42 : 0.65);
+
+    Widget buildBody() {
+      if (_previewMode) {
+        final previewContent = InkWell(
+          onDoubleTap: _enterEditMode,
+          borderRadius: widget.footer == null
+              ? const BorderRadius.vertical(bottom: Radius.circular(11))
+              : BorderRadius.zero,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+            child: hasText
+                ? DevOpsMarkdownView(
+                    data: widget.controller.text,
+                    fontSize: 12.6,
+                    lineHeight: 1.52,
+                  )
+                : Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          widget.emptyPreviewText,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _enterEditMode,
+                        icon: const Icon(Icons.edit_outlined, size: 14),
+                        label: const Text('Escribir'),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ),
+                    ],
+                  ),
+          ),
+        );
+        if (widget.fillAvailableHeight) {
+          return SingleChildScrollView(child: previewContent);
+        }
+        return previewContent;
+      }
+
+      final shortcuts = <ShortcutActivator, VoidCallback>{
+        if (acceptsImages)
+          const SingleActivator(LogicalKeyboardKey.keyV, control: true):
+              _handlePasteShortcut,
+        if (widget.onSubmitShortcut != null)
+          const SingleActivator(LogicalKeyboardKey.enter, control: true):
+              widget.onSubmitShortcut!,
+      };
+
+      final textField = TextField(
+        controller: widget.controller,
+        focusNode: _effectiveFocusNode,
+        minLines: widget.fillAvailableHeight ? null : widget.minLines,
+        maxLines: widget.fillAvailableHeight ? null : widget.maxLines,
+        expands: widget.fillAvailableHeight,
+        textAlignVertical: widget.fillAvailableHeight
+            ? TextAlignVertical.top
+            : null,
+        onChanged: (_) => widget.onChanged?.call(),
+        style: const TextStyle(fontSize: 12.6, height: 1.5),
+        decoration: InputDecoration(
+          hintText: widget.hintText,
+          hintStyle: TextStyle(
+            fontSize: 12.2,
+            color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+          ),
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          contentPadding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          isDense: true,
+        ),
+      );
+
+      if (shortcuts.isEmpty) return textField;
+      return CallbackShortcuts(bindings: shortcuts, child: textField);
+    }
+
+    final editorCard = AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      decoration: BoxDecoration(
+        color: isDark
+            ? cs.surfaceContainerLow.withValues(alpha: 0.72)
+            : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: borderColor,
+          width: _draggingImage ? 2.0 : (_focused ? 1.5 : 1.0),
+        ),
+        boxShadow: _focused || _draggingImage
+            ? [
+                BoxShadow(
+                  color: cs.primary.withValues(
+                    alpha: _draggingImage ? 0.18 : 0.10,
+                  ),
+                  blurRadius: _draggingImage ? 14 : 10,
+                  offset: const Offset(0, 2),
+                ),
+              ]
+            : null,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: widget.fillAvailableHeight
+                ? MainAxisSize.max
+                : MainAxisSize.min,
+            children: [
+              // Cabecera: título + indicación opcional + pills Vista previa / Escribir + Maximizar
+              Container(
+                padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? cs.surfaceContainerHighest.withValues(alpha: 0.30)
+                      : cs.surfaceContainerLow.withValues(alpha: 0.75),
+                  border: Border(
+                    bottom: BorderSide(
+                      color: cs.outlineVariant.withValues(
+                        alpha: isDark ? 0.30 : 0.45,
+                      ),
+                    ),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (widget.icon != null) ...[
+                          Icon(widget.icon, size: 15, color: cs.primary),
+                          const SizedBox(width: 6),
+                        ],
+                        Expanded(
+                          child: Tooltip(
+                            message: widget.referenceName ?? widget.title,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    widget.title,
+                                    style: TextStyle(
+                                      fontSize: 12.2,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.onSurface,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (widget.isModified) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 1.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cs.tertiary.withValues(
+                                        alpha: 0.16,
+                                      ),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      'Modificado',
+                                      style: TextStyle(
+                                        fontSize: 9.8,
+                                        fontWeight: FontWeight.w600,
+                                        color: cs.tertiary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                if (_uploadingImage) ...[
+                                  const SizedBox(width: 8),
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    'Subiendo imagen...',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: cs.primary,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        _MarkdownModePill(
+                          label: 'Vista previa',
+                          icon: Icons.visibility_outlined,
+                          selected: _previewMode,
+                          onTap: () => setState(() => _previewMode = true),
+                        ),
+                        const SizedBox(width: 4),
+                        _MarkdownModePill(
+                          label: 'Escribir',
+                          icon: Icons.edit_outlined,
+                          selected: !_previewMode,
+                          onTap: _enterEditMode,
+                        ),
+                        if (widget.showExpandToggle &&
+                            widget.onToggleExpand != null) ...[
+                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: widget.isExpanded
+                                ? 'Restaurar tamaño'
+                                : 'Maximizar caja de comentario',
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(
+                              minWidth: 28,
+                              minHeight: 28,
+                            ),
+                            padding: EdgeInsets.zero,
+                            onPressed: widget.onToggleExpand,
+                            icon: Icon(
+                              widget.isExpanded
+                                  ? Icons.close_fullscreen_rounded
+                                  : Icons.open_in_full_rounded,
+                              color: widget.isExpanded
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (widget.helperText != null &&
+                        widget.helperText!.trim().isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.info_outline_rounded,
+                            size: 12,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.78),
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              widget.helperText!,
+                              style: TextStyle(
+                                fontSize: 10.8,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.85,
+                                ),
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+
+              // Barra de herramientas Markdown en modo Escribir
+              if (!_previewMode)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? cs.surfaceContainerHighest.withValues(alpha: 0.16)
+                        : cs.surfaceContainerLow.withValues(alpha: 0.42),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: cs.outlineVariant.withValues(
+                          alpha: isDark ? 0.22 : 0.35,
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              _MarkdownToolbarBtn(
+                                icon: Icons.title_rounded,
+                                tooltip: 'Encabezado (## Título)',
+                                onTap: () => _insertMarkdownSyntax('\n## '),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.format_bold_rounded,
+                                tooltip: 'Negrita (**texto**)',
+                                onTap: () => _insertMarkdownSyntax('**', '**'),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.format_italic_rounded,
+                                tooltip: 'Cursiva (*texto*)',
+                                onTap: () => _insertMarkdownSyntax('*', '*'),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.code_rounded,
+                                tooltip: 'Código inline (`código`)',
+                                onTap: () => _insertMarkdownSyntax('`', '`'),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.data_object_rounded,
+                                tooltip: 'Bloque de código',
+                                onTap: () => _insertMarkdownSyntax(
+                                  '\n```sql\n',
+                                  '\n```\n',
+                                ),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.format_list_bulleted_rounded,
+                                tooltip: 'Lista con viñetas (- ítem)',
+                                onTap: () => _insertMarkdownSyntax('\n- '),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.format_list_numbered_rounded,
+                                tooltip: 'Lista numerada (1. ítem)',
+                                onTap: () => _insertMarkdownSyntax('\n1. '),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.format_quote_rounded,
+                                tooltip: 'Cita (> texto)',
+                                onTap: () => _insertMarkdownSyntax('\n> '),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.link_rounded,
+                                tooltip: 'Enlace ([texto](url))',
+                                onTap: () =>
+                                    _insertMarkdownSyntax('[', '](https://)'),
+                              ),
+                              _MarkdownToolbarBtn(
+                                icon: Icons.image_outlined,
+                                tooltip: acceptsImages
+                                    ? 'Insertar imagen (también puedes pegar con Ctrl+V o arrastrar)'
+                                    : 'Imagen (![alt](url))',
+                                onTap: _uploadingImage
+                                    ? null
+                                    : _pickAndInsertImage,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (acceptsImages)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: Text(
+                            'Ctrl+V / Arrastrar imagen',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+
+              // Cuerpo: Vista previa completa o editor Markdown
+              if (widget.fillAvailableHeight)
+                Expanded(child: buildBody())
+              else
+                buildBody(),
+
+              // Footer opcional (ej. botón Comentar + Notificar)
+              if (widget.footer != null) widget.footer!,
+            ],
+          ),
+
+          // Overlay visual al arrastrar imágenes sobre el editor
+          if (_draggingImage)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: Container(
+                  color: cs.primary.withValues(alpha: isDark ? 0.22 : 0.12),
+                  alignment: Alignment.center,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isDark ? const Color(0xFF1E2028) : cs.surface,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: cs.primary, width: 1.5),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.add_photo_alternate_outlined,
+                          size: 18,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Suelta la imagen aquí para adjuntarla',
+                          style: TextStyle(
+                            fontSize: 12.2,
+                            fontWeight: FontWeight.w700,
+                            color: cs.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    if (!acceptsImages) return editorCard;
+
+    return DropTarget(
+      onDragEntered: (_) {
+        if (mounted) setState(() => _draggingImage = true);
+      },
+      onDragExited: (_) {
+        if (mounted) setState(() => _draggingImage = false);
+      },
+      onDragDone: _handleDropFiles,
+      child: editorCard,
+    );
+  }
+}
+
+class _MarkdownModePill extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _MarkdownModePill({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(7),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? cs.primary.withValues(alpha: 0.14)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(
+            color: selected
+                ? cs.primary.withValues(alpha: 0.45)
+                : Colors.transparent,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: selected ? cs.primary : cs.onSurfaceVariant,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? cs.primary : cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MarkdownToolbarBtn extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onTap;
+
+  const _MarkdownToolbarBtn({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.all(5),
+          child: Icon(
+            icon,
+            size: 15,
+            color: onTap == null
+                ? cs.onSurfaceVariant.withValues(alpha: 0.4)
+                : cs.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}

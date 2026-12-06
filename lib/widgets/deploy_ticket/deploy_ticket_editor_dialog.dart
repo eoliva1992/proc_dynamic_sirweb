@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../models/azure_devops_models.dart';
 import '../../models/deploy_ticket.dart';
 import '../../providers/procedimientos_provider.dart';
 import '../../services/deploy_ticket_exporter_service.dart';
@@ -17,6 +18,7 @@ import '../constellation_background.dart';
 import '../floating_window.dart';
 import '../notes/note_editor_window.dart';
 import 'artifact_list_editor.dart';
+import 'azure_devops_work_item_panel.dart';
 import 'create_ticket_folder_dialog.dart';
 import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
@@ -128,7 +130,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 7, vsync: this);
+    _tabController = TabController(length: 8, vsync: this);
 
     final t = widget.initialTicket;
 
@@ -612,6 +614,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                                             _buildSchemaTab(cs, isDark),
                                             _buildOrderTab(isDark),
                                             _buildNotesTab(cs, isDark),
+                                            _buildWorkItemTab(cs, isDark),
                                             _buildPreviewTab(
                                               cs,
                                               divColor,
@@ -955,6 +958,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                 icon: const Icon(Icons.sticky_note_2_outlined, size: 16),
                 text: 'Notas (${_noteIds.length})',
               ),
+              Tab(
+                icon: const Icon(Icons.cloud_outlined, size: 16),
+                text: _resolvedWorkItemId != null
+                    ? 'Work Item #$_resolvedWorkItemId'
+                    : 'Work Item',
+              ),
               const Tab(
                 icon: Icon(Icons.description_outlined, size: 16),
                 text: 'Vista Previa index.txt',
@@ -963,6 +972,57 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           ),
         ),
       ],
+    );
+  }
+
+  int? get _resolvedWorkItemId =>
+      extractAzureDevOpsWorkItemId(url: _urlCtrl.text);
+
+  Widget _buildWorkItemTab(ColorScheme cs, bool isDark) {
+    final wiId = _resolvedWorkItemId;
+    if (wiId == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.cloud_off_outlined,
+                size: 42,
+                color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Sin Work Item de Azure DevOps vinculado',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Ingresa una URL de Azure DevOps (o un número de solicitud Azure DevOps) en la pestaña General & Solicitud para editar campos, estado y adjuntos.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.2, color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () => _tabController.animateTo(0),
+                icon: const Icon(Icons.assignment_outlined, size: 16),
+                label: const Text('Ir a General & Solicitud'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return AzureDevOpsWorkItemPanel(
+      key: ValueKey('editor-wi-$wiId'),
+      workItemId: wiId,
+      ticketDespliegueId: widget.initialTicket?.id,
     );
   }
 
@@ -1025,8 +1085,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                     borderSide: BorderSide(color: borderColor),
                   ),
                 ),
-                validator: (v) =>
-                    v == null || v.trim().isEmpty ? 'Requerido' : null,
+                validator: (v) {
+                  if (v == null || v.trim().isEmpty) {
+                    return 'Requerido (Matriz / FreshServer / Satélite)';
+                  }
+                  return null;
+                },
               ),
             ),
             const SizedBox(width: 14),
@@ -1213,53 +1277,110 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           children: [
             Expanded(
               flex: 4,
-              child: TextFormField(
-                controller: _urlCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Enlace / URL del Ticket (URL)',
-                  hintText: '//dev.azure.com/...',
-                  prefixIcon: const Icon(Icons.link_rounded, size: 18),
-                  filled: true,
-                  fillColor: inputBg,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 12,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                  suffixIcon: _urlCtrl.text.isNotEmpty
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              tooltip: 'Abrir enlace en el navegador',
-                              icon: const Icon(
-                                Icons.open_in_new_rounded,
-                                size: 16,
-                                color: Colors.cyan,
-                              ),
-                              onPressed: () => _testOpenUrl(_urlCtrl.text),
-                            ),
-                            IconButton(
-                              tooltip: 'Copiar enlace',
-                              icon: const Icon(Icons.copy_rounded, size: 16),
-                              onPressed: () {
-                                Clipboard.setData(
-                                  ClipboardData(text: _urlCtrl.text),
-                                );
-                                AppToast.success('URL copiada al portapapeles');
-                              },
-                            ),
-                          ],
-                        )
-                      : null,
-                ),
+              child: Builder(
+                builder: (context) {
+                  final detectedWiId = extractAzureDevOpsWorkItemId(
+                    url: _urlCtrl.text,
+                  );
+                  final hasUrl = _urlCtrl.text.trim().isNotEmpty;
+                  final helperText = detectedWiId != null
+                      ? 'Vinculado a Azure DevOps Work Item #$detectedWiId (se extrae del número final de la URL).'
+                      : hasUrl
+                      ? 'La URL no termina en un ID numérico de Work Item. El vínculo con Azure DevOps requiere que termine en el número del Work Item (ej. .../edit/347025).'
+                      : 'Para vincular con Azure DevOps, pega la URL terminando en el número del Work Item (ej. .../SirWeb/_workitems/edit/347025). No usa NUSOL.';
+                  return TextFormField(
+                    controller: _urlCtrl,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText:
+                          'Enlace / URL del Work Item Azure DevOps (URL)',
+                      hintText:
+                          'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025',
+                      helperText: helperText,
+                      helperMaxLines: 2,
+                      helperStyle: TextStyle(
+                        fontSize: 11,
+                        color: detectedWiId != null
+                            ? (isDark
+                                  ? Colors.greenAccent.shade200
+                                  : Colors.green.shade700)
+                            : hasUrl
+                            ? (isDark
+                                  ? Colors.amber.shade300
+                                  : Colors.orange.shade800)
+                            : (isDark ? Colors.white54 : Colors.black54),
+                      ),
+                      prefixIcon: Icon(
+                        detectedWiId != null
+                            ? Icons.cloud_done_rounded
+                            : Icons.link_rounded,
+                        size: 18,
+                        color: detectedWiId != null
+                            ? (isDark
+                                  ? Colors.greenAccent.shade200
+                                  : Colors.green.shade700)
+                            : null,
+                      ),
+                      filled: true,
+                      fillColor: inputBg,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: borderColor),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: borderColor),
+                      ),
+                      suffixIcon: hasUrl
+                          ? Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_resolvedWorkItemId != null)
+                                  IconButton(
+                                    tooltip:
+                                        'Editar Work Item #$_resolvedWorkItemId en Azure DevOps',
+                                    icon: Icon(
+                                      Icons.cloud_outlined,
+                                      size: 16,
+                                      color: cs.primary,
+                                    ),
+                                    onPressed: () =>
+                                        _tabController.animateTo(6),
+                                  ),
+                                IconButton(
+                                  tooltip: 'Abrir enlace en el navegador',
+                                  icon: const Icon(
+                                    Icons.open_in_new_rounded,
+                                    size: 16,
+                                    color: Colors.cyan,
+                                  ),
+                                  onPressed: () => _testOpenUrl(_urlCtrl.text),
+                                ),
+                                IconButton(
+                                  tooltip: 'Copiar enlace',
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 16,
+                                  ),
+                                  onPressed: () {
+                                    Clipboard.setData(
+                                      ClipboardData(text: _urlCtrl.text),
+                                    );
+                                    AppToast.success(
+                                      'URL copiada al portapapeles',
+                                    );
+                                  },
+                                ),
+                              ],
+                            )
+                          : null,
+                    ),
+                  );
+                },
               ),
             ),
             const SizedBox(width: 14),

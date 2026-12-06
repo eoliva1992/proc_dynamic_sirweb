@@ -10,6 +10,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:proc_dynamic_sirweb/app_navigator.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
 import 'package:proc_dynamic_sirweb/providers/procedimientos_provider.dart';
+import 'package:proc_dynamic_sirweb/services/azure_devops_auth_service.dart';
+import 'package:proc_dynamic_sirweb/services/azure_devops_service.dart';
 import 'package:proc_dynamic_sirweb/services/connection_status_service.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_exporter_service.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_service.dart';
@@ -28,11 +30,14 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     DeployTicketService.setHttpClientForTesting(null);
     NoteService.setHttpClientForTesting(null);
+    AzureDevOpsService.setHttpClientForTesting(null);
+    AzureDevOpsAuthService.instance.resetInMemoryState();
   });
 
   tearDown(() {
     DeployTicketService.setHttpClientForTesting(null);
     NoteService.setHttpClientForTesting(null);
+    AzureDevOpsService.setHttpClientForTesting(null);
     ConnectionStatusService.instance.stopHeartbeatForTesting();
   });
 
@@ -175,6 +180,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
       final userCreaField = find.widgetWithText(
         TextField,
         'Creado por (USR)...',
@@ -183,6 +193,7 @@ void main() {
 
       final textFieldWidget = tester.widget<TextField>(userCreaField);
       expect(textFieldWidget.controller?.text, 'USR_TEST');
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
   );
 
@@ -1266,10 +1277,10 @@ dbconfig:
       );
 
       launchedUrls.clear();
-      final actionWrapRepoBtn = find.text('Ir al Repositorio');
-      expect(actionWrapRepoBtn, findsOneWidget);
       await tester.drag(find.byType(ListView).last, const Offset(0, -300));
       await tester.pumpAndSettle();
+      final actionWrapRepoBtn = find.text('Ir al Repositorio');
+      expect(actionWrapRepoBtn, findsOneWidget);
       await tester.tap(actionWrapRepoBtn);
       await tester.pumpAndSettle();
       expect(
@@ -1302,6 +1313,737 @@ dbconfig:
         launchedUrls,
         equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
       );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog unifica Tickets y Pases en 2 tabs, permite cambiar switch lateral Ficha Local / Azure DevOps y redimensionar el panel lateral',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final mockClient = MockClient((request) async {
+        if (request.url.path.contains('/tools/ticket-despliegue')) {
+          return http.Response(
+            jsonEncode({
+              'data': {
+                'items': [
+                  {
+                    'id': 't-unificado-1',
+                    'version': 1,
+                    'autoriza': 'ARTORRES',
+                    'tipoSolicitud': 'FreshServer',
+                    'numeroSolicitud': '90123',
+                    'usuarioCrea': 'EOLIVA',
+                    'database': 'DESA',
+                    'databaseDestino': 'PROD',
+                  },
+                ],
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+      DeployTicketService.setHttpClientForTesting(mockClient);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Solo deben existir 2 secciones: Tickets y Pases + Candidatos (WIQL)
+      expect(find.text('Tickets y Pases'), findsOneWidget);
+      expect(find.text('Candidatos (WIQL)'), findsOneWidget);
+      expect(find.text('Tickets Locales'), findsNothing);
+      expect(find.text('Pases Consolidados (DevOps)'), findsNothing);
+
+      // 2) Switch lateral: Ficha Local / Azure DevOps
+      expect(find.text('Ficha Local'), findsOneWidget);
+      expect(find.text('Azure DevOps'), findsOneWidget);
+
+      await tester.tap(find.text('Azure DevOps'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Sin Work Item de Azure DevOps vinculado'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Ficha Local'));
+      await tester.pumpAndSettle();
+      expect(find.text('Resumen'), findsOneWidget);
+
+      // 3) Redimensionar el panel lateral arrastrando el divisor hacia la izquierda
+      final panelFinder = find.byKey(
+        const ValueKey('deploy_tickets_inspector_panel'),
+      );
+      final handleFinder = find.byKey(
+        const ValueKey('deploy_tickets_inspector_resize_handle'),
+      );
+      expect(panelFinder, findsOneWidget);
+      expect(handleFinder, findsOneWidget);
+
+      final initialWidth = tester.getSize(panelFinder).width;
+      expect(initialWidth, closeTo(440.0, 1.0));
+
+      await tester.drag(handleFinder, const Offset(-100, 0));
+      await tester.pumpAndSettle();
+
+      final resizedWidth = tester.getSize(panelFinder).width;
+      expect(resizedWidth, greaterThan(initialWidth + 70));
+
+      final prefs = await SharedPreferences.getInstance();
+      final savedWidth = prefs.getDouble(
+        'deploy_tickets_browser_inspector_width',
+      );
+      expect(savedWidth, isNotNull);
+      expect(savedWidth!, closeTo(resizedWidth, 1.0));
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog filtra por estados DevOps y Ocultar finalizados reiniciando pagina=1',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final capturedPasesRequests = <Map<String, String>>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          return http.Response(
+            jsonEncode({
+              'data': {
+                'items': [
+                  {
+                    'id': 't-dev-1',
+                    'version': 1,
+                    'autoriza': 'ARTORRES',
+                    'tipoSolicitud': 'FreshServer',
+                    'numeroSolicitud': 'SR-59716',
+                    'usuarioCrea': 'EOLIVA',
+                    'database': 'DESA',
+                    'databaseDestino': 'QA',
+                    'url':
+                        'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025',
+                  },
+                ],
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/pases-registrados')) {
+            capturedPasesRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 1,
+                  'totalSinWorkItemId': 0,
+                  'items': [
+                    {
+                      'ticketDespliegueId': 't-dev-1',
+                      'version': 1,
+                      'tipoSolicitud': 'FreshServer',
+                      'numeroSolicitud': 'SR-59716',
+                      'autoriza': 'ARTORRES',
+                      'usuarioCrea': 'EOLIVA',
+                      'database': 'DESA',
+                      'databaseDestino': 'QA',
+                      'url':
+                          'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025',
+                      'workItemId': 347025,
+                      'estadoVinculo': 'Vinculado',
+                      'workItem': {
+                        'id': 347025,
+                        'rev': 3,
+                        'workItemType': 'Task',
+                        'title': 'Pase QA',
+                        'state': 'Prueba',
+                        'tieneTicketDespliegueLocal': true,
+                      },
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Desplegar panel colapsable "Más filtros"
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      // Activar toggle "Ocultar finalizados"
+      await tester.tap(
+        find.byKey(const ValueKey('devops_hide_finished_toggle')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests, isNotEmpty);
+      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      // Seleccionar chip de estado "Prueba"
+      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests.last['estados'], 'Prueba');
+      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
+      expect(capturedPasesRequests.last.containsKey('workItemTypes'), isFalse);
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      // Seleccionar múltiples tipos de Work Item (Product Backlog Item y Bug)
+      final pbiChip = find.byKey(
+        const ValueKey('devops_wi_type_chip_product backlog item'),
+      );
+      await tester.ensureVisible(pbiChip);
+      await tester.pumpAndSettle();
+      await tester.tap(pbiChip);
+      await tester.pumpAndSettle();
+
+      expect(
+        capturedPasesRequests.last['workItemTypes'],
+        'Product Backlog Item',
+      );
+      expect(capturedPasesRequests.last['estados'], 'Prueba');
+      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      await tester.tap(find.byKey(const ValueKey('devops_wi_type_chip_bug')));
+      await tester.pumpAndSettle();
+
+      expect(
+        capturedPasesRequests.last['workItemTypes'],
+        'Product Backlog Item, Bug',
+      );
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog muestra etiquetas de Tipo de solicitud en resultados sin fila redundante de chips',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue')) {
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': [
+                    {
+                      'id': 't-tipo-1',
+                      'version': 2,
+                      'autoriza': 'ARTORRES',
+                      'tipoSolicitud': 'Matriz',
+                      'numeroSolicitud': '1366',
+                      'usuarioCrea': 'EOLIVA',
+                      'database': 'DESA',
+                      'databaseDestino': 'PROD',
+                    },
+                  ],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // La fila redundante de chips de tipo de solicitud ya no debe mostrarse
+      expect(
+        find.byKey(const ValueKey('tipo_solicitud_chip_matriz')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('tipo_solicitud_chip_freshserver')),
+        findsNothing,
+      );
+
+      // Badge visible en fila y en encabezado del inspector
+      expect(find.text('Matriz'), findsWidgets);
+
+      // Cambiar a vista Tarjetas y confirmar que se muestra el badge sin overflow
+      await tester.tap(find.byTooltip('Vista Tarjetas'));
+      await tester.pumpAndSettle();
+      expect(find.text('Matriz'), findsWidgets);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog conserva y restaura los filtros al cerrar y reabrir',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final capturedPasesRequests = <Map<String, String>>[];
+      final capturedLocalRequests = <Map<String, String>>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue')) {
+            capturedLocalRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': const [],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/pases-registrados')) {
+            capturedPasesRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 0,
+                  'totalSinWorkItemId': 0,
+                  'items': const [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      // 1) Abrir diálogo y aplicar filtros DevOps (estado + tipo WI + ocultar finalizados)
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('devops_hide_finished_toggle')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      await tester.pumpAndSettle();
+
+      final pbiChip = find.byKey(
+        const ValueKey('devops_wi_type_chip_product backlog item'),
+      );
+      await tester.ensureVisible(pbiChip);
+      await tester.pumpAndSettle();
+      await tester.tap(pbiChip);
+      await tester.pumpAndSettle();
+
+      // 2) Desmontar el diálogo (simula cerrar la ventana)
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      await tester.pumpAndSettle();
+
+      capturedPasesRequests.clear();
+      capturedLocalRequests.clear();
+
+      // 3) Reabrir el diálogo y verificar que restaura y consulta con los filtros guardados
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests, isNotEmpty);
+      expect(capturedPasesRequests.first['estados'], 'Prueba');
+      expect(capturedPasesRequests.first['excluirEstados'], 'Hecho,Closed');
+      expect(
+        capturedPasesRequests.first['workItemTypes'],
+        'Product Backlog Item',
+      );
+
+      // 4) Limpiar filtros y verificar que el estado limpio también se persiste
+      await tester.tap(find.textContaining('Limpiar ('));
+      await tester.pumpAndSettle();
+
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      await tester.pumpAndSettle();
+
+      capturedPasesRequests.clear();
+      capturedLocalRequests.clear();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests, isEmpty);
+      expect(capturedLocalRequests, isNotEmpty);
+      expect(capturedLocalRequests.first.containsKey('usuarioCrea'), isFalse);
+      expect(capturedLocalRequests.first.containsKey('fechaDesde'), isFalse);
+      expect(capturedLocalRequests.first.containsKey('fechaHasta'), isFalse);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog preselecciona últimos 3 meses, permite cambiar a 30 días o Todo y envía fechaDesde/fechaHasta',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final capturedLocalRequests = <Map<String, String>>[];
+      final capturedPasesRequests = <Map<String, String>>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue')) {
+            capturedLocalRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': const [],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/pases-registrados')) {
+            capturedPasesRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 0,
+                  'totalSinWorkItemId': 0,
+                  'items': const [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      String fmt(DateTime d) =>
+          '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final threeMonthsAgo = DateTime(today.year, today.month - 3, today.day);
+      final thirtyDaysAgo = today.subtract(const Duration(days: 30));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Sin preferencias previas, se preseleccionan últimos 3 meses
+      expect(capturedLocalRequests, isNotEmpty);
+      expect(capturedLocalRequests.first['fechaDesde'], fmt(threeMonthsAgo));
+      expect(capturedLocalRequests.first['fechaHasta'], fmt(today));
+
+      // 2) Cambiar a preset "30 días" actualiza rango y reinicia pagina=1
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_date_preset_30d')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedLocalRequests.last['fechaDesde'], fmt(thirtyDaysAgo));
+      expect(capturedLocalRequests.last['fechaHasta'], fmt(today));
+      expect(capturedLocalRequests.last['pagina'], '1');
+
+      // 3) Combinar con filtro DevOps envía fechaDesde/fechaHasta en pases-registrados
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests, isNotEmpty);
+      expect(capturedPasesRequests.last['estados'], 'Prueba');
+      expect(capturedPasesRequests.last['fechaDesde'], fmt(thirtyDaysAgo));
+      expect(capturedPasesRequests.last['fechaHasta'], fmt(today));
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      // 4) Pulsar "Todo" omite fechaDesde y fechaHasta y reinicia pagina=1
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_date_preset_all')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedPasesRequests.last.containsKey('fechaDesde'), isFalse);
+      expect(capturedPasesRequests.last.containsKey('fechaHasta'), isFalse);
+      expect(capturedPasesRequests.last['pagina'], '1');
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog colapsa/expande Más filtros y permite elegir fecha en modal flotante',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final capturedLocalRequests = <Map<String, String>>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue')) {
+            capturedLocalRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'data': {
+                  'items': [
+                    {
+                      'id': 't-panel-anim-1',
+                      'version': 1,
+                      'autoriza': 'ARTORRES',
+                      'tipoSolicitud': 'Normal',
+                      'numeroSolicitud': 'SR-99001',
+                      'usuarioCrea': 'EOLIVA',
+                    },
+                  ],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Por defecto el panel "Más filtros" inicia colapsado
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsNothing,
+      );
+
+      // Expandir panel "Más filtros"
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsOneWidget,
+      );
+
+      // Volver a colapsar
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsNothing,
+      );
+
+      // El inspector derecho inicia visible y puede colapsarse/abrirse con animación
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsOneWidget,
+      );
+
+      // Abrir modal flotante de calendario "Desde", ingresar fecha manual YYYY-MM-DD y confirmar
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_fecha_desde_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('floating_date_picker_dialog')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('floating_date_picker_iso_input')),
+        '2026-01-15',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('floating_date_picker_confirm_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('floating_date_picker_dialog')),
+        findsNothing,
+      );
+      expect(capturedLocalRequests.last['fechaDesde'], '2026-01-15');
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },

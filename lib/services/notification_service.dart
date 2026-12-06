@@ -6,6 +6,7 @@ import 'package:signalr_netcore/signalr_client.dart';
 import '../models/app_notification.dart';
 import '../widgets/app_toast.dart';
 import 'app_log.dart';
+import 'azure_devops_auth_service.dart';
 import 'server_config_service.dart';
 
 /// Servicio centralizado de notificaciones.
@@ -19,6 +20,7 @@ class NotificationService {
 
   static const String hubPath = '/hubs/notifications';
   static const String apiBasePath = '/tools/notificaciones';
+  static const String devOpsPasesGroup = 'devops-pases';
 
   // Shared http client
   static final http.Client _httpClient = http.Client();
@@ -40,22 +42,39 @@ class NotificationService {
   /// Información de la última página obtenida
   NotificationPageResponse? lastPage;
 
+  /// Stream broadcast de eventos en tiempo real `kind === "AzureDevOps"`
+  /// para refrescar automáticamente vistas de pases y Work Items.
+  final StreamController<AppNotification> azureDevOpsEventsController =
+      StreamController<AppNotification>.broadcast();
+
   /// Callback opcional para abrir notas desde un toast o popover
   void Function(String noteId)? onOpenNoteRequested;
 
+  /// Callback opcional cuando llega una notificación `kind === "Auth"` solicitando
+  /// renovar sesión o PAT de Azure DevOps.
+  void Function(AppNotification notif)? onAuthRenewalRequested;
+
+  /// Callback opcional para abrir/enfocar un Work Item de Azure DevOps.
+  void Function(int workItemId, String? ticketDespliegueId)?
+  onOpenAzureDevOpsWorkItemRequested;
+
   String? get currentUser => _currentUser;
+
+  static String _normalizeGroupUser(String user) =>
+      AzureDevOpsAuthService.normalizeUser(user);
 
   /// Inicia el servicio y conecta al hub con el usuario dado.
   Future<void> start({required String user}) async {
-    if (user.trim().isEmpty) return;
-    _currentUser = user.trim();
+    final normalized = _normalizeGroupUser(user);
+    if (normalized.isEmpty) return;
+    _currentUser = normalized;
 
-    // Cargar historial persistido del usuario
-    unawaited(fetchNotifications(grupo: _currentUser));
+    // Cargar historial persistido del usuario y del grupo general devops-pases
+    unawaited(fetchAllRelevantNotifications());
 
     if (_started && _hub?.state == HubConnectionState.Connected) {
       // Re-suscribir si cambió el usuario
-      unawaited(_subscribeUser());
+      unawaited(_subscribeGroups());
       return;
     }
     _started = true;
@@ -64,14 +83,14 @@ class NotificationService {
 
   /// Actualiza el usuario activo (por ejemplo si cambia en el diálogo de usuario).
   void updateUser(String user) {
-    final trimmed = user.trim();
-    if (trimmed.isEmpty || trimmed == _currentUser) return;
-    _currentUser = trimmed;
+    final normalized = _normalizeGroupUser(user);
+    if (normalized.isEmpty || normalized == _currentUser) return;
+    _currentUser = normalized;
     notifications.value = [];
     _updateUnreadCount();
-    unawaited(fetchNotifications(grupo: _currentUser));
+    unawaited(fetchAllRelevantNotifications());
     if (_hub?.state == HubConnectionState.Connected) {
-      unawaited(_subscribeUser());
+      unawaited(_subscribeGroups());
     }
   }
 
@@ -93,7 +112,7 @@ class NotificationService {
         AppLog.instance.info(
           'SignalR Notificaciones reconectado ($connectionId)',
         );
-        unawaited(_subscribeUser());
+        unawaited(_subscribeGroups());
       });
 
       // Escuchar eventos entrantes
@@ -104,7 +123,7 @@ class NotificationService {
       await hub.start();
       _hub = hub;
       AppLog.instance.info('SignalR Notificaciones conectado con éxito');
-      await _subscribeUser();
+      await _subscribeGroups();
     } catch (e) {
       AppLog.instance.warning(
         'No se pudo conectar a SignalR Notificaciones ($hubPath): $e',
@@ -112,19 +131,24 @@ class NotificationService {
     }
   }
 
-  Future<void> _subscribeUser() async {
+  Future<void> _subscribeGroups() async {
     if (_hub == null || _hub!.state != HubConnectionState.Connected) return;
-    if (_currentUser == null || _currentUser!.isEmpty) return;
 
-    try {
-      final user = _currentUser!;
-      await _hub!.invoke('Subscribe', args: <Object>[user]);
-      AppLog.instance.info(
-        'Suscrito a notificaciones para usuario: $_currentUser',
-      );
-    } catch (e) {
-      // Si el hub no tiene método Subscribe explícito, ignora silenciosamente
-      AppLog.instance.info('Invocación Subscribe omitida o fallida: $e');
+    final groups = <String>[
+      if (_currentUser != null && _currentUser!.isNotEmpty) _currentUser!,
+      devOpsPasesGroup,
+    ];
+
+    for (final group in groups) {
+      try {
+        await _hub!.invoke('Subscribe', args: <Object>[group]);
+        AppLog.instance.info('Suscrito a notificaciones para grupo: $group');
+      } catch (e) {
+        // Si el hub no tiene método Subscribe explícito, ignora silenciosamente
+        AppLog.instance.info(
+          'Invocación Subscribe omitida o fallida para $group: $e',
+        );
+      }
     }
   }
 
@@ -165,48 +189,165 @@ class NotificationService {
   /// Añade una notificación al listado y muestra el toast interactivo.
   void addNotification(AppNotification notif, {bool showToast = true}) {
     final current = List<AppNotification>.from(notifications.value);
-    current.insert(0, notif);
+    final idx = current.indexWhere((n) => n.id == notif.id);
+    if (idx >= 0) {
+      current[idx] = notif;
+    } else {
+      current.insert(0, notif);
+    }
     notifications.value = current;
     _updateUnreadCount();
+
+    if (notif.kind == AppNotificationKind.azureDevOps) {
+      azureDevOpsEventsController.add(notif);
+    }
+
+    if (isAuthConfigurationNotification(notif)) {
+      AzureDevOpsAuthService.instance.markAuthExpired(
+        notif.message.isNotEmpty ? notif.message : notif.title,
+      );
+      onAuthRenewalRequested?.call(notif);
+    }
 
     if (showToast) {
       _showInteractiveToast(notif);
     }
   }
 
+  /// Determina si la notificación requiere configurar o renovar credenciales
+  /// de Azure DevOps (ya sea por `kind == Auth` o por contenido/source/data).
+  static bool isAuthConfigurationNotification(AppNotification notif) {
+    if (notif.kind == AppNotificationKind.auth) return true;
+
+    final data = notif.data;
+    if (data != null) {
+      final rawKind = data['kind']?.toString().toLowerCase() ?? '';
+      final rawAction = data['action']?.toString().toLowerCase() ?? '';
+      final rawType = data['type']?.toString().toLowerCase() ?? '';
+      if (rawKind == 'auth' ||
+          rawAction.contains('auth') ||
+          rawAction.contains('renew') ||
+          rawType.contains('auth') ||
+          data['requiresAuth'] == true ||
+          data['requiereAutenticacion'] == true) {
+        return true;
+      }
+    }
+
+    final text = '${notif.title} ${notif.message} ${notif.source ?? ''}'
+        .toLowerCase();
+    // Un 404 / TF401232 significa que el Work Item no existe, no un fallo de auth.
+    if (text.contains('http 404') ||
+        text.contains('tf401232') ||
+        text.contains('does not exist')) {
+      return false;
+    }
+    final mentionsDevOps =
+        notif.kind == AppNotificationKind.azureDevOps ||
+        text.contains('azure devops') ||
+        text.contains('devops') ||
+        text.contains('x-azdo-') ||
+        text.contains('pat');
+    final mentionsAuthIssue =
+        text.contains('credencial') ||
+        text.contains('token') ||
+        text.contains('expir') ||
+        text.contains('vencid') ||
+        RegExp(r'\b(401|403)\b').hasMatch(text) ||
+        text.contains('no configurad') ||
+        text.contains('autenticaci');
+    return mentionsDevOps && mentionsAuthIssue;
+  }
+
+  static int? extractWorkItemId(AppNotification notif) {
+    final data = notif.data;
+    if (data == null) return null;
+    for (final key in const ['workItemId', 'WorkItemId', 'id']) {
+      final raw = data[key];
+      if (raw is int) return raw;
+      if (raw is num) return raw.toInt();
+      if (raw is String) {
+        final parsed = int.tryParse(raw.trim());
+        if (parsed != null) return parsed;
+      }
+    }
+    return null;
+  }
+
+  static String? extractTicketId(AppNotification notif) {
+    final data = notif.data;
+    if (data == null) return null;
+    for (final key in const [
+      'ticketDespliegueId',
+      'TicketDespliegueId',
+      'ticketId',
+    ]) {
+      final raw = data[key]?.toString().trim();
+      if (raw != null && raw.isNotEmpty) return raw;
+    }
+    return null;
+  }
+
   void _showInteractiveToast(AppNotification notif) {
     final noteId = notif.data?['noteId']?.toString();
     final hasNoteAction =
         noteId != null && noteId.isNotEmpty && onOpenNoteRequested != null;
+    final body = notif.message.isNotEmpty ? notif.message : notif.title;
+
+    if (isAuthConfigurationNotification(notif)) {
+      AppToast.warningWithAction(
+        body,
+        actionLabel: 'Configurar credencial',
+        onAction: () {
+          markAsRead(notif.id, grupo: notif.group);
+          onAuthRenewalRequested?.call(notif);
+        },
+      );
+      return;
+    }
+
+    if (notif.kind == AppNotificationKind.azureDevOps) {
+      final wiId = extractWorkItemId(notif);
+      final ticketId = extractTicketId(notif);
+      if (wiId != null && onOpenAzureDevOpsWorkItemRequested != null) {
+        AppToast.infoWithAction(
+          body,
+          actionLabel: 'Ver #$wiId →',
+          onAction: () {
+            markAsRead(notif.id, grupo: notif.group);
+            onOpenAzureDevOpsWorkItemRequested?.call(wiId, ticketId);
+          },
+        );
+      } else {
+        AppToast.info(body);
+      }
+      return;
+    }
 
     if (hasNoteAction) {
       AppToast.infoWithAction(
-        notif.message.isNotEmpty ? notif.message : notif.title,
+        body,
         actionLabel: 'Ver Nota →',
         onAction: () {
-          markAsRead(notif.id);
+          markAsRead(notif.id, grupo: notif.group);
           onOpenNoteRequested?.call(noteId);
         },
       );
     } else {
       switch (notif.kind) {
         case AppNotificationKind.success:
-          AppToast.success(
-            notif.message.isNotEmpty ? notif.message : notif.title,
-          );
+          AppToast.success(body);
           break;
         case AppNotificationKind.warning:
-          AppToast.warning(
-            notif.message.isNotEmpty ? notif.message : notif.title,
-          );
+          AppToast.warning(body);
           break;
         case AppNotificationKind.error:
-          AppToast.error(
-            notif.message.isNotEmpty ? notif.message : notif.title,
-          );
+          AppToast.error(body);
           break;
         case AppNotificationKind.info:
-          AppToast.info(notif.message.isNotEmpty ? notif.message : notif.title);
+        case AppNotificationKind.azureDevOps:
+        case AppNotificationKind.auth:
+          AppToast.info(body);
           break;
       }
     }
@@ -215,6 +356,93 @@ class NotificationService {
   // ==========================================
   // Métodos REST para persistencia y sincronización
   // ==========================================
+
+  /// Consulta y fusiona el historial de notificaciones del usuario actual
+  /// y del grupo general `devops-pases`.
+  Future<void> fetchAllRelevantNotifications({
+    int top = 50,
+    bool soloNoLeidas = false,
+  }) async {
+    final groups = <String>[
+      if (_currentUser != null && _currentUser!.isNotEmpty) _currentUser!,
+      devOpsPasesGroup,
+    ];
+    if (groups.isEmpty) return;
+
+    isLoading.value = true;
+    try {
+      final results = await Future.wait(
+        groups.map(
+          (g) => _fetchNotificationsRaw(
+            grupo: g,
+            top: top,
+            pagina: 1,
+            soloNoLeidas: soloNoLeidas,
+          ),
+        ),
+      );
+
+      final byId = <String, AppNotification>{};
+      for (final page in results) {
+        if (page == null) continue;
+        lastPage = page;
+        for (final item in page.items) {
+          byId[item.id] = item;
+        }
+      }
+
+      // Conservar posibles notificaciones en vivo recientes no presentes aún
+      for (final existing in notifications.value) {
+        byId.putIfAbsent(existing.id, () => existing);
+      }
+
+      final merged = byId.values.toList()
+        ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+      notifications.value = merged;
+      _updateUnreadCount();
+    } finally {
+      isLoading.value = false;
+    }
+  }
+
+  Future<NotificationPageResponse?> _fetchNotificationsRaw({
+    required String grupo,
+    int top = 50,
+    int pagina = 1,
+    bool soloNoLeidas = false,
+  }) async {
+    try {
+      final baseUrl = await ServerConfigService().getBaseUrl();
+      final uri = Uri.parse('$baseUrl$apiBasePath').replace(
+        queryParameters: {
+          'grupo': grupo,
+          'soloNoLeidas': soloNoLeidas.toString(),
+          'top': top.toString(),
+          'pagina': pagina.toString(),
+        },
+      );
+
+      final response = await _httpClient.get(uri);
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic> &&
+            decoded['data'] is Map<String, dynamic>) {
+          return NotificationPageResponse.fromJson(
+            decoded['data'] as Map<String, dynamic>,
+          );
+        }
+      } else {
+        AppLog.instance.warning(
+          'Error HTTP ${response.statusCode} al consultar notificaciones ($grupo): ${response.body}',
+        );
+      }
+    } catch (e) {
+      AppLog.instance.warning(
+        'Excepción al consultar notificaciones REST ($grupo): $e',
+      );
+    }
+    return null;
+  }
 
   /// Consulta el listado paginado de notificaciones desde el backend REST.
   /// Si [append] es true, añade los items al final sin resetear los existentes.
@@ -349,24 +577,37 @@ class NotificationService {
     // Actualización optimista local
     final current = notifications.value;
     final now = DateTime.now();
-    final updated = current
-        .map((n) => n.copyWith(read: true, readAt: now))
-        .toList();
+    final updated = current.map((n) {
+      if (grupo != null &&
+          grupo.isNotEmpty &&
+          n.group != null &&
+          n.group != grupo) {
+        return n;
+      }
+      return n.copyWith(read: true, readAt: now);
+    }).toList();
     notifications.value = updated;
     _updateUnreadCount();
 
     // Sincronización REST
-    final effectiveGrupo = grupo ?? _currentUser ?? '';
+    final groupsToMark = (grupo != null && grupo.trim().isNotEmpty)
+        ? <String>[grupo.trim()]
+        : <String>[
+            if (_currentUser != null && _currentUser!.isNotEmpty) _currentUser!,
+            devOpsPasesGroup,
+          ];
     try {
       final baseUrl = await ServerConfigService().getBaseUrl();
-      final uri = Uri.parse(
-        '$baseUrl$apiBasePath/marcar-todas-leidas',
-      ).replace(queryParameters: {'grupo': effectiveGrupo});
-      final response = await _httpClient.post(uri);
-      if (response.statusCode != 200) {
-        AppLog.instance.warning(
-          'Respuesta no exitosa al marcar todas leídas: ${response.statusCode}',
-        );
+      for (final g in groupsToMark) {
+        final uri = Uri.parse(
+          '$baseUrl$apiBasePath/marcar-todas-leidas',
+        ).replace(queryParameters: {'grupo': g});
+        final response = await _httpClient.post(uri);
+        if (response.statusCode != 200) {
+          AppLog.instance.warning(
+            'Respuesta no exitosa al marcar todas leídas ($g): ${response.statusCode}',
+          );
+        }
       }
     } catch (e) {
       AppLog.instance.warning(

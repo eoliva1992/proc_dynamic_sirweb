@@ -44,6 +44,7 @@ import '../widgets/source_tab_controller.dart';
 import '../widgets/server_config_dialog.dart';
 import '../widgets/git_repository_config_dialog.dart';
 import '../widgets/usuario_dialog.dart';
+import '../widgets/deploy_ticket/azure_devops_auth_dialog.dart';
 import '../widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
 import '../widgets/plantillas/plantillas_browser_dialog.dart';
 import 'bulk_backup_page.dart';
@@ -175,6 +176,24 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
       if (!mounted) return;
       showNotesManager(context);
     };
+    NotificationService.instance.onAuthRenewalRequested = (notif) {
+      if (!mounted) return;
+      unawaited(
+        AzureDevOpsAuthDialog.show(
+          context,
+          renewalReason: notif.message.isNotEmpty ? notif.message : notif.title,
+        ),
+      );
+    };
+    NotificationService.instance.onOpenAzureDevOpsWorkItemRequested =
+        (workItemId, ticketId) {
+          if (!mounted) return;
+          showDeployTicketsBrowser(
+            context,
+            initialSection: DeployBrowserSection.tickets,
+            initialWorkItemId: workItemId,
+          );
+        };
     WidgetsBinding.instance.addPostFrameCallback((_) {
       procedimientosProvider.cargarConfiguraciones();
     });
@@ -2362,9 +2381,9 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
                   const SizedBox(height: 6),
                   Text(
                     'Elegí el tipo de sentencia SQL sobre SIR.PROCEDIMIENTODINAMICO:',
-                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
+                    style: Theme.of(
+                      ctx,
+                    ).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                   ),
                   const SizedBox(height: 14),
                   SizedBox(
@@ -2402,9 +2421,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
                 child: const Text('Cancelar'),
               ),
               OutlinedButton.icon(
-                onPressed: () => Navigator.of(
-                  ctx,
-                ).pop((copyOnly: true, mode: selectedMode)),
+                onPressed: () =>
+                    Navigator.of(ctx).pop((copyOnly: true, mode: selectedMode)),
                 icon: const Icon(Icons.copy, size: 16),
                 label: const Text('Copiar script'),
               ),
@@ -2432,9 +2450,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
       );
       await Clipboard.setData(ClipboardData(text: script));
       if (mounted) {
-        AppToast.success(
-          'Script ${choice.mode.label} copiado al portapapeles',
-        );
+        AppToast.success('Script ${choice.mode.label} copiado al portapapeles');
       }
       return;
     }
@@ -3215,14 +3231,7 @@ class _AppBarWrapper extends StatelessWidget {
   }
 }
 
-enum _EditorAction {
-  pasteDiff,
-  transfer,
-  compare,
-  envStatus,
-  backup,
-  restore,
-}
+enum _EditorAction { pasteDiff, transfer, compare, envStatus, backup, restore }
 
 class _MenuRow extends StatelessWidget {
   final IconData icon;

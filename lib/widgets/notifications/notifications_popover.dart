@@ -223,8 +223,8 @@ class _NotificationsListContent extends StatelessWidget {
                         iconSize: 15,
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints(),
-                        onPressed: () =>
-                            NotificationService.instance.fetchNotifications(),
+                        onPressed: () => NotificationService.instance
+                            .fetchAllRelevantNotifications(),
                         icon: const Icon(Icons.refresh_rounded),
                       );
                     },
@@ -301,23 +301,40 @@ class _NotificationsListContent extends StatelessWidget {
 
   Widget _buildNotificationTile(BuildContext context, AppNotification notif) {
     final noteId = notif.data?['noteId']?.toString();
+    final workItemId = NotificationService.extractWorkItemId(notif);
+    final ticketId = NotificationService.extractTicketId(notif);
+    final isAuthConfig = NotificationService.isAuthConfigurationNotification(
+      notif,
+    );
     final iconData = switch (notif.kind) {
       AppNotificationKind.success => Icons.check_circle_rounded,
       AppNotificationKind.warning => Icons.warning_rounded,
       AppNotificationKind.error => Icons.error_rounded,
+      AppNotificationKind.azureDevOps => Icons.cloud_sync_rounded,
+      AppNotificationKind.auth => Icons.vpn_key_rounded,
       AppNotificationKind.info => Icons.info_rounded,
     };
     final iconColor = switch (notif.kind) {
       AppNotificationKind.success => Colors.green,
       AppNotificationKind.warning => Colors.orange,
       AppNotificationKind.error => Colors.redAccent,
+      AppNotificationKind.azureDevOps => const Color(0xFF0078D4),
+      AppNotificationKind.auth => Colors.amber.shade700,
       AppNotificationKind.info => Colors.blueAccent,
     };
 
     return InkWell(
       onTap: () {
-        NotificationService.instance.markAsRead(notif.id);
-        if (noteId != null && noteId.isNotEmpty) {
+        NotificationService.instance.markAsRead(notif.id, grupo: notif.group);
+        if (isAuthConfig) {
+          NotificationService.instance.onAuthRenewalRequested?.call(notif);
+        } else if (notif.kind == AppNotificationKind.azureDevOps &&
+            workItemId != null) {
+          NotificationService.instance.onOpenAzureDevOpsWorkItemRequested?.call(
+            workItemId,
+            ticketId,
+          );
+        } else if (noteId != null && noteId.isNotEmpty) {
           NotificationService.instance.onOpenNoteRequested?.call(noteId);
         }
       },
@@ -367,7 +384,28 @@ class _NotificationsListContent extends StatelessWidget {
                       color: isDark ? Colors.white70 : Colors.black87,
                     ),
                   ),
-                  if (noteId != null && noteId.isNotEmpty) ...[
+                  if (isAuthConfig) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Toca para configurar credencial de Azure DevOps →',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.amber.shade700,
+                      ),
+                    ),
+                  ] else if (notif.kind == AppNotificationKind.azureDevOps &&
+                      workItemId != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Toca para ver Work Item #$workItemId →',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: const Color(0xFF0078D4),
+                      ),
+                    ),
+                  ] else if (noteId != null && noteId.isNotEmpty) ...[
                     const SizedBox(height: 4),
                     Text(
                       'Toca para abrir la nota →',

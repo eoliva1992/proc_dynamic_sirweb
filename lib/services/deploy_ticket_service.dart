@@ -57,6 +57,8 @@ class DeployTicketService {
     String? usuarioCrea,
     String? database,
     String? databaseDestino,
+    String? fechaDesde,
+    String? fechaHasta,
     int top = 50,
     int pagina = 1,
   }) async {
@@ -85,6 +87,12 @@ class DeployTicketService {
       if (databaseDestino != null && databaseDestino.trim().isNotEmpty) {
         params['databaseDestino'] = databaseDestino.trim();
       }
+      if (fechaDesde != null && fechaDesde.trim().isNotEmpty) {
+        params['fechaDesde'] = fechaDesde.trim();
+      }
+      if (fechaHasta != null && fechaHasta.trim().isNotEmpty) {
+        params['fechaHasta'] = fechaHasta.trim();
+      }
 
       final uri = Uri.parse(base).replace(queryParameters: params);
       final response = await _client.get(
@@ -99,6 +107,14 @@ class DeployTicketService {
       }
 
       final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (decoded['success'] == false) {
+        throw Exception(
+          (decoded['error'] ??
+                  decoded['message'] ??
+                  'Error al consultar tickets')
+              .toString(),
+        );
+      }
       final data = decoded['data'] as Map<String, dynamic>? ?? {};
       final rawItems = data['items'] as List<dynamic>? ?? [];
 
