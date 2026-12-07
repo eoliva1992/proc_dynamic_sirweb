@@ -16,10 +16,12 @@ void main() {
       'server_base_url': 'http://localhost:5180',
     });
     AzureDevOpsAuthService.instance.resetInMemoryState();
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
     AzureDevOpsService.setHttpClientForTesting(null);
   });
 
   tearDown(() {
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
     AzureDevOpsService.setHttpClientForTesting(null);
   });
 
@@ -249,7 +251,7 @@ void main() {
     );
 
     test(
-      'getWorkItemsPase envía workItemTypes solo cuando tiene valor',
+      'getWorkItemsPase envía workItemTypes, assignedTo y excluirEstados solo cuando tienen valor y parsea createdDate',
       () async {
         final capturedQueries = <Map<String, String>>[];
         AzureDevOpsService.setHttpClientForTesting(
@@ -259,27 +261,113 @@ void main() {
               Map<String, String>.from(req.url.queryParameters),
             );
             return http.Response(
-              jsonEncode({'success': true, 'data': []}),
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 777,
+                    'rev': 2,
+                    'workItemType': 'Product Backlog Item',
+                    'title': 'Pase prueba',
+                    'state': 'En Curso',
+                    'assignedTo': 'Edison Oliva',
+                    'createdBy': 'Ana Lider',
+                    'createdDate': '2026-12-01T14:30:00Z',
+                  },
+                ],
+              }),
               200,
             );
           }),
         );
 
-        await AzureDevOpsService.instance.getWorkItemsPase(
+        final items = await AzureDevOpsService.instance.getWorkItemsPase(
           estados: 'Prueba',
+          excluirEstados: 'Hecho,Closed',
           workItemTypes: 'Product Backlog Item,Bug',
+          assignedTo: '  eoliva@empresa.com  ',
           top: 50,
         );
         await AzureDevOpsService.instance.getWorkItemsPase(
           estados: '  ',
+          excluirEstados: '',
           workItemTypes: '',
+          assignedTo: '   ',
           top: 50,
         );
 
         expect(capturedQueries[0]['estados'], 'Prueba');
+        expect(capturedQueries[0]['excluirEstados'], 'Hecho,Closed');
         expect(capturedQueries[0]['workItemTypes'], 'Product Backlog Item,Bug');
+        expect(capturedQueries[0]['assignedTo'], 'eoliva@empresa.com');
         expect(capturedQueries[1].containsKey('estados'), isFalse);
+        expect(capturedQueries[1].containsKey('excluirEstados'), isFalse);
         expect(capturedQueries[1].containsKey('workItemTypes'), isFalse);
+        expect(capturedQueries[1].containsKey('assignedTo'), isFalse);
+        expect(items.length, 1);
+        expect(items.first.createdBy, 'Ana Lider');
+        expect(items.first.createdDate, '2026-12-01T14:30:00Z');
+      },
+    );
+
+    test(
+      'getWorkItemStates consulta el endpoint real, cachea por tipos y parsea color y category',
+      () async {
+        var callCount = 0;
+        final capturedQueries = <Map<String, String>>[];
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            callCount++;
+            expect(req.url.path, '/tools/azure-devops/workitem-states');
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                  {
+                    'name': 'Prueba',
+                    'color': 'f2cb1d',
+                    'category': 'InProgress',
+                  },
+                  {'name': 'Hecho', 'color': '339933', 'category': 'Completed'},
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+
+        final first = await AzureDevOpsService.instance.getWorkItemStates(
+          workItemTypes: 'Product Backlog Item, Bug',
+        );
+        final cached = await AzureDevOpsService.instance.getWorkItemStates(
+          workItemTypes: 'bug, Product Backlog Item',
+        );
+        final refreshed = await AzureDevOpsService.instance.getWorkItemStates(
+          workItemTypes: 'Product Backlog Item, Bug',
+          forceRefresh: true,
+        );
+
+        expect(callCount, 2);
+        expect(capturedQueries[0]['workItemTypes'], 'Product Backlog Item,Bug');
+        expect(first.map((e) => e.name).toList(), [
+          'Nuevo',
+          'Desarrollo',
+          'Prueba',
+          'Hecho',
+        ]);
+        expect(first[1].color, '007acc');
+        expect(first[1].category, 'InProgress');
+        expect(cached.length, 4);
+        expect(refreshed.length, 4);
       },
     );
 

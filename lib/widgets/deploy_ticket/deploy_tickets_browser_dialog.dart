@@ -26,6 +26,7 @@ import '../git_repository_config_dialog.dart';
 import '../notes/note_editor_window.dart';
 import 'azure_devops_auth_dialog.dart';
 import 'azure_devops_pases_views.dart';
+import 'azure_devops_quick_action_dialogs.dart';
 import 'azure_devops_work_item_panel.dart';
 import 'create_hotfix_branch_dialog.dart';
 import 'create_ticket_folder_dialog.dart';
@@ -33,6 +34,7 @@ import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_card_menu.dart';
 import 'deploy_ticket_editor_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
+import 'devops_state_multi_selector.dart';
 import 'push_hotfix_dialog.dart';
 import 'reverse_sql_config_dialog.dart';
 import 'script_code_editor_dialog.dart';
@@ -106,11 +108,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   // Filtros
   String? _selectedDb;
   String? _selectedDbd;
-  bool _hideFinishedDevOps = false;
   DateTime? _fechaDesde;
   DateTime? _fechaHasta;
+  // Preset de fecha activo: '3m', '30d', 'all' o 'custom'.
+  // Los presets relativos ('3m', '30d') actualizan automáticamente `_fechaHasta`
+  // al día actual al reabrir la ventana o al refrescar manualmente.
+  String _datePreset = '3m';
+  DateTime? _lastUpdatedAt;
 
-  static const String _devOpsFinishedStates = 'Hecho,Closed';
   static const List<String> _defaultWorkItemTypes = [
     'Product Backlog Item',
     'Solicitud Mesa Ayuda',
@@ -122,13 +127,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       DeployTicket.tiposSolicitudSugerencias;
 
   static const String _prefKeyViewMode = 'deploy_tickets_browser_view_mode';
-  static const String _prefKeyInspectorOpen =
-      'deploy_tickets_browser_inspector_open';
   static const String _prefKeyInspectorWidth =
       'deploy_tickets_browser_inspector_width';
   static const String _prefKeyFilters = 'deploy_tickets_browser_filters_v1';
-  static const String _prefKeyAdvancedFiltersExpanded =
-      'deploy_tickets_browser_advanced_filters_open';
 
   static const double _minInspectorWidth = 320.0;
   static const double _defaultInspectorWidth = 440.0;
@@ -137,21 +138,18 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   // Modos de vista e inspector
   DeployTicketViewMode _viewMode = DeployTicketViewMode.list;
-  bool _inspectorOpen = true;
-  bool _isResizingInspector = false;
+  bool _inspectorOpen = false;
   bool _advancedFiltersExpanded = false;
   double _inspectorWidth = _defaultInspectorWidth;
   _InspectorMode _inspectorMode = _InspectorMode.local;
   late DeployBrowserSection _activeSection;
 
-  // Controladores de animación dedicados para paneles laterales (60fps, reversibles y sin saltos)
+  // Controladores de animación dedicados para drawers laterales superpuestos (60fps, reversibles)
   late final AnimationController _filtersSidebarAnimCtrl;
-  late final Animation<double> _filtersWidthFactor;
   late final Animation<double> _filtersFadeAnim;
   late final Animation<Offset> _filtersSlideAnim;
 
   late final AnimationController _inspectorAnimCtrl;
-  late final Animation<double> _inspectorWidthFactor;
   late final Animation<double> _inspectorFadeAnim;
   late final Animation<Offset> _inspectorSlideAnim;
 
@@ -164,10 +162,12 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   // Enriquecimiento consolidado de Azure DevOps (no bloqueante)
   Map<String, TicketPaseConsolidado> _consolidatedByTicketId = {};
+  List<AzureDevOpsWorkItemStateOption> _availableDevOpsStates = const [];
   PasesConsolidadosResult? _consolidatedSummary;
   bool _loadingDevOps = false;
   String? _syncingTicketId;
   int? _focusedWorkItemId;
+  int _devOpsInspectorRefreshTick = 0;
   StreamSubscription? _devOpsEventsSub;
 
   int _page = 1;
@@ -195,7 +195,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     if (_selectedDbd != null) count++;
     if (_devOpsEstadosCtrl.text.trim().isNotEmpty) count++;
     if (_devOpsWorkItemTypesCtrl.text.trim().isNotEmpty) count++;
-    if (_hideFinishedDevOps) count++;
     if (_fechaDesde != null || _fechaHasta != null) count++;
     return count;
   }
@@ -207,7 +206,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     if (_usuarioCreaCtrl.text.trim().isNotEmpty) count++;
     if (_devOpsEstadosCtrl.text.trim().isNotEmpty) count++;
     if (_devOpsWorkItemTypesCtrl.text.trim().isNotEmpty) count++;
-    if (_hideFinishedDevOps) count++;
     return count;
   }
 
@@ -247,8 +245,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   bool get _hasDevOpsStateFilter =>
       _devOpsEstadosCtrl.text.trim().isNotEmpty ||
-      _devOpsWorkItemTypesCtrl.text.trim().isNotEmpty ||
-      _hideFinishedDevOps;
+      _devOpsWorkItemTypesCtrl.text.trim().isNotEmpty;
 
   bool get _hasActiveFilters => _activeFiltersCount > 0;
 
@@ -268,11 +265,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     _fetchTickets(resetPage: true);
   }
 
-  void _setAdvancedFiltersExpanded(
-    bool expanded, {
-    bool savePref = true,
-    bool animate = true,
-  }) {
+  void _setAdvancedFiltersExpanded(bool expanded, {bool animate = true}) {
     if (_advancedFiltersExpanded == expanded &&
         (!animate ||
             (expanded
@@ -280,7 +273,17 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                 : _filtersSidebarAnimCtrl.value == 0.0))) {
       return;
     }
-    setState(() => _advancedFiltersExpanded = expanded);
+    setState(() {
+      _advancedFiltersExpanded = expanded;
+      if (expanded && _inspectorOpen) {
+        _inspectorOpen = false;
+        if (animate) {
+          _inspectorAnimCtrl.reverse();
+        } else {
+          _inspectorAnimCtrl.value = 0.0;
+        }
+      }
+    });
     if (animate) {
       if (expanded) {
         _filtersSidebarAnimCtrl.forward();
@@ -289,9 +292,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       }
     } else {
       _filtersSidebarAnimCtrl.value = expanded ? 1.0 : 0.0;
-    }
-    if (savePref) {
-      _savePreference(_prefKeyAdvancedFiltersExpanded, expanded);
     }
   }
 
@@ -307,7 +307,17 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                 : _inspectorAnimCtrl.value == 0.0))) {
       return;
     }
-    setState(() => _inspectorOpen = open);
+    setState(() {
+      _inspectorOpen = open;
+      if (open && _advancedFiltersExpanded) {
+        _advancedFiltersExpanded = false;
+        if (animate) {
+          _filtersSidebarAnimCtrl.reverse();
+        } else {
+          _filtersSidebarAnimCtrl.value = 0.0;
+        }
+      }
+    });
     if (animate) {
       if (open) {
         _inspectorAnimCtrl.forward();
@@ -317,9 +327,23 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     } else {
       _inspectorAnimCtrl.value = open ? 1.0 : 0.0;
     }
-    if (savePref) {
-      _savePreference(_prefKeyInspectorOpen, open);
+  }
+
+  void _closeActiveSideModal() {
+    if (_advancedFiltersExpanded) {
+      _setAdvancedFiltersExpanded(false);
     }
+    if (_inspectorOpen) {
+      _setInspectorOpen(false);
+    }
+  }
+
+  void _handleEscapeKey() {
+    if (_advancedFiltersExpanded || _inspectorOpen) {
+      _closeActiveSideModal();
+      return;
+    }
+    _close();
   }
 
   @override
@@ -334,53 +358,40 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
     _filtersSidebarAnimCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 300),
-      reverseDuration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 260),
+      reverseDuration: const Duration(milliseconds: 200),
       value: _advancedFiltersExpanded ? 1.0 : 0.0,
-    );
-    _filtersWidthFactor = CurvedAnimation(
-      parent: _filtersSidebarAnimCtrl,
-      curve: Curves.easeOutQuart,
-      reverseCurve: Curves.easeInCubic,
     );
     _filtersFadeAnim = CurvedAnimation(
       parent: _filtersSidebarAnimCtrl,
-      curve: const Interval(0.18, 1.0, curve: Curves.easeOut),
-      reverseCurve: const Interval(0.0, 0.72, curve: Curves.easeIn),
+      curve: const Interval(0.12, 1.0, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.0, 0.78, curve: Curves.easeIn),
     );
     _filtersSlideAnim =
-        Tween<Offset>(
-          begin: const Offset(-0.08, 0.0),
-          end: Offset.zero,
-        ).animate(
+        Tween<Offset>(begin: const Offset(-1.0, 0.0), end: Offset.zero).animate(
           CurvedAnimation(
             parent: _filtersSidebarAnimCtrl,
-            curve: Curves.easeOutQuart,
+            curve: Curves.easeOutCubic,
             reverseCurve: Curves.easeInCubic,
           ),
         );
 
     _inspectorAnimCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 300),
-      reverseDuration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 260),
+      reverseDuration: const Duration(milliseconds: 200),
       value: _inspectorOpen ? 1.0 : 0.0,
-    );
-    _inspectorWidthFactor = CurvedAnimation(
-      parent: _inspectorAnimCtrl,
-      curve: Curves.easeOutQuart,
-      reverseCurve: Curves.easeInCubic,
     );
     _inspectorFadeAnim = CurvedAnimation(
       parent: _inspectorAnimCtrl,
-      curve: const Interval(0.18, 1.0, curve: Curves.easeOut),
-      reverseCurve: const Interval(0.0, 0.72, curve: Curves.easeIn),
+      curve: const Interval(0.12, 1.0, curve: Curves.easeOut),
+      reverseCurve: const Interval(0.0, 0.78, curve: Curves.easeIn),
     );
     _inspectorSlideAnim =
-        Tween<Offset>(begin: const Offset(0.08, 0.0), end: Offset.zero).animate(
+        Tween<Offset>(begin: const Offset(1.0, 0.0), end: Offset.zero).animate(
           CurvedAnimation(
             parent: _inspectorAnimCtrl,
-            curve: Curves.easeOutQuart,
+            curve: Curves.easeOutCubic,
             reverseCurve: Curves.easeInCubic,
           ),
         );
@@ -420,7 +431,24 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       return;
     }
     if (!mounted) return;
+    unawaited(_loadAvailableDevOpsStates());
     await _fetchDevOpsConsolidation(silent: true);
+  }
+
+  Future<void> _loadAvailableDevOpsStates() async {
+    try {
+      final states = await AzureDevOpsService.instance.getWorkItemStates(
+        workItemTypes: _devOpsWorkItemTypesCtrl.text.trim().isEmpty
+            ? null
+            : _devOpsWorkItemTypesCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      if (states.isNotEmpty) {
+        setState(() => _availableDevOpsStates = states);
+      }
+    } catch (_) {
+      // Silencioso: si falla o aún no hay credenciales, usa los estados observados.
+    }
   }
 
   Future<void> _fetchDevOpsConsolidation({bool silent = true}) async {
@@ -436,9 +464,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
     try {
       final estadosFilter = _devOpsEstadosCtrl.text.trim();
-      final excluirEstadosFilter = _hideFinishedDevOps
-          ? _devOpsFinishedStates
-          : null;
       final workItemTypesFilter = _devOpsWorkItemTypesCtrl.text.trim();
       final res = await AzureDevOpsService.instance.getPasesRegistrados(
         tipoSolicitud: _tipoSolicitudCtrl.text,
@@ -446,7 +471,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         fechaDesde: _fechaDesdeParam,
         fechaHasta: _fechaHastaParam,
         estados: estadosFilter.isEmpty ? null : estadosFilter,
-        excluirEstados: excluirEstadosFilter,
         workItemTypes: workItemTypesFilter.isEmpty ? null : workItemTypesFilter,
         top: _hasDevOpsStateFilter ? _pageSize : 100,
         pagina: _hasDevOpsStateFilter ? _page : 1,
@@ -476,6 +500,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           }
         }
       });
+      unawaited(_prefetchWorkItemTypeMetadata(map.values));
     } on AzureDevOpsApiException catch (e) {
       if (!mounted) return;
       setState(() => _loadingDevOps = false);
@@ -521,6 +546,127 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       return consolidated!.workItemId;
     }
     return extractAzureDevOpsWorkItemId(url: ticket.url);
+  }
+
+  /// Precarga los metadatos de cada `workItemType` distinto (1 solicitud por tipo)
+  /// para saber cuáles tipos disponen de caja de comentarios de Certificación.
+  Future<void> _prefetchWorkItemTypeMetadata(
+    Iterable<TicketPaseConsolidado> consolidatedItems,
+  ) async {
+    final samples = <String, int>{};
+    for (final item in consolidatedItems) {
+      final wi = item.workItem;
+      final wiId = wi?.id ?? item.workItemId;
+      final type = wi?.workItemType.trim() ?? '';
+      if (wiId != null && wiId > 0 && type.isNotEmpty) {
+        samples.putIfAbsent(type, () => wiId);
+      }
+    }
+    if (samples.isEmpty) return;
+    final updated = await AzureDevOpsService.instance.prefetchMetadataForTypes(
+      samples,
+    );
+    if (updated && mounted) {
+      setState(() {});
+    }
+  }
+
+  bool _hasCertificationCommentBox(DeployTicket? ticket) {
+    if (ticket == null) return false;
+    final wiType = _consolidatedFor(ticket)?.workItem?.workItemType;
+    final meta = AzureDevOpsService.instance.getCachedMetadataForType(wiType);
+    return meta?.hasCertificationCommentBox ?? false;
+  }
+
+  void _handleQuickWorkItemMutated(int workItemId) {
+    if (!mounted) return;
+    setState(() {
+      if (_resolveWorkItemId(_selectedTicket) == workItemId ||
+          _focusedWorkItemId == workItemId) {
+        _devOpsInspectorRefreshTick++;
+      }
+    });
+    unawaited(_fetchDevOpsConsolidation(silent: true));
+  }
+
+  Future<void> _openQuickStateChangeDialog(DeployTicket ticket) async {
+    final wiId = _resolveWorkItemId(ticket);
+    if (wiId == null) return;
+    await _openQuickStateChangeForWorkItem(wiId, ticket: ticket);
+  }
+
+  Future<void> _openQuickStateChangeForWorkItem(
+    int workItemId, {
+    DeployTicket? ticket,
+  }) async {
+    final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    await showAzureDevOpsStateChangeDialog(
+      context,
+      workItemId: workItemId,
+      ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
+          ? ticket.id
+          : null,
+      initialState: wi?.state,
+      workItemTitle: wi?.title,
+      workItemType: wi?.workItemType,
+      knownStates: _observedDevOpsStates,
+      onMutated: () => _handleQuickWorkItemMutated(workItemId),
+    );
+  }
+
+  Future<void> _openQuickCertificationDialog(DeployTicket ticket) async {
+    final wiId = _resolveWorkItemId(ticket);
+    if (wiId == null) return;
+    await _openQuickCertificationForWorkItem(wiId, ticket: ticket);
+  }
+
+  Future<void> _openQuickCertificationForWorkItem(
+    int workItemId, {
+    DeployTicket? ticket,
+  }) async {
+    final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    await showAzureDevOpsCertificationDialog(
+      context,
+      workItemId: workItemId,
+      ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
+          ? ticket.id
+          : null,
+      workItemTitle: wi?.title,
+      workItemType: wi?.workItemType,
+      onMutated: () => _handleQuickWorkItemMutated(workItemId),
+    );
+  }
+
+  Future<void> _openQuickCommentsDialog(
+    DeployTicket ticket, {
+    int initialTabIndex = 0,
+  }) async {
+    final wiId = _resolveWorkItemId(ticket);
+    if (wiId == null) return;
+    await _openQuickCommentsForWorkItem(
+      wiId,
+      ticket: ticket,
+      initialTabIndex: initialTabIndex,
+    );
+  }
+
+  Future<void> _openQuickCommentsForWorkItem(
+    int workItemId, {
+    DeployTicket? ticket,
+    int initialTabIndex = 0,
+  }) async {
+    final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    await showAzureDevOpsCommentsDialog(
+      context,
+      workItemId: workItemId,
+      ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
+          ? ticket.id
+          : null,
+      workItemTitle: wi?.title,
+      workItemType: wi?.workItemType,
+      initialTabIndex: initialTabIndex,
+      onMutated: () => _handleQuickWorkItemMutated(workItemId),
+    );
   }
 
   List<String> get _observedDevOpsStates {
@@ -606,10 +752,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedView = prefs.getString(_prefKeyViewMode);
-      final savedInspector = prefs.getBool(_prefKeyInspectorOpen);
       final savedWidth = prefs.getDouble(_prefKeyInspectorWidth);
       final savedFiltersRaw = prefs.getString(_prefKeyFilters);
-      final savedAdvancedOpen = prefs.getBool(_prefKeyAdvancedFiltersExpanded);
 
       if (!mounted) return;
       setState(() {
@@ -619,19 +763,11 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
             orElse: () => DeployTicketViewMode.list,
           );
         }
-        if (savedInspector != null && widget.initialWorkItemId == null) {
-          _inspectorOpen = savedInspector;
-          _inspectorAnimCtrl.value = savedInspector ? 1.0 : 0.0;
-        }
         if (savedWidth != null) {
           _inspectorWidth = savedWidth.clamp(
             _minInspectorWidth,
             _maxInspectorWidth,
           );
-        }
-        if (savedAdvancedOpen != null) {
-          _advancedFiltersExpanded = savedAdvancedOpen;
-          _filtersSidebarAnimCtrl.value = savedAdvancedOpen ? 1.0 : 0.0;
         }
         if (savedFiltersRaw != null && savedFiltersRaw.trim().isNotEmpty) {
           _restoreFiltersFromJson(savedFiltersRaw);
@@ -657,19 +793,63 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       _devOpsEstadosCtrl.text = (decoded['devOpsEstados'] as String?) ?? '';
       _devOpsWorkItemTypesCtrl.text =
           (decoded['devOpsWorkItemTypes'] as String?) ?? '';
-      _hideFinishedDevOps = decoded['hideFinishedDevOps'] == true;
-      if (decoded.containsKey('fechaDesde')) {
-        _fechaDesde = _parseIsoDate(decoded['fechaDesde'] as String?);
-      }
-      if (decoded.containsKey('fechaHasta')) {
-        _fechaHasta = _parseIsoDate(decoded['fechaHasta'] as String?);
-      }
-      if (_fechaDesde != null &&
-          _fechaHasta != null &&
-          _fechaDesde!.isAfter(_fechaHasta!)) {
-        _fechaHasta = _fechaDesde;
+      final savedPreset = decoded['datePreset'] as String?;
+      if (savedPreset == '3m') {
+        _datePreset = '3m';
+        final range = _defaultThreeMonthsRange();
+        _fechaDesde = range.desde;
+        _fechaHasta = range.hasta;
+      } else if (savedPreset == '30d') {
+        _datePreset = '30d';
+        final today = _dateOnly(DateTime.now());
+        _fechaDesde = today.subtract(const Duration(days: 30));
+        _fechaHasta = today;
+      } else if (savedPreset == 'all') {
+        _datePreset = 'all';
+        _fechaDesde = null;
+        _fechaHasta = null;
+      } else {
+        if (decoded.containsKey('fechaDesde')) {
+          _fechaDesde = _parseIsoDate(decoded['fechaDesde'] as String?);
+        }
+        if (decoded.containsKey('fechaHasta')) {
+          _fechaHasta = _parseIsoDate(decoded['fechaHasta'] as String?);
+        }
+        if (_fechaDesde != null &&
+            _fechaHasta != null &&
+            _fechaDesde!.isAfter(_fechaHasta!)) {
+          _fechaHasta = _fechaDesde;
+        }
+        _datePreset = _inferDatePreset(_fechaDesde, _fechaHasta);
       }
     } catch (_) {}
+  }
+
+  String _inferDatePreset(DateTime? desde, DateTime? hasta) {
+    if (desde == null && hasta == null) return 'all';
+    if (desde != null && hasta != null) {
+      final threeMonthsBeforeHasta = DateTime(
+        hasta.year,
+        hasta.month - 3,
+        hasta.day,
+      );
+      if (_isSameDay(desde, threeMonthsBeforeHasta)) return '3m';
+      if (_isSameDay(desde, hasta.subtract(const Duration(days: 30)))) {
+        return '30d';
+      }
+    }
+    return 'custom';
+  }
+
+  void _syncRelativeDateRangeToToday() {
+    final today = _dateOnly(DateTime.now());
+    if (_datePreset == '3m') {
+      _fechaDesde = DateTime(today.year, today.month - 3, today.day);
+      _fechaHasta = today;
+    } else if (_datePreset == '30d') {
+      _fechaDesde = today.subtract(const Duration(days: 30));
+      _fechaHasta = today;
+    }
   }
 
   Future<void> _saveFilters() async {
@@ -683,9 +863,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         'selectedDbd': _selectedDbd,
         'devOpsEstados': _devOpsEstadosCtrl.text,
         'devOpsWorkItemTypes': _devOpsWorkItemTypesCtrl.text,
-        'hideFinishedDevOps': _hideFinishedDevOps,
         'fechaDesde': _fechaDesdeParam,
         'fechaHasta': _fechaHastaParam,
+        'datePreset': _datePreset,
       };
       await _savePreference(_prefKeyFilters, jsonEncode(payload));
     } catch (_) {}
@@ -717,6 +897,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     _devOpsEstadosFocus.dispose();
     _devOpsWorkItemTypesFocus.dispose();
     _debounceTimer?.cancel();
+    _singleTapInspectorTimer?.cancel();
     super.dispose();
   }
 
@@ -769,11 +950,20 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       _devOpsEstadosCtrl.clear();
       _selectedDb = null;
       _selectedDbd = null;
-      _hideFinishedDevOps = false;
       _fechaDesde = null;
       _fechaHasta = null;
+      _datePreset = 'all';
     });
     unawaited(_saveFilters());
+    unawaited(_loadAvailableDevOpsStates());
+    _fetchTickets(resetPage: true);
+  }
+
+  void _handleManualRefresh() {
+    if (_loading) return;
+    setState(() {
+      _syncRelativeDateRangeToToday();
+    });
     _fetchTickets(resetPage: true);
   }
 
@@ -819,15 +1009,11 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
       if (_hasDevOpsStateFilter) {
         final estadosFilter = _devOpsEstadosCtrl.text.trim();
-        final excluirEstadosFilter = _hideFinishedDevOps
-            ? _devOpsFinishedStates
-            : null;
         final workItemTypesFilter = _devOpsWorkItemTypesCtrl.text.trim();
         final res = await AzureDevOpsService.instance.getPasesRegistrados(
           tipoSolicitud: tipoSolText.isEmpty ? null : tipoSolText,
           databaseDestino: _selectedDbd,
           estados: estadosFilter.isEmpty ? null : estadosFilter,
-          excluirEstados: excluirEstadosFilter,
           workItemTypes: workItemTypesFilter.isEmpty
               ? null
               : workItemTypesFilter,
@@ -924,6 +1110,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           _hasPrev = res.tienePrevio;
           _loading = false;
           _loadingDevOps = false;
+          _lastUpdatedAt = DateTime.now();
 
           if (_selectedTicket != null) {
             final match = _items.where((t) => t.id == _selectedTicket!.id);
@@ -939,6 +1126,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
             _selectedTicket = _items.firstOrNull;
           }
         });
+        unawaited(_prefetchWorkItemTypeMetadata(consolidatedMap.values));
         return;
       }
 
@@ -962,6 +1150,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         _hasMore = result.tieneSiguiente;
         _hasPrev = result.tienePrevio;
         _loading = false;
+        _lastUpdatedAt = DateTime.now();
 
         if (_selectedTicket != null) {
           final match = _items.where((t) => t.id == _selectedTicket!.id);
@@ -1376,6 +1565,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     AppToast.success('Número de ticket "$numSol" copiado al portapapeles');
   }
 
+  int? _lastTapId;
+  Timer? _singleTapInspectorTimer;
+
   void _handleTicketTap(DeployTicket ticket) {
     final now = DateTime.now();
     final key = ticket.id.isNotEmpty
@@ -1386,11 +1578,13 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         _lastTapTime != null &&
         now.difference(_lastTapTime!) <= const Duration(milliseconds: 350);
 
+    _singleTapInspectorTimer?.cancel();
+    _singleTapInspectorTimer = null;
+
     setState(() {
       _selectedTicket = ticket;
       _focusedWorkItemId = _resolveWorkItemId(ticket);
     });
-    _setInspectorOpen(true, savePref: false);
 
     if (isDoubleTap) {
       _lastTappedTicketKey = null;
@@ -1399,6 +1593,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     } else {
       _lastTappedTicketKey = key;
       _lastTapTime = now;
+      final tapSeq = (_lastTapId ?? 0) + 1;
+      _lastTapId = tapSeq;
+      // Diferir brevemente la apertura del drawer modal para que un doble clic
+      // sobre la fila no sea interceptado por el backdrop del modal lateral.
+      _singleTapInspectorTimer = Timer(const Duration(milliseconds: 220), () {
+        if (!mounted || _lastTapId != tapSeq) return;
+        _setInspectorOpen(true, savePref: false);
+      });
     }
   }
 
@@ -1588,7 +1790,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           );
         },
         const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): _close,
+        const SingleActivator(LogicalKeyboardKey.escape): _handleEscapeKey,
       },
       child: Focus(
         autofocus: !_minimized,
@@ -1668,6 +1870,19 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                                     if (_activeSection ==
                                         DeployBrowserSection.tickets) ...[
                                       _buildFilterBar(cs, divColor, isDark),
+                                      SizedBox(
+                                        height: 2.5,
+                                        child: _loading
+                                            ? LinearProgressIndicator(
+                                                key: const ValueKey(
+                                                  'deploy_tickets_loading_bar',
+                                                ),
+                                                minHeight: 2.5,
+                                                backgroundColor: cs.primary
+                                                    .withValues(alpha: 0.12),
+                                              )
+                                            : const SizedBox.shrink(),
+                                      ),
                                       Expanded(
                                         child: _buildBody(cs, divColor, isDark),
                                       ),
@@ -1883,186 +2098,194 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   }
 
   Widget _buildTopBar(ColorScheme cs, Color divColor, bool isDark) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onPanStart: (_) {
-        if (!_maximized) {
-          setState(() => _anim = Duration.zero);
-        }
-      },
-      onPanUpdate: (details) {
-        if (!_maximized) {
-          setState(() {
-            _position += details.delta;
-          });
-        }
-      },
-      onDoubleTap: _toggleMaximized,
-      child: MouseRegion(
-        cursor: _maximized ? SystemMouseCursors.basic : SystemMouseCursors.grab,
-        child: ConstellationHeader(
-          height: 54,
-          onDark: isDark,
-          lineColor: cs.primary.withValues(alpha: 0.3),
-          decoration: BoxDecoration(
-            color: isDark ? const Color(0xFF26262B) : const Color(0xFFF6F8FA),
-            border: Border(bottom: BorderSide(color: divColor, width: 0.8)),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(7),
-                decoration: BoxDecoration(
-                  color: cs.primary.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  Icons.rocket_launch_rounded,
-                  color: cs.primary,
-                  size: 18,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
+    return ConstellationHeader(
+      height: 54,
+      onDark: isDark,
+      lineColor: cs.primary.withValues(alpha: 0.3),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF26262B) : const Color(0xFFF6F8FA),
+        border: Border(bottom: BorderSide(color: divColor, width: 0.8)),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onPanStart: (_) {
+                if (!_maximized) {
+                  setState(() => _anim = Duration.zero);
+                }
+              },
+              onPanUpdate: (details) {
+                if (!_maximized) {
+                  setState(() {
+                    _position += details.delta;
+                  });
+                }
+              },
+              onDoubleTap: _toggleMaximized,
+              child: MouseRegion(
+                cursor: _maximized
+                    ? SystemMouseCursors.basic
+                    : SystemMouseCursors.grab,
+                child: Row(
                   children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            'Mantenimiento de Tickets de Despliegue',
+                    Container(
+                      padding: const EdgeInsets.all(7),
+                      decoration: BoxDecoration(
+                        color: cs.primary.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        Icons.rocket_launch_rounded,
+                        color: cs.primary,
+                        size: 18,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  'Mantenimiento de Tickets de Despliegue',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 14.5,
+                                    color: isDark
+                                        ? Colors.white
+                                        : const Color(0xFF1F2328),
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.primary.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: cs.primary.withValues(alpha: 0.25),
+                                    width: 0.8,
+                                  ),
+                                ),
+                                child: Text(
+                                  '${_items.length} mostrados',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            'Fichas de pase de cambios por Git SIRWEB y archivos index.txt',
                             style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14.5,
-                              color: isDark
-                                  ? Colors.white
-                                  : const Color(0xFF1F2328),
+                              fontSize: 11,
+                              color: isDark ? Colors.white54 : Colors.black54,
                             ),
                             overflow: TextOverflow.ellipsis,
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: cs.primary.withValues(alpha: 0.12),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: cs.primary.withValues(alpha: 0.25),
-                              width: 0.8,
-                            ),
-                          ),
-                          child: Text(
-                            '${_items.length} mostrados',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                              color: cs.primary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Text(
-                      'Fichas de pase de cambios por Git SIRWEB y archivos index.txt',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: isDark ? Colors.white54 : Colors.black54,
+                        ],
                       ),
-                      overflow: TextOverflow.ellipsis,
                     ),
                   ],
                 ),
               ),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 0,
-                  ),
-                  minimumSize: const Size(60, 32),
-                ),
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text(
-                  'Nuevo Ticket',
-                  style: TextStyle(fontSize: 12),
-                ),
-                onPressed: _openCreateDialog,
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 0,
-                  ),
-                  minimumSize: const Size(52, 32),
-                ),
-                icon: const Icon(Icons.source_outlined, size: 15),
-                label: const Text(
-                  'Config. Git',
-                  style: TextStyle(fontSize: 11.5),
-                ),
-                onPressed: _openGitRepositoryConfig,
-              ),
-              const SizedBox(width: 6),
-              _buildAzureDevOpsAuthChip(cs),
-              const SizedBox(width: 4),
-              Builder(
-                builder: (context) {
-                  final hasGlobalRepo = _resolveRemoteRepoUrl().isNotEmpty;
-                  return IconButton(
-                    tooltip: hasGlobalRepo
-                        ? 'Ir al repositorio Git remoto'
-                        : 'Repositorio Git no configurado',
-                    icon: Icon(
-                      Icons.public_rounded,
-                      size: 18,
-                      color: hasGlobalRepo
-                          ? Colors.indigoAccent
-                          : (isDark ? Colors.white38 : Colors.black38),
-                    ),
-                    onPressed: () => _openRemoteRepository(),
-                  );
-                },
-              ),
-              const SizedBox(width: 2),
-              IconButton(
-                tooltip: 'Refrescar',
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                onPressed: () => _fetchTickets(),
-              ),
-              const SizedBox(width: 4),
-              WindowButton(
-                icon: Icons.remove_rounded,
-                tooltip: 'Minimizar',
-                onTap: _toggleMinimized,
-              ),
-              const SizedBox(width: 2),
-              WindowButton(
-                icon: _maximized
-                    ? Icons.fullscreen_exit_rounded
-                    : Icons.fullscreen_rounded,
-                tooltip: _maximized ? 'Restaurar (F11)' : 'Maximizar (F11)',
-                onTap: _toggleMaximized,
-              ),
-              const SizedBox(width: 2),
-              WindowButton(
-                icon: Icons.close_rounded,
-                tooltip: 'Cerrar (Esc)',
-                isClose: true,
-                onTap: _close,
-              ),
-            ],
+            ),
           ),
-        ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+              minimumSize: const Size(60, 32),
+            ),
+            icon: const Icon(Icons.add_rounded, size: 16),
+            label: const Text('Nuevo Ticket', style: TextStyle(fontSize: 12)),
+            onPressed: _openCreateDialog,
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+              minimumSize: const Size(52, 32),
+            ),
+            icon: const Icon(Icons.source_outlined, size: 15),
+            label: const Text('Config. Git', style: TextStyle(fontSize: 11.5)),
+            onPressed: _openGitRepositoryConfig,
+          ),
+          const SizedBox(width: 6),
+          _buildAzureDevOpsAuthChip(cs),
+          const SizedBox(width: 4),
+          Builder(
+            builder: (context) {
+              final hasGlobalRepo = _resolveRemoteRepoUrl().isNotEmpty;
+              return IconButton(
+                tooltip: hasGlobalRepo
+                    ? 'Ir al repositorio Git remoto'
+                    : 'Repositorio Git no configurado',
+                icon: Icon(
+                  Icons.public_rounded,
+                  size: 18,
+                  color: hasGlobalRepo
+                      ? Colors.indigoAccent
+                      : (isDark ? Colors.white38 : Colors.black38),
+                ),
+                onPressed: () => _openRemoteRepository(),
+              );
+            },
+          ),
+          if (_activeSection == DeployBrowserSection.tickets) ...[
+            const SizedBox(width: 2),
+            IconButton(
+              key: const ValueKey('deploy_tickets_refresh_btn'),
+              tooltip: _loading ? 'Actualizando...' : 'Refrescar',
+              icon: _loading
+                  ? SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.primary,
+                      ),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 18),
+              onPressed: _loading ? null : _handleManualRefresh,
+            ),
+          ],
+          const SizedBox(width: 4),
+          WindowButton(
+            icon: Icons.remove_rounded,
+            tooltip: 'Minimizar',
+            onTap: _toggleMinimized,
+          ),
+          const SizedBox(width: 2),
+          WindowButton(
+            icon: _maximized
+                ? Icons.fullscreen_exit_rounded
+                : Icons.fullscreen_rounded,
+            tooltip: _maximized ? 'Restaurar (F11)' : 'Maximizar (F11)',
+            onTap: _toggleMaximized,
+          ),
+          const SizedBox(width: 2),
+          WindowButton(
+            icon: Icons.close_rounded,
+            tooltip: 'Cerrar (Esc)',
+            isClose: true,
+            onTap: _close,
+          ),
+        ],
       ),
     );
   }
@@ -2124,8 +2347,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       _usuarioCreaCtrl.clear();
       _devOpsEstadosCtrl.clear();
       _devOpsWorkItemTypesCtrl.clear();
-      _hideFinishedDevOps = false;
     });
+    unawaited(_loadAvailableDevOpsStates());
     _fetchTickets(resetPage: true);
   }
 
@@ -2535,17 +2758,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         if (_filtersSidebarAnimCtrl.isDismissed && !_advancedFiltersExpanded) {
           return const SizedBox.shrink();
         }
-        final widthT = _filtersWidthFactor.value;
-        return ClipRect(
-          child: Align(
-            alignment: Alignment.topRight,
-            widthFactor: widthT.clamp(0.0, 1.0),
-            child: RepaintBoundary(
-              child: SlideTransition(
-                position: _filtersSlideAnim,
-                child: FadeTransition(opacity: _filtersFadeAnim, child: child),
-              ),
-            ),
+        return RepaintBoundary(
+          child: SlideTransition(
+            position: _filtersSlideAnim,
+            child: FadeTransition(opacity: _filtersFadeAnim, child: child),
           ),
         );
       },
@@ -2557,9 +2773,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           border: Border(right: BorderSide(color: divColor, width: 0.9)),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.06),
-              blurRadius: 12,
-              offset: const Offset(2, 0),
+              color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.16),
+              blurRadius: 24,
+              offset: const Offset(6, 0),
             ),
           ],
         ),
@@ -2913,6 +3129,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     setState(() {
       _fechaDesde = nextDesde;
       _fechaHasta = nextHasta;
+      _datePreset = 'custom';
     });
     _fetchTickets(resetPage: true);
   }
@@ -2923,12 +3140,15 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       if (clearAll) {
         _fechaDesde = null;
         _fechaHasta = null;
+        _datePreset = 'all';
       } else if (months != null) {
         _fechaDesde = DateTime(today.year, today.month - months, today.day);
         _fechaHasta = today;
+        _datePreset = months == 3 ? '3m' : 'custom';
       } else if (days != null) {
         _fechaDesde = today.subtract(Duration(days: days));
         _fechaHasta = today;
+        _datePreset = days == 30 ? '30d' : 'custom';
       }
     });
     _fetchTickets(resetPage: true);
@@ -3236,28 +3456,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         .toList();
   }
 
-  bool _isEstadoTokenSelected(String state) {
-    final lower = state.toLowerCase();
-    return _parseEstadoTokens(
-      _devOpsEstadosCtrl.text,
-    ).any((s) => s.toLowerCase() == lower);
-  }
-
-  void _toggleEstadoToken(String state) {
-    final current = _parseEstadoTokens(_devOpsEstadosCtrl.text);
-    final lower = state.toLowerCase();
-    final existsIdx = current.indexWhere((s) => s.toLowerCase() == lower);
-    if (existsIdx >= 0) {
-      current.removeAt(existsIdx);
-    } else {
-      current.add(state);
-    }
-    setState(() {
-      _devOpsEstadosCtrl.text = current.join(', ');
-    });
-    _fetchTickets(resetPage: true);
-  }
-
   bool _isWorkItemTypeTokenSelected(String type) {
     final lower = type.toLowerCase();
     return _parseEstadoTokens(
@@ -3277,6 +3475,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     setState(() {
       _devOpsWorkItemTypesCtrl.text = current.join(', ');
     });
+    unawaited(_loadAvailableDevOpsStates());
     _fetchTickets(resetPage: true);
   }
 
@@ -3344,20 +3543,27 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     Color inputBorderColor,
     bool isDark,
   ) {
-    final quickStates = <String>[
-      'Prueba',
-      'En Curso',
-      'Hecho',
-      'Closed',
-      ..._observedDevOpsStates.where(
-        (s) => !const [
-          'prueba',
-          'en curso',
-          'hecho',
-          'closed',
-        ].contains(s.toLowerCase()),
-      ),
-    ];
+    final seenStates = <String>{};
+    final quickStateOptions = <AzureDevOpsWorkItemStateOption>[];
+    for (final st in _availableDevOpsStates) {
+      final clean = st.name.trim();
+      if (clean.isNotEmpty && seenStates.add(clean.toLowerCase())) {
+        quickStateOptions.add(st);
+      }
+    }
+    for (final s in _observedDevOpsStates) {
+      final clean = s.trim();
+      if (clean.isNotEmpty && seenStates.add(clean.toLowerCase())) {
+        quickStateOptions.add(AzureDevOpsWorkItemStateOption(name: clean));
+      }
+    }
+    if (quickStateOptions.isEmpty) {
+      for (final fallback in const ['Nuevo', 'Desarrollo', 'Prueba', 'Hecho']) {
+        if (seenStates.add(fallback.toLowerCase())) {
+          quickStateOptions.add(AzureDevOpsWorkItemStateOption(name: fallback));
+        }
+      }
+    }
 
     final seenWiTypes = <String>{};
     final quickWiTypes = <String>[];
@@ -3394,122 +3600,20 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         ),
         const SizedBox(height: 8),
 
-        // Tarjeta compacta de "Ocultar finalizados"
-        Tooltip(
-          message: 'Ocultar work items finalizados (Hecho / Closed)',
-          child: InkWell(
-            key: const ValueKey('devops_hide_finished_toggle'),
-            borderRadius: BorderRadius.circular(8),
-            onTap: () {
-              setState(() => _hideFinishedDevOps = !_hideFinishedDevOps);
-              _fetchTickets(resetPage: true);
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: _hideFinishedDevOps
-                    ? devOpsAccent.withValues(alpha: isDark ? 0.2 : 0.1)
-                    : inputBg,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: _hideFinishedDevOps
-                      ? devOpsAccent.withValues(alpha: 0.6)
-                      : inputBorderColor,
-                  width: 0.9,
-                ),
-              ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 15,
-                    height: 15,
-                    child: Checkbox(
-                      value: _hideFinishedDevOps,
-                      visualDensity: VisualDensity.compact,
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      onChanged: (v) {
-                        setState(() => _hideFinishedDevOps = v ?? false);
-                        _fetchTickets(resetPage: true);
-                      },
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Ocultar finalizados',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: _hideFinishedDevOps
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: _hideFinishedDevOps
-                            ? devOpsAccent
-                            : cs.onSurface,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    'Hecho / Closed',
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-
         _buildSidebarFieldLabel('ESTADOS DEVOPS', cs),
-        SizedBox(
-          height: 32,
-          child: TextField(
-            key: const ValueKey('devops_estados_filter_field'),
-            controller: _devOpsEstadosCtrl,
-            focusNode: _devOpsEstadosFocus,
-            onChanged: (_) => _onFilterChanged(),
-            onSubmitted: (_) => _fetchTickets(resetPage: true),
-            style: const TextStyle(fontSize: 12, height: 1.2),
-            decoration: _buildCompactFilterInputDecoration(
-              cs: cs,
-              inputBg: inputBg,
-              inputBorderColor: inputBorderColor,
-              isDark: isDark,
-              hintText: 'Ej. Prueba, En Curso...',
-              prefixIcon: Icons.flag_outlined,
-              prefixColor: devOpsAccent,
-              showClear: _devOpsEstadosCtrl.text.isNotEmpty,
-              clearTooltip: 'Limpiar estados DevOps',
-              onClear: () {
-                setState(() => _devOpsEstadosCtrl.clear());
-                _fetchTickets(resetPage: true);
-              },
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 5,
-          runSpacing: 5,
-          children: [
-            for (final state in quickStates.take(8))
-              FilterChip(
-                label: Text(state, style: const TextStyle(fontSize: 11)),
-                selected: _isEstadoTokenSelected(state),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                labelPadding: const EdgeInsets.symmetric(horizontal: 2),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                showCheckmark: false,
-                onSelected: (_) => _toggleEstadoToken(state),
-              ),
-          ],
+        DevOpsStateMultiSelector(
+          triggerKey: const ValueKey('devops_states_selector'),
+          availableStates: quickStateOptions,
+          selectedStates: _parseEstadoTokens(_devOpsEstadosCtrl.text),
+          placeholder: 'Todos los estados',
+          presetLabel: 'Activos',
+          presetStates: const ['Nuevo', 'Prueba', 'Desarrollo'],
+          onChanged: (states) {
+            setState(() {
+              _devOpsEstadosCtrl.text = states.join(', ');
+            });
+            _fetchTickets(resetPage: true);
+          },
         ),
         const SizedBox(height: 10),
 
@@ -3535,6 +3639,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
               clearTooltip: 'Limpiar tipos de Work Item',
               onClear: () {
                 setState(() => _devOpsWorkItemTypesCtrl.clear());
+                unawaited(_loadAvailableDevOpsStates());
                 _fetchTickets(resetPage: true);
               },
             ),
@@ -3810,124 +3915,156 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         ),
       );
     } else {
-      mainContent = _viewMode == DeployTicketViewMode.list
+      final listOrGrid = _viewMode == DeployTicketViewMode.list
           ? _buildTicketsList(cs, divColor, isDark)
           : _buildGridView(cs, divColor, isDark);
+      mainContent = AnimatedOpacity(
+        opacity: _loading ? 0.55 : 1.0,
+        duration: const Duration(milliseconds: 160),
+        child: IgnorePointer(ignoring: _loading, child: listOrGrid),
+      );
     }
 
     final showInspector = canShowInspector && _inspectorOpen;
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final sidebarReserve = _advancedFiltersExpanded
-            ? _filtersSidebarWidth
-            : 0.0;
-        const minCenterWidth = 340.0;
-        final availableForInspector =
-            constraints.maxWidth - sidebarReserve - minCenterWidth - 8.0;
-        final maxByRatio = ((constraints.maxWidth - sidebarReserve) * 0.65)
-            .clamp(_minInspectorWidth, _maxInspectorWidth);
-        final effectiveMax = availableForInspector < maxByRatio
-            ? availableForInspector
-            : maxByRatio;
-        final effectiveWidth = effectiveMax <= 260.0
-            ? 260.0
-            : _inspectorWidth.clamp(
-                _minInspectorWidth.clamp(260.0, effectiveMax),
-                effectiveMax.clamp(260.0, _maxInspectorWidth),
-              );
-        final maxAllowed = effectiveMax.clamp(
-          _minInspectorWidth.clamp(
-            260.0,
-            effectiveMax.clamp(260.0, _maxInspectorWidth),
-          ),
+        final maxByRatio = (constraints.maxWidth * 0.85).clamp(
+          _minInspectorWidth.clamp(260.0, constraints.maxWidth),
           _maxInspectorWidth,
         );
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        final effectiveMax = (constraints.maxWidth - 24.0) < maxByRatio
+            ? (constraints.maxWidth - 24.0)
+            : maxByRatio;
+        final safeMax = effectiveMax < 260.0 ? 260.0 : effectiveMax;
+        final effectiveMin = _minInspectorWidth.clamp(260.0, safeMax);
+        final effectiveWidth = _inspectorWidth.clamp(effectiveMin, safeMax);
+        final maxAllowed = safeMax.clamp(effectiveMin, _maxInspectorWidth);
+
+        return Stack(
+          fit: StackFit.expand,
+          clipBehavior: Clip.hardEdge,
           children: [
-            _buildAdvancedFiltersSidebar(cs, divColor, isDark),
-            Expanded(child: mainContent),
-            if (canShowInspector)
-              AnimatedBuilder(
-                animation: _inspectorAnimCtrl,
-                builder: (context, child) {
-                  if (_inspectorAnimCtrl.isDismissed && !showInspector) {
-                    return const SizedBox.shrink();
-                  }
-                  final widthT = _isResizingInspector
-                      ? (showInspector ? 1.0 : 0.0)
-                      : _inspectorWidthFactor.value;
-                  return ClipRect(
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      widthFactor: widthT.clamp(0.0, 1.0),
-                      child: RepaintBoundary(
-                        child: SlideTransition(
-                          position: _inspectorSlideAnim,
-                          child: FadeTransition(
-                            opacity: _inspectorFadeAnim,
-                            child: child,
-                          ),
+            Positioned.fill(child: mainContent),
+            // Backdrop modal semitransparente para cerrar el lateral al hacer clic fuera
+            AnimatedBuilder(
+              animation: Listenable.merge([
+                _filtersSidebarAnimCtrl,
+                _inspectorAnimCtrl,
+              ]),
+              builder: (context, _) {
+                final inspectorT = canShowInspector
+                    ? _inspectorAnimCtrl.value
+                    : 0.0;
+                final filtersT = _filtersSidebarAnimCtrl.value;
+                final t = inspectorT > filtersT ? inspectorT : filtersT;
+                final anyOpen =
+                    _advancedFiltersExpanded ||
+                    (canShowInspector && _inspectorOpen);
+                if (t <= 0.001 && !anyOpen) {
+                  return const SizedBox.shrink();
+                }
+                return Positioned.fill(
+                  child: IgnorePointer(
+                    ignoring: !anyOpen,
+                    child: GestureDetector(
+                      key: const ValueKey('deploy_tickets_side_modal_backdrop'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _closeActiveSideModal,
+                      child: ColoredBox(
+                        color: Colors.black.withValues(
+                          alpha: (isDark ? 0.42 : 0.24) * t.clamp(0.0, 1.0),
                         ),
                       ),
                     ),
-                  );
-                },
-                child: SizedBox(
-                  height: constraints.maxHeight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      DevOpsPanelResizeHandle(
-                        key: const ValueKey(
-                          'deploy_tickets_inspector_resize_handle',
+                  ),
+                );
+              },
+            ),
+            // Drawer modal izquierdo: Filtros avanzados
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              child: _buildAdvancedFiltersSidebar(cs, divColor, isDark),
+            ),
+            // Drawer modal derecho: Inspector Ficha Local / Azure DevOps
+            if (canShowInspector)
+              Positioned(
+                right: 0,
+                top: 0,
+                bottom: 0,
+                child: AnimatedBuilder(
+                  animation: _inspectorAnimCtrl,
+                  builder: (context, child) {
+                    if (_inspectorAnimCtrl.isDismissed && !showInspector) {
+                      return const SizedBox.shrink();
+                    }
+                    return RepaintBoundary(
+                      child: SlideTransition(
+                        position: _inspectorSlideAnim,
+                        child: FadeTransition(
+                          opacity: _inspectorFadeAnim,
+                          child: child,
                         ),
-                        onDrag: (dx) {
-                          setState(() {
-                            _isResizingInspector = true;
-                            _inspectorWidth = (_inspectorWidth - dx).clamp(
-                              _minInspectorWidth,
-                              maxAllowed,
+                      ),
+                    );
+                  },
+                  child: SizedBox(
+                    height: constraints.maxHeight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        DevOpsPanelResizeHandle(
+                          key: const ValueKey(
+                            'deploy_tickets_inspector_resize_handle',
+                          ),
+                          onDrag: (dx) {
+                            setState(() {
+                              _inspectorWidth = (_inspectorWidth - dx).clamp(
+                                _minInspectorWidth,
+                                maxAllowed,
+                              );
+                            });
+                          },
+                          onDragEnd: () {
+                            _savePreference(
+                              _prefKeyInspectorWidth,
+                              _inspectorWidth,
                             );
-                          });
-                        },
-                        onDragEnd: () {
-                          setState(() => _isResizingInspector = false);
-                          _savePreference(
-                            _prefKeyInspectorWidth,
-                            _inspectorWidth,
-                          );
-                        },
-                        onDoubleTap: () {
-                          setState(() {
-                            _isResizingInspector = false;
-                            _inspectorWidth = _defaultInspectorWidth;
-                          });
-                          _savePreference(
-                            _prefKeyInspectorWidth,
-                            _inspectorWidth,
-                          );
-                        },
-                      ),
-                      Container(
-                        key: const ValueKey('deploy_tickets_inspector_panel'),
-                        width: effectiveWidth,
-                        decoration: BoxDecoration(
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(
-                                alpha: isDark ? 0.24 : 0.06,
-                              ),
-                              blurRadius: 12,
-                              offset: const Offset(-2, 0),
-                            ),
-                          ],
+                          },
+                          onDoubleTap: () {
+                            setState(() {
+                              _inspectorWidth = _defaultInspectorWidth;
+                            });
+                            _savePreference(
+                              _prefKeyInspectorWidth,
+                              _inspectorWidth,
+                            );
+                          },
                         ),
-                        child: _buildTicketDetailPanel(cs, divColor, isDark),
-                      ),
-                    ],
+                        Container(
+                          key: const ValueKey('deploy_tickets_inspector_panel'),
+                          width: effectiveWidth,
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF1E1E22)
+                                : cs.surface,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: isDark ? 0.45 : 0.18,
+                                ),
+                                blurRadius: 24,
+                                offset: const Offset(-6, 0),
+                              ),
+                            ],
+                          ),
+                          child: _buildTicketDetailPanel(cs, divColor, isDark),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -4125,6 +4262,36 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (wiId != null)
+                  IconButton(
+                    tooltip: 'Cambiar estado Work Item #$wiId',
+                    icon: const Icon(
+                      Icons.published_with_changes_rounded,
+                      size: 16,
+                      color: Color(0xFF0078D4),
+                    ),
+                    onPressed: () => _openQuickStateChangeDialog(ticket),
+                  ),
+                if (wiId != null && _hasCertificationCommentBox(ticket))
+                  IconButton(
+                    tooltip: 'Certificación Work Item #$wiId',
+                    icon: Icon(
+                      Icons.verified_outlined,
+                      size: 16,
+                      color: Colors.teal.shade400,
+                    ),
+                    onPressed: () => _openQuickCertificationDialog(ticket),
+                  ),
+                if (wiId != null)
+                  IconButton(
+                    tooltip: 'Comentarios Work Item #$wiId',
+                    icon: Icon(
+                      Icons.forum_outlined,
+                      size: 16,
+                      color: Colors.amber.shade700,
+                    ),
+                    onPressed: () => _openQuickCommentsDialog(ticket),
+                  ),
                 if (ticket.id.isNotEmpty)
                   IconButton(
                     tooltip: 'Sincronizar con Azure DevOps',
@@ -4426,6 +4593,17 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                               hasRepository: _resolveRemoteRepoUrl(
                                 ticket,
                               ).isNotEmpty,
+                              onChangeWorkItemState: wiId != null
+                                  ? () => _openQuickStateChangeDialog(ticket)
+                                  : null,
+                              onCertifyWorkItem:
+                                  wiId != null &&
+                                      _hasCertificationCommentBox(ticket)
+                                  ? () => _openQuickCertificationDialog(ticket)
+                                  : null,
+                              onCommentWorkItem: wiId != null
+                                  ? () => _openQuickCommentsDialog(ticket)
+                                  : null,
                               onCreateHotfix: () => _createHotfixBranch(ticket),
                               onPushHotfix: () => _pushHotfix(ticket),
                               onOpenRepository: () =>
@@ -4436,6 +4614,40 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                                   _openTicketRootDirectory(ticket),
                               onCopyIndex: () => _copyTicketIndexTxt(ticket),
                             ),
+                            if (wiId != null)
+                              IconButton(
+                                tooltip: 'Cambiar estado Work Item #$wiId',
+                                icon: const Icon(
+                                  Icons.published_with_changes_rounded,
+                                  size: 15,
+                                  color: Color(0xFF0078D4),
+                                ),
+                                onPressed: () =>
+                                    _openQuickStateChangeDialog(ticket),
+                              ),
+                            if (wiId != null &&
+                                _hasCertificationCommentBox(ticket))
+                              IconButton(
+                                tooltip: 'Certificación Work Item #$wiId',
+                                icon: Icon(
+                                  Icons.verified_outlined,
+                                  size: 15,
+                                  color: Colors.teal.shade400,
+                                ),
+                                onPressed: () =>
+                                    _openQuickCertificationDialog(ticket),
+                              ),
+                            if (wiId != null)
+                              IconButton(
+                                tooltip: 'Comentarios Work Item #$wiId',
+                                icon: Icon(
+                                  Icons.forum_outlined,
+                                  size: 15,
+                                  color: Colors.amber.shade700,
+                                ),
+                                onPressed: () =>
+                                    _openQuickCommentsDialog(ticket),
+                              ),
                             if (_resolveRemoteRepoUrl(ticket).isNotEmpty)
                               IconButton(
                                 tooltip: 'Ir al repositorio Git',
@@ -4610,6 +4822,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
               ],
             ),
           ),
+          if (resolvedWorkItemId != null)
+            _buildInspectorQuickActionsBar(
+              ticket: t,
+              workItemId: resolvedWorkItemId,
+              cs: cs,
+              divColor: divColor,
+              isDark: isDark,
+            ),
           Expanded(
             child: _inspectorMode == _InspectorMode.devOps
                 ? _buildDevOpsInspectorContent(
@@ -4625,6 +4845,107 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     );
   }
 
+  Widget _buildInspectorQuickActionsBar({
+    required DeployTicket? ticket,
+    required int workItemId,
+    required ColorScheme cs,
+    required Color divColor,
+    required bool isDark,
+  }) {
+    final showCert = _hasCertificationCommentBox(ticket);
+    return Container(
+      key: const ValueKey('deploy_tickets_inspector_quick_actions_bar'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: isDark
+            ? Colors.white.withValues(alpha: 0.025)
+            : cs.surfaceContainerLow.withValues(alpha: 0.7),
+        border: Border(bottom: BorderSide(color: divColor, width: 0.8)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            _buildInspectorQuickActionChip(
+              key: const ValueKey('inspector_quick_state_btn'),
+              icon: Icons.published_with_changes_rounded,
+              color: const Color(0xFF0078D4),
+              label: 'Estado',
+              tooltip: 'Cambiar estado del Work Item #$workItemId',
+              isDark: isDark,
+              onPressed: () =>
+                  _openQuickStateChangeForWorkItem(workItemId, ticket: ticket),
+            ),
+            if (showCert) ...[
+              const SizedBox(width: 6),
+              _buildInspectorQuickActionChip(
+                key: const ValueKey('inspector_quick_cert_btn'),
+                icon: Icons.verified_outlined,
+                color: Colors.teal.shade400,
+                label: 'Certificación',
+                tooltip: 'Editar certificación del Work Item #$workItemId',
+                isDark: isDark,
+                onPressed: () => _openQuickCertificationForWorkItem(
+                  workItemId,
+                  ticket: ticket,
+                ),
+              ),
+            ],
+            const SizedBox(width: 6),
+            _buildInspectorQuickActionChip(
+              key: const ValueKey('inspector_quick_comments_btn'),
+              icon: Icons.forum_outlined,
+              color: Colors.amber.shade700,
+              label: 'Comentarios',
+              tooltip:
+                  'Ver histórico y agregar comentarios al Work Item #$workItemId',
+              isDark: isDark,
+              onPressed: () =>
+                  _openQuickCommentsForWorkItem(workItemId, ticket: ticket),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInspectorQuickActionChip({
+    Key? key,
+    required IconData icon,
+    required Color color,
+    required String label,
+    required String tooltip,
+    required bool isDark,
+    required VoidCallback onPressed,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: OutlinedButton.icon(
+        key: key,
+        onPressed: onPressed,
+        icon: Icon(icon, size: 14, color: color),
+        label: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: isDark ? Colors.white.withValues(alpha: 0.9) : color,
+          ),
+        ),
+        style: OutlinedButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          backgroundColor: color.withValues(alpha: isDark ? 0.14 : 0.08),
+          side: BorderSide(
+            color: color.withValues(alpha: isDark ? 0.42 : 0.32),
+          ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        ),
+      ),
+    );
+  }
+
   Widget _buildDevOpsInspectorContent(
     DeployTicket? ticket,
     int? workItemId,
@@ -4633,7 +4954,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   ) {
     if (workItemId != null) {
       return AzureDevOpsWorkItemPanel(
-        key: ValueKey('devops_wi_panel_$workItemId'),
+        key: ValueKey(
+          'devops_wi_panel_${workItemId}_$_devOpsInspectorRefreshTick',
+        ),
         workItemId: workItemId,
         ticketDespliegueId: ticket?.id,
         knownStates: _observedDevOpsStates,
@@ -5666,6 +5989,13 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     );
   }
 
+  String _formatUpdatedTime(DateTime dt) {
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final ss = dt.second.toString().padLeft(2, '0');
+    return '$hh:$mm:$ss';
+  }
+
   Widget _buildPaginationBar(ColorScheme cs, Color divColor, bool isDark) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -5681,6 +6011,41 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                 : 'Página $_page (${_items.length} elementos mostrados)',
             style: const TextStyle(fontSize: 12, color: Colors.grey),
           ),
+          if (_loading) ...[
+            const SizedBox(width: 10),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 11,
+                  height: 11,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: cs.primary,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  'Actualizando...',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: cs.primary,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ] else if (_lastUpdatedAt != null) ...[
+            const SizedBox(width: 10),
+            Text(
+              'Actualizado ${_formatUpdatedTime(_lastUpdatedAt!)}',
+              key: const ValueKey('deploy_tickets_last_updated_label'),
+              style: TextStyle(
+                fontSize: 11,
+                color: isDark ? Colors.white54 : Colors.black45,
+              ),
+            ),
+          ],
           const SizedBox(width: 14),
           Row(
             mainAxisSize: MainAxisSize.min,

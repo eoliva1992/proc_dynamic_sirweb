@@ -77,7 +77,96 @@ class DevOpsMarkdownEditor extends StatefulWidget {
 class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   static const _kImageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'};
 
+  static const List<({String title, List<String> emojis})> _kEmojiCategories = [
+    (
+      title: 'Estado y revisión',
+      emojis: [
+        '✅',
+        '❌',
+        '⚠️',
+        '🚫',
+        '🔴',
+        '🟡',
+        '🟢',
+        '🔵',
+        '🚀',
+        '🛠️',
+        '🐛',
+        '🔧',
+        '🧪',
+        '📦',
+        '🔍',
+        '📌',
+      ],
+    ),
+    (
+      title: 'Reacciones',
+      emojis: [
+        '👍',
+        '👎',
+        '👏',
+        '🙌',
+        '👌',
+        '🤝',
+        '💪',
+        '🎉',
+        '🔥',
+        '⭐',
+        '💡',
+        '🙏',
+        '👀',
+        '💬',
+        '🤔',
+        '💯',
+      ],
+    ),
+    (
+      title: 'Caras',
+      emojis: [
+        '😀',
+        '😊',
+        '😄',
+        '😅',
+        '😉',
+        '😎',
+        '🤩',
+        '🥳',
+        '😐',
+        '😕',
+        '😟',
+        '😢',
+        '😤',
+        '🤯',
+        '😴',
+        '🫡',
+      ],
+    ),
+    (
+      title: 'Trabajo y docs',
+      emojis: [
+        '📝',
+        '📄',
+        '📎',
+        '📁',
+        '🔗',
+        '📊',
+        '📈',
+        '🕒',
+        '📅',
+        '🔒',
+        '🔑',
+        '💻',
+        '🗄️',
+        '⚡',
+        '🎯',
+        '🏁',
+      ],
+    ),
+  ];
+
   FocusNode? _ownedFocusNode;
+  final GlobalKey _emojiBtnKey = GlobalKey();
+  OverlayEntry? _emojiOverlayEntry;
   FocusNode get _effectiveFocusNode =>
       widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
 
@@ -123,6 +212,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
   @override
   void dispose() {
+    _removeEmojiOverlay();
     _effectiveFocusNode.removeListener(_handleFocusChange);
     _ownedFocusNode?.dispose();
     widget.controller.removeListener(_handleTextChange);
@@ -305,6 +395,159 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     }
   }
 
+  void _removeEmojiOverlay() {
+    final entry = _emojiOverlayEntry;
+    _emojiOverlayEntry = null;
+    if (entry != null) {
+      entry.remove();
+      entry.dispose();
+    }
+  }
+
+  void _toggleEmojiPicker() {
+    if (_emojiOverlayEntry != null) {
+      _removeEmojiOverlay();
+      return;
+    }
+
+    final btnContext = _emojiBtnKey.currentContext;
+    if (btnContext == null) return;
+    final overlayState = Overlay.maybeOf(context);
+    final overlayBox = overlayState?.context.findRenderObject() as RenderBox?;
+    final btnBox = btnContext.findRenderObject() as RenderBox?;
+    if (overlayState == null || overlayBox == null || btnBox == null) return;
+
+    final btnTopLeft = btnBox.localToGlobal(Offset.zero, ancestor: overlayBox);
+    final overlaySize = overlayBox.size;
+    const double popupWidth = 316;
+    const double popupMaxHeight = 280;
+    const double margin = 8;
+
+    double left = btnTopLeft.dx;
+    if (left + popupWidth > overlaySize.width - margin) {
+      left = (overlaySize.width - popupWidth - margin).clamp(
+        margin,
+        double.infinity,
+      );
+    }
+
+    final spaceBelow =
+        overlaySize.height - (btnTopLeft.dy + btnBox.size.height) - margin;
+    final showAbove =
+        spaceBelow < popupMaxHeight && btnTopLeft.dy > popupMaxHeight;
+    final top = showAbove
+        ? (btnTopLeft.dy - popupMaxHeight - 4).clamp(margin, double.infinity)
+        : (btnTopLeft.dy + btnBox.size.height + 4).clamp(
+            margin,
+            (overlaySize.height - popupMaxHeight - margin).clamp(
+              margin,
+              double.infinity,
+            ),
+          );
+
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    final entry = OverlayEntry(
+      builder: (_) => Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _removeEmojiOverlay,
+              child: const SizedBox.expand(),
+            ),
+          ),
+          Positioned(
+            left: left,
+            top: top,
+            child: Material(
+              elevation: 10,
+              color: isDark ? const Color(0xFF1F222A) : cs.surface,
+              surfaceTintColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(
+                  color: cs.outlineVariant.withValues(
+                    alpha: isDark ? 0.55 : 0.75,
+                  ),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: popupWidth,
+                  maxHeight: popupMaxHeight,
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < _kEmojiCategories.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 8),
+                        Text(
+                          _kEmojiCategories[i].title,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 2,
+                          runSpacing: 2,
+                          children: _kEmojiCategories[i].emojis.map((emoji) {
+                            return InkWell(
+                              onTap: () {
+                                _removeEmojiOverlay();
+                                if (mounted) {
+                                  _insertTextAtCursor(emoji);
+                                }
+                              },
+                              borderRadius: BorderRadius.circular(6),
+                              child: SizedBox(
+                                width: 34,
+                                height: 32,
+                                child: Center(
+                                  child: Text(
+                                    emoji,
+                                    style: const TextStyle(fontSize: 17),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    _emojiOverlayEntry = entry;
+    overlayState.insert(entry);
+  }
+
+  Widget _buildEmojiPickerButton(BuildContext context, bool isDark) {
+    return KeyedSubtree(
+      key: _emojiBtnKey,
+      child: _MarkdownToolbarBtn(
+        icon: Icons.emoji_emotions_outlined,
+        tooltip: 'Insertar emoji',
+        onTap: _toggleEmojiPicker,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -315,6 +558,8 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
     final borderColor = _draggingImage
         ? cs.primary
+        : widget.isExpanded
+        ? cs.primary.withValues(alpha: 0.78)
         : _focused
         ? cs.primary.withValues(alpha: 0.85)
         : widget.isModified
@@ -413,9 +658,11 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
           color: borderColor,
-          width: _draggingImage ? 2.0 : (_focused ? 1.5 : 1.0),
+          width: _draggingImage
+              ? 2.0
+              : ((_focused || widget.isExpanded) ? 1.5 : 1.0),
         ),
-        boxShadow: _focused || _draggingImage
+        boxShadow: _focused || _draggingImage || widget.isExpanded
             ? [
                 BoxShadow(
                   color: cs.primary.withValues(
@@ -436,6 +683,77 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                 ? MainAxisSize.max
                 : MainAxisSize.min,
             children: [
+              if (widget.isExpanded)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: isDark ? 0.20 : 0.10),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: cs.primary.withValues(
+                          alpha: isDark ? 0.38 : 0.28,
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.open_in_full_rounded,
+                        size: 13,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Vista expandida',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: cs.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '· Otras secciones ocultas temporalmente',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (widget.onToggleExpand != null)
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            foregroundColor: cs.primary,
+                          ),
+                          onPressed: widget.onToggleExpand,
+                          icon: const Icon(
+                            Icons.close_fullscreen_rounded,
+                            size: 13,
+                          ),
+                          label: const Text(
+                            'Restaurar',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               // Cabecera: título + indicación opcional + pills Vista previa / Escribir + Maximizar
               Container(
                 padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
@@ -544,7 +862,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                           IconButton(
                             tooltip: widget.isExpanded
                                 ? 'Restaurar tamaño'
-                                : 'Maximizar caja de comentario',
+                                : 'Maximizar editor',
                             iconSize: 16,
                             visualDensity: VisualDensity.compact,
                             constraints: const BoxConstraints(
@@ -680,6 +998,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                                     ? null
                                     : _pickAndInsertImage,
                               ),
+                              _buildEmojiPickerButton(context, isDark),
                             ],
                           ),
                         ),

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show PointerDeviceKind;
 
@@ -8,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:proc_dynamic_sirweb/app_navigator.dart';
+import 'package:proc_dynamic_sirweb/models/azure_devops_models.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
 import 'package:proc_dynamic_sirweb/providers/procedimientos_provider.dart';
 import 'package:proc_dynamic_sirweb/services/azure_devops_auth_service.dart';
@@ -16,6 +18,7 @@ import 'package:proc_dynamic_sirweb/services/connection_status_service.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_exporter_service.dart';
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_pases_views.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_editor_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_order_tab.dart';
@@ -31,6 +34,7 @@ void main() {
     DeployTicketService.setHttpClientForTesting(null);
     NoteService.setHttpClientForTesting(null);
     AzureDevOpsService.setHttpClientForTesting(null);
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
     AzureDevOpsAuthService.instance.resetInMemoryState();
   });
 
@@ -38,6 +42,7 @@ void main() {
     DeployTicketService.setHttpClientForTesting(null);
     NoteService.setHttpClientForTesting(null);
     AzureDevOpsService.setHttpClientForTesting(null);
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
     ConnectionStatusService.instance.stopHeartbeatForTesting();
   });
 
@@ -282,6 +287,12 @@ dbconfig:
 
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
+
+      // Abrir el modal lateral del inspector para acceder a la pestaña "Artefactos"
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
 
       // Ir a la pestaña "Artefactos" del inspector
       final artifactsTab = find.text('Artefactos (1)');
@@ -1288,7 +1299,13 @@ dbconfig:
         equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
       );
 
-      // 4) Cambiar a vista Tarjetas (Cuadrícula) y probar botón y menú contextual
+      // 4) Cerrar el modal lateral del inspector antes de interactuar con la vista Tarjetas
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_side_modal_backdrop')),
+      );
+      await tester.pumpAndSettle();
+
+      // Cambiar a vista Tarjetas (Cuadrícula) y probar botón y menú contextual
       await tester.tap(find.byTooltip('Vista Tarjetas'));
       await tester.pumpAndSettle();
 
@@ -1373,6 +1390,16 @@ dbconfig:
       expect(find.text('Tickets Locales'), findsNothing);
       expect(find.text('Pases Consolidados (DevOps)'), findsNothing);
 
+      // El modal lateral del inspector inicia cerrado y se abre bajo demanda
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+
       // 2) Switch lateral: Ficha Local / Azure DevOps
       expect(find.text('Ficha Local'), findsOneWidget);
       expect(find.text('Azure DevOps'), findsOneWidget);
@@ -1419,7 +1446,7 @@ dbconfig:
   );
 
   testWidgets(
-    'DeployTicketsBrowserDialog filtra por estados DevOps y Ocultar finalizados reiniciando pagina=1',
+    'DeployTicketsBrowserDialog carga estados reales de Azure DevOps en el sidebar sin toggle Ocultar finalizados y reinicia pagina=1',
     (tester) async {
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -1427,6 +1454,11 @@ dbconfig:
         tester.view.resetPhysicalSize();
         tester.view.resetDevicePixelRatio();
       });
+
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-123',
+      );
 
       final capturedPasesRequests = <Map<String, String>>[];
 
@@ -1463,6 +1495,29 @@ dbconfig:
 
       AzureDevOpsService.setHttpClientForTesting(
         MockClient((request) async {
+          if (request.url.path.contains('/workitem-states')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                  {
+                    'name': 'Prueba',
+                    'color': 'f2cb1d',
+                    'category': 'InProgress',
+                  },
+                  {'name': 'Hecho', 'color': '339933', 'category': 'Completed'},
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           if (request.url.path.contains('/pases-registrados')) {
             capturedPasesRequests.add(
               Map<String, String>.from(request.url.queryParameters),
@@ -1525,22 +1580,45 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      // Activar toggle "Ocultar finalizados"
-      await tester.tap(
+      // No debe existir toggle aparte de "Ocultar finalizados"; el selector
+      // multi-selección agrupa todos los estados reales (incluyendo Hecho)
+      expect(
         find.byKey(const ValueKey('devops_hide_finished_toggle')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('devops_states_selector')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('devops_state_option_nuevo')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_desarrollo')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_hecho')),
+        findsOneWidget,
+      );
+
+      // Seleccionar estado "Prueba" en el popover
+      await tester.tap(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
       );
       await tester.pumpAndSettle();
 
-      expect(capturedPasesRequests, isNotEmpty);
-      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
-      expect(capturedPasesRequests.last['pagina'], '1');
-
-      // Seleccionar chip de estado "Prueba"
-      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      // Cerrar el popover tocando fuera
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
+      expect(capturedPasesRequests, isNotEmpty);
       expect(capturedPasesRequests.last['estados'], 'Prueba');
-      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
+      expect(capturedPasesRequests.last.containsKey('excluirEstados'), isFalse);
       expect(capturedPasesRequests.last.containsKey('workItemTypes'), isFalse);
       expect(capturedPasesRequests.last['pagina'], '1');
 
@@ -1558,7 +1636,7 @@ dbconfig:
         'Product Backlog Item',
       );
       expect(capturedPasesRequests.last['estados'], 'Prueba');
-      expect(capturedPasesRequests.last['excluirEstados'], 'Hecho,Closed');
+      expect(capturedPasesRequests.last.containsKey('excluirEstados'), isFalse);
       expect(capturedPasesRequests.last['pagina'], '1');
 
       await tester.tap(find.byKey(const ValueKey('devops_wi_type_chip_bug')));
@@ -1683,8 +1761,36 @@ dbconfig:
         }),
       );
 
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-123',
+      );
+
       AzureDevOpsService.setHttpClientForTesting(
         MockClient((request) async {
+          if (request.url.path.contains('/workitem-states')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                  {
+                    'name': 'Prueba',
+                    'color': 'f2cb1d',
+                    'category': 'InProgress',
+                  },
+                  {'name': 'Hecho', 'color': '339933', 'category': 'Completed'},
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           if (request.url.path.contains('/pases-registrados')) {
             capturedPasesRequests.add(
               Map<String, String>.from(request.url.queryParameters),
@@ -1710,7 +1816,7 @@ dbconfig:
         }),
       );
 
-      // 1) Abrir diálogo y aplicar filtros DevOps (estado + tipo WI + ocultar finalizados)
+      // 1) Abrir diálogo y aplicar filtros DevOps (estado + tipo WI)
       await tester.pumpWidget(
         MaterialApp(
           navigatorKey: rootNavigatorKey,
@@ -1724,12 +1830,13 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const ValueKey('devops_states_selector')));
+      await tester.pumpAndSettle();
       await tester.tap(
-        find.byKey(const ValueKey('devops_hide_finished_toggle')),
+        find.byKey(const ValueKey('devops_state_option_prueba')),
       );
       await tester.pumpAndSettle();
-
-      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       final pbiChip = find.byKey(
@@ -1758,7 +1865,10 @@ dbconfig:
 
       expect(capturedPasesRequests, isNotEmpty);
       expect(capturedPasesRequests.first['estados'], 'Prueba');
-      expect(capturedPasesRequests.first['excluirEstados'], 'Hecho,Closed');
+      expect(
+        capturedPasesRequests.first.containsKey('excluirEstados'),
+        isFalse,
+      );
       expect(
         capturedPasesRequests.first['workItemTypes'],
         'Product Backlog Item',
@@ -1782,7 +1892,13 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      expect(capturedPasesRequests, isEmpty);
+      // Sin filtros DevOps activos, la consulta principal vuelve a tickets locales
+      // y cualquier enriquecimiento silencioso de DevOps no envía estados ni tipos WI.
+      for (final req in capturedPasesRequests) {
+        expect(req.containsKey('estados'), isFalse);
+        expect(req.containsKey('workItemTypes'), isFalse);
+        expect(req.containsKey('excluirEstados'), isFalse);
+      }
       expect(capturedLocalRequests, isNotEmpty);
       expect(capturedLocalRequests.first.containsKey('usuarioCrea'), isFalse);
       expect(capturedLocalRequests.first.containsKey('fechaDesde'), isFalse);
@@ -1831,6 +1947,23 @@ dbconfig:
 
       AzureDevOpsService.setHttpClientForTesting(
         MockClient((request) async {
+          if (request.url.path.contains('/workitem-states')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'states': [
+                    {'name': 'Nuevo', 'color': 'b2b2b2'},
+                    {'name': 'Desarrollo', 'color': '007acc'},
+                    {'name': 'Prueba', 'color': 'f2cb1d'},
+                    {'name': 'Hecho', 'color': '339933'},
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
           if (request.url.path.contains('/pases-registrados')) {
             capturedPasesRequests.add(
               Map<String, String>.from(request.url.queryParameters),
@@ -1893,7 +2026,13 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.widgetWithText(FilterChip, 'Prueba'));
+      await tester.tap(find.byKey(const ValueKey('devops_states_selector')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       expect(capturedPasesRequests, isNotEmpty);
@@ -1995,15 +2134,7 @@ dbconfig:
         findsNothing,
       );
 
-      // El inspector derecho inicia visible y puede colapsarse/abrirse con animación
-      expect(
-        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
-      );
-      await tester.pumpAndSettle();
+      // El inspector derecho inicia cerrado y puede abrirse/cerrarse como modal superpuesto
       expect(
         find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
         findsNothing,
@@ -2015,6 +2146,14 @@ dbconfig:
       expect(
         find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
         findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
       );
 
       // Abrir modal flotante de calendario "Desde", ingresar fecha manual YYYY-MM-DD y confirmar
@@ -2044,6 +2183,947 @@ dbconfig:
         findsNothing,
       );
       expect(capturedLocalRequests.last['fechaDesde'], '2026-01-15');
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog muestra ambos laterales como modales superpuestos sin comprimir la lista, con backdrop, Esc y exclusividad',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      // Incluso si existieran flags viejas en SharedPreferences, ambos modales inician cerrados
+      SharedPreferences.setMockInitialValues({
+        'deploy_tickets_browser_inspector_open': true,
+        'deploy_tickets_browser_advanced_filters_open': true,
+      });
+
+      final mockClient = MockClient((request) async {
+        if (request.url.path.contains('/tools/ticket-despliegue') &&
+            request.method == 'GET') {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'items': [
+                  {
+                    'id': 'tk-modal-1',
+                    'numeroSolicitud': 'SR-90001',
+                    'tipoSolicitud': 'Mesa Ayuda',
+                    'autoriza': 'AUT01',
+                    'usuarioCrea': 'EOLIVA',
+                    'database': 'DESA',
+                    'databaseDestino': 'PROD',
+                    'artefactos': [],
+                  },
+                ],
+                'total': 1,
+                'pagina': 1,
+                'tamanoPagina': 20,
+                'totalPaginas': 1,
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+      DeployTicketService.setHttpClientForTesting(mockClient);
+
+      bool dialogClosed = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: DeployTicketsBrowserDialog(
+              onClose: () => dialogClosed = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Ambos laterales inician cerrados y sin backdrop
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_side_modal_backdrop')),
+        findsNothing,
+      );
+
+      final listFinder = find.byType(ListView).first;
+      final listWidthClosed = tester.getSize(listFinder).width;
+
+      // 2) Abrir modal izquierdo (Filtros avanzados): no comprime la lista y muestra backdrop
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_side_modal_backdrop')),
+        findsOneWidget,
+      );
+      expect(tester.getSize(listFinder).width, closeTo(listWidthClosed, 0.5));
+
+      // 3) Exclusividad: abrir Inspector cierra Filtros avanzados automáticamente
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_advanced_panel')),
+        findsNothing,
+      );
+      expect(tester.getSize(listFinder).width, closeTo(listWidthClosed, 0.5));
+
+      // 4) Presionar Escape cierra primero el modal lateral sin cerrar el browser
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
+      );
+      expect(dialogClosed, isFalse);
+
+      // 5) Reabrir y cerrar haciendo clic en el backdrop
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsOneWidget,
+      );
+      await tester.tapAt(const Offset(260, 450));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_inspector_panel')),
+        findsNothing,
+      );
+      expect(dialogClosed, isFalse);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog expone Estado, Certificación y Comentarios en la barra superior del lateral y Comentarios en la fila',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.setHttpClientForTesting(null);
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-browser-quick-actions-test',
+      );
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue') &&
+              request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'id': 'tk-qa-1',
+                      'numeroSolicitud': '45010',
+                      'tipoSolicitud': 'Mesa Ayuda',
+                      'autoriza': 'AUT01',
+                      'usuarioCrea': 'EOLIVA',
+                      'database': 'DESA',
+                      'databaseDestino': 'PROD',
+                      'azureDevOpsWorkItemId': 45010,
+                      'artefactos': [],
+                    },
+                  ],
+                  'total': 1,
+                  'pagina': 1,
+                  'tamanoPagina': 20,
+                  'totalPaginas': 1,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/azure-devops/auth/estado') &&
+              request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'authenticated': true,
+                  'mode': 'pat',
+                  'organizationUrl': 'https://dev.azure.com/demo',
+                  'project': 'SIRWEB',
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (request.url.path.contains(
+                '/tools/azure-devops/pases-registrados',
+              ) &&
+              request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'ticketDespliegueId': 'tk-qa-1',
+                      'workItemId': 45010,
+                      'estadoVinculo': 'Vinculado',
+                      'workItem': {
+                        'id': 45010,
+                        'rev': 3,
+                        'workItemType': 'Solicitud Mesa Ayuda',
+                        'title': 'Pase QA con certificación',
+                        'state': 'Prueba',
+                        'tags': ['SIRWEB'],
+                      },
+                    },
+                  ],
+                  'total': 1,
+                  'pagina': 1,
+                  'tamanoPagina': 20,
+                  'totalPaginas': 1,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (request.url.path.endsWith('/workitems/45010/metadata') &&
+              request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'states': [
+                    {
+                      'name': 'Prueba',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Custom.Certificacion',
+                      'name': 'Certificación',
+                      'type': 'html',
+                      'alwaysRequired': false,
+                      'allowedValues': [],
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) En la fila de la consulta aparecen Estado, Certificación y Comentarios
+      expect(find.byTooltip('Cambiar estado Work Item #45010'), findsOneWidget);
+      expect(find.byTooltip('Certificación Work Item #45010'), findsOneWidget);
+      expect(find.byTooltip('Comentarios Work Item #45010'), findsOneWidget);
+
+      // 2) Al abrir el modal lateral (Inspector), la barra superior muestra los 3 accesos rápidos
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(
+          const ValueKey('deploy_tickets_inspector_quick_actions_bar'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inspector_quick_state_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inspector_quick_cert_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inspector_quick_comments_btn')),
+        findsOneWidget,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog muestra indicador de carga al refrescar con datos visibles, trae tickets nuevos y actualiza fechaHasta de preset relativo',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        DeployTicketService.setHttpClientForTesting(null);
+        ConnectionStatusService.instance.stopHeartbeatForTesting();
+      });
+
+      final today = DateTime.now();
+      final todayIso =
+          '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+
+      // Simular un preset relativo guardado de hace 10 días (fechaHasta vieja)
+      SharedPreferences.setMockInitialValues({
+        'deploy_tickets_browser_filters_v1': jsonEncode({
+          'usuarioCrea': '',
+          'fechaDesde': '2026-08-27',
+          'fechaHasta': '2026-11-27',
+          'datePreset': '3m',
+        }),
+      });
+
+      final capturedUris = <Uri>[];
+      Completer<http.Response>? secondLoadCompleter;
+      var callCount = 0;
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          capturedUris.add(req.url);
+          callCount++;
+          if (callCount == 1) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'id': 'tk-old-1',
+                      'version': 1,
+                      'tipoSolicitud': 'Solicitud Mesa Ayuda',
+                      'numeroSolicitud': '88001',
+                      'autoriza': 'QA',
+                      'usuarioCrea': 'EOLIVA',
+                      'database': 'DESA',
+                      'databaseDestino': 'QA',
+                    },
+                  ],
+                  'total': 1,
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+
+          secondLoadCompleter = Completer<http.Response>();
+          return secondLoadCompleter!.future;
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Al restaurar preset '3m' viejo, fechaHasta debe haberse actualizado a hoy
+      expect(capturedUris.length, 1);
+      expect(capturedUris.first.queryParameters['fechaHasta'], todayIso);
+      expect(find.text('88001'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_last_updated_label')),
+        findsOneWidget,
+      );
+
+      // Pulsar Refrescar: mientras responde el backend, deben verse la barra,
+      // el texto "Actualizando..." y el botón deshabilitado con spinner
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_refresh_btn')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_loading_bar')),
+        findsOneWidget,
+      );
+      expect(find.text('Actualizando...'), findsOneWidget);
+      final refreshBtnDuringLoad = tester.widget<IconButton>(
+        find.byKey(const ValueKey('deploy_tickets_refresh_btn')),
+      );
+      expect(refreshBtnDuringLoad.onPressed, isNull);
+
+      // Completar la recarga devolviendo el ticket nuevo
+      secondLoadCompleter!.complete(
+        http.Response(
+          jsonEncode({
+            'success': true,
+            'data': {
+              'items': [
+                {
+                  'id': 'tk-new-2',
+                  'version': 1,
+                  'tipoSolicitud': 'Solicitud Mesa Ayuda',
+                  'numeroSolicitud': '88002',
+                  'autoriza': 'QA',
+                  'usuarioCrea': 'EOLIVA',
+                  'database': 'DESA',
+                  'databaseDestino': 'QA',
+                },
+                {
+                  'id': 'tk-old-1',
+                  'version': 1,
+                  'tipoSolicitud': 'Solicitud Mesa Ayuda',
+                  'numeroSolicitud': '88001',
+                  'autoriza': 'QA',
+                  'usuarioCrea': 'EOLIVA',
+                  'database': 'DESA',
+                  'databaseDestino': 'QA',
+                },
+              ],
+              'total': 2,
+              'pagina': 1,
+              'top': 25,
+              'tieneSiguiente': false,
+              'tienePrevio': false,
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        ),
+      );
+
+      await tester.pumpAndSettle();
+
+      // Desaparece la barra de carga y aparece el ticket nuevo
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_loading_bar')),
+        findsNothing,
+      );
+      expect(find.text('88002'), findsOneWidget);
+      expect(find.text('88001'), findsOneWidget);
+      expect(capturedUris.length, 2);
+      expect(capturedUris.last.queryParameters['pagina'], '1');
+      expect(capturedUris.last.queryParameters['fechaHasta'], todayIso);
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView precarga Asignado a desde authContext y permite alternar Mis WI / limpiar',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      final capturedQueries = <Map<String, String>>[];
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({'success': true, 'data': []}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Precargado desde authContext.email y enviado en el primer fetch
+      expect(capturedQueries.length, 1);
+      expect(capturedQueries[0]['assignedTo'], 'eoliva@empresa.com');
+      final assignedField = tester.widget<TextField>(
+        find.byKey(const ValueKey('candidates_assigned_to_field')),
+      );
+      expect(assignedField.controller?.text, 'eoliva@empresa.com');
+      final myWiChip = tester.widget<FilterChip>(
+        find.byKey(const ValueKey('candidates_my_wi_chip')),
+      );
+      expect(myWiChip.selected, isTrue);
+
+      // 2) Tocar "Mis WI" desactiva el filtro y omite assignedTo en el query
+      await tester.tap(find.byKey(const ValueKey('candidates_my_wi_chip')));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.length, 2);
+      expect(capturedQueries[1].containsKey('assignedTo'), isFalse);
+      expect(assignedField.controller?.text, isEmpty);
+
+      // Debe persistir '' explícito en SharedPreferences
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('azure_devops_candidates_filters_v1');
+      expect(savedRaw, isNotNull);
+      final savedMap = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      expect(savedMap['assignedTo'], '');
+
+      // 3) Tocar "Mis WI" nuevamente restaura el usuario desde authContext
+      await tester.tap(find.byKey(const ValueKey('candidates_my_wi_chip')));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.length, 3);
+      expect(capturedQueries[2]['assignedTo'], 'eoliva@empresa.com');
+      expect(assignedField.controller?.text, 'eoliva@empresa.com');
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView carga estados reales, marca Nuevo/Prueba/Desarrollo por defecto, incluye Hecho en el mismo grupo y muestra metadatos en tarjeta',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      final capturedQueries = <Map<String, String>>[];
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitem-states') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                  {
+                    'name': 'Prueba',
+                    'color': 'f2cb1d',
+                    'category': 'InProgress',
+                  },
+                  {'name': 'Hecho', 'color': '339933', 'category': 'Completed'},
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9123,
+                    'rev': 4,
+                    'workItemType': 'Solicitud Mesa Ayuda',
+                    'title': 'Corregir validación de endoso',
+                    'state': 'Desarrollo',
+                    'assignedTo': 'Edison Oliva',
+                    'createdBy': 'Carlos Líder',
+                    'createdDate': '2026-12-05T15:20:00',
+                    'tags': ['Pase'],
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) No existe chip aparte "Ocultar Hecho"; por defecto marca Nuevo, Prueba, Desarrollo
+      expect(
+        find.byKey(const ValueKey('candidates_hide_finished_chip')),
+        findsNothing,
+      );
+      expect(capturedQueries.length, 1);
+      expect(capturedQueries[0]['estados'], 'Nuevo, Prueba, Desarrollo');
+      expect(capturedQueries[0].containsKey('excluirEstados'), isFalse);
+
+      // La tarjeta muestra el tipo de WI como tag, quién asignó y la fecha formateada
+      expect(find.text('Solicitud Mesa Ayuda'), findsAtLeastNWidgets(1));
+      expect(find.text('Asignó: Carlos Líder'), findsOneWidget);
+      expect(find.text('05/12/2026 15:20'), findsOneWidget);
+
+      // 2) Abrir el selector multi-selección de estados y verificar que todos los
+      //    estados reales (incluyendo Hecho) están en la misma lista
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_states_selector')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('devops_state_option_nuevo')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_desarrollo')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_hecho')),
+        findsOneWidget,
+      );
+
+      // Tocar "Hecho" lo agrega a los estados activos
+      await tester.tap(find.byKey(const ValueKey('devops_state_option_hecho')));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.length, 2);
+      expect(capturedQueries[1]['estados'], 'Nuevo, Prueba, Desarrollo, Hecho');
+      expect(capturedQueries[1].containsKey('excluirEstados'), isFalse);
+
+      // 3) Tocar "Prueba" lo desmarca
+      await tester.tap(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.length, 3);
+      expect(capturedQueries[2]['estados'], 'Nuevo, Desarrollo, Hecho');
+
+      // Cerrar popover antes de finalizar el test
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Verifica persistencia en SharedPreferences
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('azure_devops_candidates_filters_v1');
+      final savedMap = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      expect(savedMap['estados'], 'Nuevo, Desarrollo, Hecho');
+      expect(savedMap.containsKey('hideFinished'), isFalse);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView muestra acciones rápidas (Estado, Certificación condicional y Comentarios) en tarjetas y sidebar overlay',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitem-states') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                  {
+                    'name': 'Prueba',
+                    'color': 'f2cb1d',
+                    'category': 'InProgress',
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9501,
+                    'rev': 3,
+                    'workItemType': 'Solicitud Mesa Ayuda',
+                    'title': 'Ajuste con certificación',
+                    'state': 'Prueba',
+                    'assignedTo': 'Edison Oliva',
+                  },
+                  {
+                    'id': 9502,
+                    'rev': 1,
+                    'workItemType': 'Bug',
+                    'title': 'Bug sin certificación',
+                    'state': 'Desarrollo',
+                    'assignedTo': 'Edison Oliva',
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/9501/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'states': [
+                    {
+                      'name': 'Prueba',
+                      'color': 'f2cb1d',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Custom.Certificacion',
+                      'name': 'Certificación',
+                      'type': 'html',
+                      'alwaysRequired': false,
+                      'allowedValues': [],
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/9502/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Bug',
+                  'states': [
+                    {
+                      'name': 'Desarrollo',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/9501') ||
+              req.url.path.endsWith('/workitems/9502')) {
+            final isCert = req.url.path.endsWith('/9501');
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': isCert ? 9501 : 9502,
+                    'rev': 3,
+                    'workItemType': isCert ? 'Solicitud Mesa Ayuda' : 'Bug',
+                    'title': isCert
+                        ? 'Ajuste con certificación'
+                        : 'Bug sin certificación',
+                    'state': isCert ? 'Prueba' : 'Desarrollo',
+                  },
+                  'comments': [],
+                  'relations': [],
+                  'attachments': [],
+                  'rawFields': {},
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.contains('/pipelines')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': [], 'releases': []},
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) En las tarjetas: #9501 tiene Estado, Certificación y Comentarios; #9502 solo Estado y Comentarios
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_state_btn_9501')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_cert_btn_9501')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_comments_btn_9501')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_state_btn_9502')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_cert_btn_9502')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('candidate_card_quick_comments_btn_9502')),
+        findsOneWidget,
+      );
+
+      // 2) Abrir sidebar overlay para #9501 (con certificación)
+      await tester.tap(find.text('Ajuste con certificación'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_actions_bar')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_state_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_cert_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_comments_btn')),
+        findsOneWidget,
+      );
+
+      // 3) Cerrar sidebar y abrir para #9502 (sin certificación)
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_inspector_close_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Bug sin certificación'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_state_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_cert_btn')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_comments_btn')),
+        findsOneWidget,
+      );
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },

@@ -85,6 +85,7 @@ class AzureDevOpsWorkItemSummary {
   final String? areaPath;
   final int? priority;
   final List<String> tags;
+  final String? createdDate;
   final String? changedDate;
   final String? webUrl;
   final bool tieneTicketDespliegueLocal;
@@ -105,6 +106,7 @@ class AzureDevOpsWorkItemSummary {
     this.areaPath,
     this.priority,
     this.tags = const [],
+    this.createdDate,
     this.changedDate,
     this.webUrl,
     this.tieneTicketDespliegueLocal = false,
@@ -137,6 +139,7 @@ class AzureDevOpsWorkItemSummary {
       areaPath: _readNullableString(json, ['areaPath', 'AreaPath']),
       priority: _readInt(json, ['priority', 'Priority']),
       tags: _readStringList(json, ['tags', 'Tags']),
+      createdDate: _readNullableString(json, ['createdDate', 'CreatedDate']),
       changedDate: _readNullableString(json, ['changedDate', 'ChangedDate']),
       webUrl: _readNullableString(json, ['webUrl', 'WebUrl']),
       tieneTicketDespliegueLocal: _readBool(json, [
@@ -416,6 +419,14 @@ class AzureDevOpsWorkItemTypeMetadata {
     keywords: const ['certificacion', 'certification', 'certificado'],
     excludeKeywords: const ['date', 'fecha', 'by', 'por'],
   );
+
+  /// Indica si este tipo de Work Item expone un campo de Certificación
+  /// editable como texto/Markdown (caja de comentarios de certificación,
+  /// excluyendo campos meramente booleanos).
+  bool get hasCertificationCommentBox {
+    final field = certificationField;
+    return field != null && !field.isBoolean;
+  }
 }
 
 class AzureDevOpsWorkItemDetail {

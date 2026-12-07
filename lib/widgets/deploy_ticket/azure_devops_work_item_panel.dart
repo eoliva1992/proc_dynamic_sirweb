@@ -73,6 +73,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   final FocusNode _comentarioFocusNode = FocusNode();
   bool _notificarComentario = true;
   bool _commentComposerMaximized = false;
+  // 'estado' | 'auditoria' | 'descripcion' | 'criterios' | 'resolucion' | 'certificacion' | null
+  String? _maximizedDetailEditor;
+  bool _attachmentCommentMaximized = false;
 
   // Secciones colapsables en la pestaña Detalle
   static const List<String> _kDetailSectionIds = [
@@ -484,6 +487,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       _motivoCtrl.clear();
       _estadoComentarioCtrl.clear();
       setState(() {
+        if (_maximizedDetailEditor == 'estado') {
+          _maximizedDetailEditor = null;
+        }
         _detail = detail.copyWith(summary: updated);
         _syncFormDefaults(updated);
       });
@@ -679,6 +685,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       _camposAdicionalesCtrl.clear();
       _patchComentarioCtrl.clear();
       setState(() {
+        if (_maximizedDetailEditor != null &&
+            _maximizedDetailEditor != 'estado') {
+          _maximizedDetailEditor = null;
+        }
         _detail = detail.copyWith(summary: updated);
         _syncFormDefaults(updated);
       });
@@ -749,6 +759,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       if (!mounted) return;
       if (uploadedCount > 0) {
         _adjuntoComentarioCtrl.clear();
+        if (_attachmentCommentMaximized) {
+          setState(() => _attachmentCommentMaximized = false);
+        }
         AppToast.success(
           uploadedCount == 1
               ? 'Archivo adjuntado a #${detail.summary.id}.'
@@ -1145,39 +1158,45 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
             children: [
               Row(
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: typeVisual.color.withValues(
-                        alpha: isDark ? 0.22 : 0.12,
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
                       ),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: typeVisual.color.withValues(alpha: 0.4),
-                        width: 0.8,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          typeVisual.icon,
-                          size: 12.5,
-                          color: typeVisual.color,
+                      decoration: BoxDecoration(
+                        color: typeVisual.color.withValues(
+                          alpha: isDark ? 0.22 : 0.12,
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          '${s.workItemType} #${s.id}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: typeVisual.color.withValues(alpha: 0.4),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            typeVisual.icon,
+                            size: 12.5,
                             color: typeVisual.color,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              '${s.workItemType} #${s.id}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: typeVisual.color,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -1712,6 +1731,269 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       (id) => _collapsedSections.contains(id),
     );
 
+    final stateActionRow = Row(
+      children: [
+        Checkbox(
+          value: _notificarEstado,
+          visualDensity: VisualDensity.compact,
+          onChanged: (v) => setState(() => _notificarEstado = v ?? true),
+        ),
+        const Expanded(
+          child: Text('Notificar involucrados', style: TextStyle(fontSize: 12)),
+        ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          onPressed: _submitting ? null : _submitStateChange,
+          icon: _submitting
+              ? const SizedBox(
+                  width: 13,
+                  height: 13,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Icon(Icons.check_rounded, size: 15),
+          label: const Text('Aplicar estado'),
+        ),
+      ],
+    );
+
+    final patchActionRow = Row(
+      children: [
+        Checkbox(
+          value: _notificarPatch,
+          visualDensity: VisualDensity.compact,
+          onChanged: (v) => setState(() => _notificarPatch = v ?? true),
+        ),
+        Expanded(
+          child: Text(
+            hasPending
+                ? 'Cambios pendientes · Notificar (rev ${s.rev})'
+                : 'Notificar involucrados (rev ${s.rev})',
+            style: TextStyle(
+              fontSize: 11.8,
+              fontWeight: hasPending ? FontWeight.w600 : FontWeight.normal,
+              color: hasPending ? cs.primary : cs.onSurfaceVariant,
+            ),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (hasPending) ...[
+          TextButton(
+            onPressed: _submitting ? null : _discardFieldChanges,
+            child: const Text('Descartar'),
+          ),
+          const SizedBox(width: 6),
+        ],
+        FilledButton.icon(
+          style: FilledButton.styleFrom(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          onPressed: _submitting ? null : _submitPatch,
+          icon: const Icon(Icons.save_outlined, size: 15),
+          label: const Text('Guardar cambios'),
+        ),
+      ],
+    );
+
+    final activeMaximizedDetail =
+        _maximizedDetailEditor == 'auditoria' && !hasPending
+        ? null
+        : _maximizedDetailEditor;
+
+    Widget wrapMaximizedEditor(Widget editor) {
+      return Column(
+        children: [
+          Expanded(
+            child: Container(
+              color: isDark ? const Color(0xFF17181E) : cs.surfaceContainerLow,
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+              child: editor,
+            ),
+          ),
+        ],
+      );
+    }
+
+    Widget buildAllowedValueChipsFooter(
+      AzureDevOpsWorkItemFieldDefinition field,
+      TextEditingController controller,
+    ) {
+      if (field.allowedValues.isEmpty) return patchActionRow;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: field.allowedValues.map((val) {
+              final selected =
+                  controller.text.trim().toLowerCase() == val.toLowerCase();
+              return ChoiceChip(
+                label: Text(val, style: const TextStyle(fontSize: 11)),
+                selected: selected,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => setState(() => controller.text = val),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 8),
+          patchActionRow,
+        ],
+      );
+    }
+
+    if (activeMaximizedDetail == 'estado') {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-state-comment-${s.id}'),
+          title: 'Comentario del cambio de estado (opcional)',
+          referenceName: 'System.History',
+          helperText:
+              'Se registra en Discussion / Comentarios (System.History) junto al cambio de estado.',
+          icon: Icons.chat_bubble_outline_rounded,
+          controller: _estadoComentarioCtrl,
+          hintText:
+              'Escribe el contexto del cambio de estado en Markdown (Ctrl+V o arrastra imágenes)...',
+          emptyPreviewText: 'Sin comentario para este cambio de estado.',
+          startInPreviewWhenNotEmpty: false,
+          minLines: 3,
+          maxLines: 8,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: stateActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'auditoria') {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-patch-comment-${s.id}'),
+          title: 'Comentario de auditoría (opcional)',
+          referenceName: 'System.History',
+          helperText:
+              'Se registra en Discussion / Comentarios al guardar los campos modificados.',
+          icon: Icons.history_edu_outlined,
+          controller: _patchComentarioCtrl,
+          hintText:
+              'Motivo de la actualización en Markdown (Ctrl+V o arrastra imágenes)...',
+          emptyPreviewText: 'Sin comentario de auditoría.',
+          startInPreviewWhenNotEmpty: false,
+          minLines: 2,
+          maxLines: 5,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: patchActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'descripcion') {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-desc-${s.id}'),
+          title: 'Descripción',
+          referenceName: 'System.Description',
+          icon: Icons.notes_rounded,
+          controller: _descripcionCtrl,
+          hintText:
+              'Escribe la descripción en Markdown (soporta encabezados, listas, código, enlaces e imágenes)...',
+          isModified: _descripcionCtrl.text != _origDescripcion,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: patchActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'criterios') {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-ac-${s.id}-${acField.referenceName}'),
+          title: acField.name.isNotEmpty
+              ? acField.name
+              : 'Criterios de Aceptación',
+          referenceName: acField.referenceName,
+          icon: Icons.fact_check_outlined,
+          controller: _criteriosAceptacionCtrl,
+          hintText: 'Escribe los criterios de aceptación en Markdown...',
+          isModified: _criteriosAceptacionCtrl.text != _origCriteriosAceptacion,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: patchActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'resolucion' && resField != null) {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-dyn-${s.id}-${resField.referenceName}'),
+          title: resField.name,
+          referenceName: resField.referenceName,
+          icon: Icons.build_circle_outlined,
+          controller: _resolucionCtrl,
+          hintText: 'Escribe ${resField.name.toLowerCase()} en Markdown...',
+          isModified: _resolucionCtrl.text != _origResolucion,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: buildAllowedValueChipsFooter(resField, _resolucionCtrl),
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'certificacion' &&
+        certField != null &&
+        !certField.isBoolean) {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-dyn-${s.id}-${certField.referenceName}'),
+          title: certField.name,
+          referenceName: certField.referenceName,
+          icon: Icons.verified_outlined,
+          controller: _certificacionCtrl,
+          hintText: 'Escribe ${certField.name.toLowerCase()} en Markdown...',
+          isModified: _certificacionCtrl.text != _origCertificacion,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: buildAllowedValueChipsFooter(certField, _certificacionCtrl),
+        ),
+      );
+    }
+
     return Column(
       children: [
         // Barra compacta de control de secciones (Colapsar todo / Expandir todo)
@@ -1735,15 +2017,19 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                 color: cs.onSurfaceVariant,
               ),
               const SizedBox(width: 6),
-              Text(
-                'Secciones (${_kDetailSectionIds.length - _collapsedSections.length}/${_kDetailSectionIds.length} visibles)',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
+              Expanded(
+                child: Text(
+                  'Secciones (${_kDetailSectionIds.length - _collapsedSections.length}/${_kDetailSectionIds.length} visibles)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 6),
               TextButton.icon(
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
@@ -2026,45 +2312,15 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       startInPreviewWhenNotEmpty: false,
                       minLines: 3,
                       maxLines: 8,
+                      showExpandToggle: true,
+                      isExpanded: false,
+                      onToggleExpand: () =>
+                          setState(() => _maximizedDetailEditor = 'estado'),
                       onUploadImage: _uploadInlineImage,
                       onChanged: () => setState(() {}),
                     ),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Checkbox(
-                          value: _notificarEstado,
-                          visualDensity: VisualDensity.compact,
-                          onChanged: (v) =>
-                              setState(() => _notificarEstado = v ?? true),
-                        ),
-                        const Expanded(
-                          child: Text(
-                            'Notificar involucrados',
-                            style: TextStyle(fontSize: 12),
-                          ),
-                        ),
-                        FilledButton.icon(
-                          style: FilledButton.styleFrom(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                          ),
-                          onPressed: _submitting ? null : _submitStateChange,
-                          icon: _submitting
-                              ? const SizedBox(
-                                  width: 13,
-                                  height: 13,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(Icons.check_rounded, size: 15),
-                          label: const Text('Aplicar estado'),
-                        ),
-                      ],
-                    ),
+                    stateActionRow,
                   ],
                 ),
               ),
@@ -2088,6 +2344,11 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       hintText:
                           'Escribe la descripción en Markdown (soporta encabezados, listas, código, enlaces e imágenes)...',
                       isModified: _descripcionCtrl.text != _origDescripcion,
+                      showExpandToggle: true,
+                      isExpanded: false,
+                      onToggleExpand: () => setState(
+                        () => _maximizedDetailEditor = 'descripcion',
+                      ),
                       onUploadImage: _uploadInlineImage,
                       onChanged: () => setState(() {}),
                     ),
@@ -2105,6 +2366,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       isModified:
                           _criteriosAceptacionCtrl.text !=
                           _origCriteriosAceptacion,
+                      showExpandToggle: true,
+                      isExpanded: false,
+                      onToggleExpand: () =>
+                          setState(() => _maximizedDetailEditor = 'criterios'),
                       onUploadImage: _uploadInlineImage,
                       onChanged: () => setState(() {}),
                     ),
@@ -2115,6 +2380,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                         controller: _resolucionCtrl,
                         icon: Icons.build_circle_outlined,
                         isModified: _resolucionCtrl.text != _origResolucion,
+                        showExpandToggle: true,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'resolucion',
+                        ),
                       ),
                     ],
                     if (certField != null) ...[
@@ -2131,6 +2400,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                             : (_certificacionCtrl.text != _origCertificacion),
                         onBoolChanged: (v) =>
                             setState(() => _certificacionBoolValue = v),
+                        showExpandToggle: true,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'certificacion',
+                        ),
                       ),
                     ],
                   ],
@@ -2376,53 +2649,16 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                   startInPreviewWhenNotEmpty: false,
                   minLines: 2,
                   maxLines: 5,
+                  showExpandToggle: true,
+                  isExpanded: false,
+                  onToggleExpand: () =>
+                      setState(() => _maximizedDetailEditor = 'auditoria'),
                   onUploadImage: _uploadInlineImage,
                   onChanged: () => setState(() {}),
                 ),
                 const SizedBox(height: 8),
               ],
-              Row(
-                children: [
-                  Checkbox(
-                    value: _notificarPatch,
-                    visualDensity: VisualDensity.compact,
-                    onChanged: (v) =>
-                        setState(() => _notificarPatch = v ?? true),
-                  ),
-                  Expanded(
-                    child: Text(
-                      hasPending
-                          ? 'Cambios pendientes · Notificar (rev ${s.rev})'
-                          : 'Notificar involucrados (rev ${s.rev})',
-                      style: TextStyle(
-                        fontSize: 11.8,
-                        fontWeight: hasPending
-                            ? FontWeight.w600
-                            : FontWeight.normal,
-                        color: hasPending ? cs.primary : cs.onSurfaceVariant,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (hasPending) ...[
-                    TextButton(
-                      onPressed: _submitting ? null : _discardFieldChanges,
-                      child: const Text('Descartar'),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    onPressed: _submitting ? null : _submitPatch,
-                    icon: const Icon(Icons.save_outlined, size: 15),
-                    label: const Text('Guardar cambios'),
-                  ),
-                ],
-              ),
+              patchActionRow,
             ],
           ),
         ),
@@ -2437,6 +2673,8 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     bool? boolValue,
     bool isModified = false,
     ValueChanged<bool>? onBoolChanged,
+    bool showExpandToggle = false,
+    VoidCallback? onToggleExpand,
   }) {
     final cs = Theme.of(context).colorScheme;
     if (field.isBoolean && onBoolChanged != null) {
@@ -2487,6 +2725,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           controller: controller,
           hintText: 'Escribe ${field.name.toLowerCase()} en Markdown...',
           isModified: isModified,
+          showExpandToggle: showExpandToggle,
+          isExpanded: false,
+          onToggleExpand: onToggleExpand,
           minLines: 4,
           maxLines: 14,
           onUploadImage: _uploadInlineImage,
@@ -3041,231 +3282,243 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     final isDark = theme.brightness == Brightness.dark;
     final attachments = detail.attachments;
 
-    return Column(
-      children: [
-        Expanded(
-          child: attachments.isEmpty
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.attach_file_rounded,
-                        size: 34,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.45),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Sin archivos adjuntos en este Work Item.',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: attachments.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) {
-                    final att = attachments[index];
-                    final isBusy = _busyAttachmentId == att.id;
-                    final sizeLabel = _formatFileSize(att.size);
-                    return Material(
-                      color: isDark
-                          ? cs.surfaceContainerLow.withValues(alpha: 0.7)
-                          : cs.surfaceContainerLowest,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        side: BorderSide(
-                          color: cs.outlineVariant.withValues(
-                            alpha: isDark ? 0.35 : 0.55,
-                          ),
-                        ),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: InkWell(
-                        onTap: att.id.isEmpty || isBusy
-                            ? null
-                            : () => showAzureDevOpsAttachmentPreviewDialog(
-                                context,
-                                attachment: att,
-                              ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                _iconForFileName(att.fileName),
-                                size: 20,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      att.fileName,
-                                      style: const TextStyle(
-                                        fontSize: 12.2,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    if (sizeLabel.isNotEmpty ||
-                                        (att.comment != null &&
-                                            att.comment!.isNotEmpty))
-                                      Text(
-                                        [
-                                          if (sizeLabel.isNotEmpty) sizeLabel,
-                                          if (att.comment != null &&
-                                              att.comment!.isNotEmpty)
-                                            att.comment!,
-                                        ].join(' · '),
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: cs.onSurfaceVariant,
-                                        ),
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                  ],
-                                ),
-                              ),
-                              if (isBusy)
-                                const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 8),
-                                  child: SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  ),
-                                )
-                              else ...[
-                                IconButton(
-                                  tooltip: 'Visualizar archivo',
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(
-                                    Icons.visibility_outlined,
-                                    size: 17,
-                                  ),
-                                  onPressed: att.id.isEmpty
-                                      ? null
-                                      : () =>
-                                            showAzureDevOpsAttachmentPreviewDialog(
-                                              context,
-                                              attachment: att,
-                                            ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Descargar archivo',
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(
-                                    Icons.download_rounded,
-                                    size: 17,
-                                  ),
-                                  onPressed: att.id.isEmpty
-                                      ? null
-                                      : () => _downloadAttachment(att),
-                                ),
-                                IconButton(
-                                  tooltip: 'Eliminar adjunto',
-                                  visualDensity: VisualDensity.compact,
-                                  icon: Icon(
-                                    Icons.delete_outline_rounded,
-                                    size: 17,
-                                    color: cs.error,
-                                  ),
-                                  onPressed: att.id.isEmpty
-                                      ? null
-                                      : () => _deleteAttachment(att),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-        ),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: isDark
-                ? cs.surfaceContainerLow.withValues(alpha: 0.8)
-                : cs.surfaceContainerLow,
-            border: Border(
-              top: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.45)),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              DevOpsMarkdownEditor(
-                key: ValueKey('wi-attach-comment-${detail.summary.id}'),
-                title: 'Comentario del adjunto (opcional)',
-                referenceName: 'AttachedFile.attributes.comment',
-                helperText:
-                    'Se guarda como descripción del archivo en Adjuntos (no crea un comentario en Discussion).',
-                icon: Icons.attach_file_rounded,
-                controller: _adjuntoComentarioCtrl,
-                hintText: 'Ej. Evidencia de certificación QA...',
-                emptyPreviewText: 'Sin descripción del adjunto.',
-                startInPreviewWhenNotEmpty: false,
-                minLines: 2,
-                maxLines: 5,
-                onUploadImage: _uploadInlineImage,
-                onChanged: () => setState(() {}),
-                footer: Row(
-                  children: [
-                    Checkbox(
-                      value: _notificarAdjunto,
-                      visualDensity: VisualDensity.compact,
-                      onChanged: (v) =>
-                          setState(() => _notificarAdjunto = v ?? true),
-                    ),
-                    const Expanded(
-                      child: Text(
-                        'Notificar involucrados',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      onPressed: _uploadingAttachment
-                          ? null
-                          : _pickAndUploadAttachments,
-                      icon: _uploadingAttachment
-                          ? const SizedBox(
-                              width: 13,
-                              height: 13,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.upload_file_rounded, size: 15),
-                      label: const Text('Adjuntar archivo'),
-                    ),
-                  ],
+    final attachmentComposer = Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isDark
+            ? cs.surfaceContainerLow.withValues(alpha: 0.8)
+            : cs.surfaceContainerLow,
+        border: _attachmentCommentMaximized
+            ? null
+            : Border(
+                top: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.45),
                 ),
               ),
-            ],
-          ),
+      ),
+      child: DevOpsMarkdownEditor(
+        key: ValueKey('wi-attach-comment-${detail.summary.id}'),
+        title: 'Comentario del adjunto (opcional)',
+        referenceName: 'AttachedFile.attributes.comment',
+        helperText:
+            'Se guarda como descripción del archivo en Adjuntos (no crea un comentario en Discussion).',
+        icon: Icons.attach_file_rounded,
+        controller: _adjuntoComentarioCtrl,
+        hintText: 'Ej. Evidencia de certificación QA...',
+        emptyPreviewText: 'Sin descripción del adjunto.',
+        startInPreviewWhenNotEmpty: false,
+        minLines: 2,
+        maxLines: 5,
+        fillAvailableHeight: _attachmentCommentMaximized,
+        showExpandToggle: true,
+        isExpanded: _attachmentCommentMaximized,
+        onToggleExpand: () => setState(
+          () => _attachmentCommentMaximized = !_attachmentCommentMaximized,
         ),
+        onUploadImage: _uploadInlineImage,
+        onChanged: () => setState(() {}),
+        footer: Row(
+          children: [
+            Checkbox(
+              value: _notificarAdjunto,
+              visualDensity: VisualDensity.compact,
+              onChanged: (v) => setState(() => _notificarAdjunto = v ?? true),
+            ),
+            const Expanded(
+              child: Text(
+                'Notificar involucrados',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onPressed: _uploadingAttachment
+                  ? null
+                  : _pickAndUploadAttachments,
+              icon: _uploadingAttachment
+                  ? const SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.upload_file_rounded, size: 15),
+              label: const Text('Adjuntar archivo'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    return Column(
+      children: [
+        if (!_attachmentCommentMaximized) ...[
+          Expanded(
+            child: attachments.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.attach_file_rounded,
+                          size: 34,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Sin archivos adjuntos en este Work Item.',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.all(12),
+                    itemCount: attachments.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final att = attachments[index];
+                      final isBusy = _busyAttachmentId == att.id;
+                      final sizeLabel = _formatFileSize(att.size);
+                      return Material(
+                        color: isDark
+                            ? cs.surfaceContainerLow.withValues(alpha: 0.7)
+                            : cs.surfaceContainerLowest,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          side: BorderSide(
+                            color: cs.outlineVariant.withValues(
+                              alpha: isDark ? 0.35 : 0.55,
+                            ),
+                          ),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: att.id.isEmpty || isBusy
+                              ? null
+                              : () => showAzureDevOpsAttachmentPreviewDialog(
+                                  context,
+                                  attachment: att,
+                                ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _iconForFileName(att.fileName),
+                                  size: 20,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        att.fileName,
+                                        style: const TextStyle(
+                                          fontSize: 12.2,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      if (sizeLabel.isNotEmpty ||
+                                          (att.comment != null &&
+                                              att.comment!.isNotEmpty))
+                                        Text(
+                                          [
+                                            if (sizeLabel.isNotEmpty) sizeLabel,
+                                            if (att.comment != null &&
+                                                att.comment!.isNotEmpty)
+                                              att.comment!,
+                                          ].join(' · '),
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                if (isBusy)
+                                  const Padding(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    child: SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    ),
+                                  )
+                                else ...[
+                                  IconButton(
+                                    tooltip: 'Visualizar archivo',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(
+                                      Icons.visibility_outlined,
+                                      size: 17,
+                                    ),
+                                    onPressed: att.id.isEmpty
+                                        ? null
+                                        : () =>
+                                              showAzureDevOpsAttachmentPreviewDialog(
+                                                context,
+                                                attachment: att,
+                                              ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Descargar archivo',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(
+                                      Icons.download_rounded,
+                                      size: 17,
+                                    ),
+                                    onPressed: att.id.isEmpty
+                                        ? null
+                                        : () => _downloadAttachment(att),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Eliminar adjunto',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 17,
+                                      color: cs.error,
+                                    ),
+                                    onPressed: att.id.isEmpty
+                                        ? null
+                                        : () => _deleteAttachment(att),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          attachmentComposer,
+        ] else
+          Expanded(child: attachmentComposer),
       ],
     );
   }

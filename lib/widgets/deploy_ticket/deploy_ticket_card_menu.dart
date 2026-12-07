@@ -17,6 +17,9 @@ class DeployTicketCardMenu extends StatefulWidget {
   final VoidCallback onCreateFolder;
   final VoidCallback? onOpenRootDir;
   final VoidCallback onCopyIndex;
+  final VoidCallback? onChangeWorkItemState;
+  final VoidCallback? onCertifyWorkItem;
+  final VoidCallback? onCommentWorkItem;
   final bool canPush;
   final bool hasRepository;
 
@@ -30,6 +33,9 @@ class DeployTicketCardMenu extends StatefulWidget {
     required this.onCreateFolder,
     this.onOpenRootDir,
     required this.onCopyIndex,
+    this.onChangeWorkItemState,
+    this.onCertifyWorkItem,
+    this.onCommentWorkItem,
     this.canPush = true,
     this.hasRepository = false,
   });
@@ -105,6 +111,45 @@ class _DeployTicketCardMenuState extends State<DeployTicketCardMenu> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          if (widget.onChangeWorkItemState != null ||
+                              widget.onCertifyWorkItem != null ||
+                              widget.onCommentWorkItem != null) ...[
+                            if (widget.onChangeWorkItemState != null)
+                              _MenuItem(
+                                icon: Icons.published_with_changes_rounded,
+                                iconColor: const Color(0xFF0078D4),
+                                label: 'Cambiar estado Work Item',
+                                onTap: () {
+                                  _controller.hide();
+                                  widget.onChangeWorkItemState!();
+                                },
+                              ),
+                            if (widget.onCertifyWorkItem != null)
+                              _MenuItem(
+                                icon: Icons.verified_outlined,
+                                iconColor: Colors.teal.shade400,
+                                label: 'Certificación Work Item',
+                                onTap: () {
+                                  _controller.hide();
+                                  widget.onCertifyWorkItem!();
+                                },
+                              ),
+                            if (widget.onCommentWorkItem != null)
+                              _MenuItem(
+                                icon: Icons.forum_outlined,
+                                iconColor: Colors.amber.shade700,
+                                label: 'Comentarios Work Item',
+                                onTap: () {
+                                  _controller.hide();
+                                  widget.onCommentWorkItem!();
+                                },
+                              ),
+                            Divider(
+                              height: 8,
+                              thickness: 0.8,
+                              color: borderColor,
+                            ),
+                          ],
                           _MenuItem(
                             icon: Icons.bolt_rounded,
                             iconColor: Colors.amber.shade700,

@@ -134,18 +134,34 @@ class _FloatingWindowAnimator extends StatefulWidget {
 
 class _FloatingWindowAnimatorState extends State<_FloatingWindowAnimator>
     with SingleTickerProviderStateMixin {
-  static const _kDuration = Duration(milliseconds: 220);
+  static const _kDuration = Duration(milliseconds: 250);
 
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
     duration: _kDuration,
-    reverseDuration: const Duration(milliseconds: 140),
+    reverseDuration: const Duration(milliseconds: 160),
   );
-  late final Animation<double> _curved = CurvedAnimation(
+  late final Animation<double> _opacity = CurvedAnimation(
     parent: _ctrl,
     curve: Curves.easeOutCubic,
     reverseCurve: Curves.easeInCubic,
   );
+  late final Animation<double> _scale = Tween<double>(begin: 0.94, end: 1.0)
+      .animate(
+        CurvedAnimation(
+          parent: _ctrl,
+          curve: Curves.easeOutBack,
+          reverseCurve: Curves.easeInCubic,
+        ),
+      );
+  late final Animation<Offset> _slide =
+      Tween<Offset>(begin: const Offset(0, 0.022), end: Offset.zero).animate(
+        CurvedAnimation(
+          parent: _ctrl,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        ),
+      );
 
   @override
   void initState() {
@@ -165,10 +181,10 @@ class _FloatingWindowAnimatorState extends State<_FloatingWindowAnimator>
   @override
   Widget build(BuildContext context) {
     final content = FadeTransition(
-      opacity: _curved,
-      child: ScaleTransition(
-        scale: Tween<double>(begin: 0.94, end: 1).animate(_curved),
-        child: widget.child,
+      opacity: _opacity,
+      child: SlideTransition(
+        position: _slide,
+        child: ScaleTransition(scale: _scale, child: widget.child),
       ),
     );
     final barrier = widget.barrierColor;
@@ -177,7 +193,7 @@ class _FloatingWindowAnimatorState extends State<_FloatingWindowAnimator>
       children: [
         Positioned.fill(
           child: FadeTransition(
-            opacity: _curved,
+            opacity: _opacity,
             child: GestureDetector(
               onTap: widget.onBarrierTap,
               behavior: HitTestBehavior.opaque,
@@ -209,6 +225,7 @@ Future<T?> showFloatingDialog<T>(
   builder, {
   Color barrierColor = const Color(0x8A000000),
   bool barrierDismissible = true,
+  bool animated = true,
 }) {
   final overlay = _resolveOverlay(context);
   if (overlay == null) {
@@ -221,39 +238,42 @@ Future<T?> showFloatingDialog<T>(
   final completer = Completer<T?>();
   late final OverlayEntry entry;
   var closed = false;
+  var closing = false;
+  final animKey = GlobalKey<_FloatingDialogLayerState<T>>();
 
-  void finish([T? result]) {
+  void removeEntry([T? result]) {
     if (closed) return;
     closed = true;
-    entry.remove();
-    entry.dispose();
+    try {
+      entry.remove();
+      entry.dispose();
+    } catch (_) {}
     if (!completer.isCompleted) completer.complete(result);
   }
 
+  void finish([T? result]) {
+    if (closed || closing) return;
+    final anim = animKey.currentState;
+    if (!animated || anim == null) {
+      removeEntry(result);
+      return;
+    }
+    closing = true;
+    anim.reverse().whenComplete(() => removeEntry(result));
+  }
+
   entry = OverlayEntry(
-    builder: (_) => Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            onTap: barrierDismissible ? () => finish(null) : null,
-            behavior: HitTestBehavior.opaque,
-            child: ColoredBox(color: barrierColor),
-          ),
-        ),
-        Navigator(
-          onGenerateRoute: (_) => PageRouteBuilder(
-            opaque: false,
-            pageBuilder: (innerContext, _, _) => _FloatingDialogLayer<T>(
-              onDisposed: () {
-                if (!completer.isCompleted) completer.complete(null);
-              },
-              onEscape: barrierDismissible ? () => finish(null) : null,
-              builder: builder,
-              close: finish,
-            ),
-          ),
-        ),
-      ],
+    builder: (_) => _FloatingDialogLayer<T>(
+      key: animKey,
+      animated: animated,
+      barrierColor: barrierColor,
+      barrierDismissible: barrierDismissible,
+      onDisposed: () {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+      onEscape: barrierDismissible ? () => finish(null) : null,
+      builder: builder,
+      close: finish,
     ),
   );
 
@@ -261,26 +281,59 @@ Future<T?> showFloatingDialog<T>(
   return completer.future;
 }
 
-class _FloatingDialogLayer<T> extends StatefulWidget {
-  const _FloatingDialogLayer({
-    required this.builder,
-    required this.close,
-    required this.onDisposed,
-    this.onEscape,
-  });
+/// Abre una ventana flotante interactiva (mover, redimensionar, minimizar al
+/// dock y maximizar) que además devuelve un `Future<T?>` al cerrarse.
+///
+/// A diferencia de [showFloatingDialog], NO impone barrera modal para que
+/// el usuario pueda minimizarla o moverla libremente y seguir trabajando en
+/// otras ventanas.
+Future<T?> showFloatingWindowResult<T>(
+  BuildContext context,
+  Widget Function(BuildContext context, void Function([T? result]) close)
+  builder, {
+  bool animated = true,
+}) {
+  final completer = Completer<T?>();
+  var resolved = false;
+  late final VoidCallback closeWindow;
 
-  final Widget Function(BuildContext context, void Function([T? result]) close)
-  builder;
-  final void Function([T? result]) close;
-  final VoidCallback onDisposed;
-  final VoidCallback? onEscape;
+  void finish([T? result]) {
+    if (resolved) return;
+    resolved = true;
+    closeWindow();
+    if (!completer.isCompleted) completer.complete(result);
+  }
 
-  @override
-  State<_FloatingDialogLayer<T>> createState() =>
-      _FloatingDialogLayerState<T>();
+  closeWindow = showFloatingWindow(
+    context,
+    (close) => _FloatingWindowResultScope<T>(
+      onDisposed: () {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+      builder: (ctx) => builder(ctx, finish),
+    ),
+    animated: animated,
+  );
+
+  return completer.future;
 }
 
-class _FloatingDialogLayerState<T> extends State<_FloatingDialogLayer<T>> {
+class _FloatingWindowResultScope<T> extends StatefulWidget {
+  const _FloatingWindowResultScope({
+    required this.builder,
+    required this.onDisposed,
+  });
+
+  final WidgetBuilder builder;
+  final VoidCallback onDisposed;
+
+  @override
+  State<_FloatingWindowResultScope<T>> createState() =>
+      _FloatingWindowResultScopeState<T>();
+}
+
+class _FloatingWindowResultScopeState<T>
+    extends State<_FloatingWindowResultScope<T>> {
   @override
   void dispose() {
     widget.onDisposed();
@@ -288,18 +341,141 @@ class _FloatingDialogLayerState<T> extends State<_FloatingDialogLayer<T>> {
   }
 
   @override
+  Widget build(BuildContext context) => widget.builder(context);
+}
+
+class _FloatingDialogLayer<T> extends StatefulWidget {
+  const _FloatingDialogLayer({
+    super.key,
+    required this.builder,
+    required this.close,
+    required this.onDisposed,
+    required this.barrierColor,
+    required this.barrierDismissible,
+    this.animated = true,
+    this.onEscape,
+  });
+
+  final Widget Function(BuildContext context, void Function([T? result]) close)
+  builder;
+  final void Function([T? result]) close;
+  final VoidCallback onDisposed;
+  final Color barrierColor;
+  final bool barrierDismissible;
+  final bool animated;
+  final VoidCallback? onEscape;
+
+  @override
+  State<_FloatingDialogLayer<T>> createState() =>
+      _FloatingDialogLayerState<T>();
+}
+
+class _FloatingDialogLayerState<T> extends State<_FloatingDialogLayer<T>>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 240),
+    reverseDuration: const Duration(milliseconds: 150),
+    value: widget.animated ? 0.0 : 1.0,
+  );
+  late final Animation<double> _barrierOpacity = CurvedAnimation(
+    parent: _ctrl,
+    curve: Curves.easeOutCubic,
+    reverseCurve: Curves.easeInCubic,
+  );
+  late final Animation<double> _contentOpacity = CurvedAnimation(
+    parent: _ctrl,
+    curve: const Interval(0.05, 1.0, curve: Curves.easeOutCubic),
+    reverseCurve: Curves.easeInCubic,
+  );
+  late final Animation<double> _scale = Tween<double>(begin: 0.94, end: 1.0)
+      .animate(
+        CurvedAnimation(
+          parent: _ctrl,
+          curve: Curves.easeOutBack,
+          reverseCurve: Curves.easeInCubic,
+        ),
+      );
+  late final Animation<Offset> _slide =
+      Tween<Offset>(begin: const Offset(0, 0.025), end: Offset.zero).animate(
+        CurvedAnimation(
+          parent: _ctrl,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        ),
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.animated) {
+      _ctrl.forward();
+    }
+  }
+
+  Future<void> reverse() {
+    if (!widget.animated || !mounted) return Future<void>.value();
+    return _ctrl.reverse();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    widget.onDisposed();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final onEscape = widget.onEscape;
-    Widget child = Center(
-      child: Builder(builder: (ctx) => widget.builder(ctx, widget.close)),
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: FadeTransition(
+            opacity: _barrierOpacity,
+            child: GestureDetector(
+              onTap: widget.barrierDismissible
+                  ? () => widget.close(null)
+                  : null,
+              behavior: HitTestBehavior.opaque,
+              child: ColoredBox(color: widget.barrierColor),
+            ),
+          ),
+        ),
+        Navigator(
+          onGenerateRoute: (_) => PageRouteBuilder(
+            opaque: false,
+            transitionDuration: Duration.zero,
+            reverseTransitionDuration: Duration.zero,
+            pageBuilder: (innerContext, _, _) {
+              Widget child = Center(
+                child: FadeTransition(
+                  opacity: _contentOpacity,
+                  child: SlideTransition(
+                    position: _slide,
+                    child: ScaleTransition(
+                      scale: _scale,
+                      child: Builder(
+                        builder: (ctx) => widget.builder(ctx, widget.close),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              if (onEscape != null) {
+                child = CallbackShortcuts(
+                  bindings: {
+                    const SingleActivator(LogicalKeyboardKey.escape): onEscape,
+                  },
+                  child: Focus(autofocus: true, child: child),
+                );
+              }
+              return child;
+            },
+          ),
+        ),
+      ],
     );
-    if (onEscape != null) {
-      child = CallbackShortcuts(
-        bindings: {const SingleActivator(LogicalKeyboardKey.escape): onEscape},
-        child: Focus(autofocus: true, child: child),
-      );
-    }
-    return child;
   }
 }
 

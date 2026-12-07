@@ -24,9 +24,76 @@ class AzureDevOpsService {
   static http.Client? _overrideClient;
   static http.Client get _client => _overrideClient ?? _defaultClient;
 
+  /// Caché en memoria de metadatos por `workItemType` (normalizado en minúsculas).
+  final Map<String, AzureDevOpsWorkItemTypeMetadata> _metadataByTypeCache = {};
+  final Set<String> _inFlightTypePrefetches = {};
+
+  /// Caché en memoria del listado real de estados por combinación normalizada de `workItemTypes`.
+  final Map<String, List<AzureDevOpsWorkItemStateOption>> _statesByTypesCache =
+      {};
+
   /// Permite inyectar un cliente HTTP en pruebas unitarias.
   static void setHttpClientForTesting(http.Client? client) {
     _overrideClient = client;
+  }
+
+  /// Limpia la caché de metadatos por tipo (útil en pruebas unitarias).
+  void clearMetadataCacheForTesting() {
+    _metadataByTypeCache.clear();
+    _inFlightTypePrefetches.clear();
+    _statesByTypesCache.clear();
+  }
+
+  static String _normalizeWorkItemTypeKey(String? workItemType) =>
+      (workItemType ?? '').trim().toLowerCase();
+
+  /// Retorna los metadatos cacheados para un `workItemType`, o `null` si aún no se han consultado.
+  AzureDevOpsWorkItemTypeMetadata? getCachedMetadataForType(
+    String? workItemType,
+  ) {
+    final key = _normalizeWorkItemTypeKey(workItemType);
+    if (key.isEmpty) return null;
+    return _metadataByTypeCache[key];
+  }
+
+  /// Precarga en paralelo los metadatos de cada `workItemType` distinto que
+  /// aún no esté cacheado, realizando como máximo una solicitud por tipo.
+  ///
+  /// Retorna `true` si se pobló al menos una nueva entrada en la caché.
+  Future<bool> prefetchMetadataForTypes(
+    Map<String, int> sampleWorkItemIdByType,
+  ) async {
+    final pending = <String, int>{};
+    for (final entry in sampleWorkItemIdByType.entries) {
+      final key = _normalizeWorkItemTypeKey(entry.key);
+      if (key.isEmpty || entry.value <= 0) continue;
+      if (_metadataByTypeCache.containsKey(key)) continue;
+      if (_inFlightTypePrefetches.contains(key)) continue;
+      pending[key] = entry.value;
+    }
+    if (pending.isEmpty) return false;
+
+    bool updated = false;
+    await Future.wait(
+      pending.entries.map((entry) async {
+        final key = entry.key;
+        _inFlightTypePrefetches.add(key);
+        try {
+          final meta = await getWorkItemMetadata(entry.value);
+          final resolvedKey = _normalizeWorkItemTypeKey(meta.workItemType);
+          _metadataByTypeCache[key] = meta;
+          if (resolvedKey.isNotEmpty) {
+            _metadataByTypeCache[resolvedKey] = meta;
+          }
+          updated = true;
+        } catch (_) {
+          // Silencioso: no bloquear la consulta si un tipo falla al obtener metadatos.
+        } finally {
+          _inFlightTypePrefetches.remove(key);
+        }
+      }),
+    );
+    return updated;
   }
 
   static Future<String> getBaseUrl() async {
@@ -265,7 +332,9 @@ class AzureDevOpsService {
   /// `GET /tools/azure-devops/workitems-pase`
   Future<List<AzureDevOpsWorkItemSummary>> getWorkItemsPase({
     String? estados,
+    String? excluirEstados,
     String? workItemTypes,
+    String? assignedTo,
     String? tag,
     String? iterationPath,
     String? areaPath,
@@ -278,8 +347,14 @@ class AzureDevOpsService {
       if (estados != null && estados.trim().isNotEmpty) {
         params['estados'] = estados.trim();
       }
+      if (excluirEstados != null && excluirEstados.trim().isNotEmpty) {
+        params['excluirEstados'] = excluirEstados.trim();
+      }
       if (workItemTypes != null && workItemTypes.trim().isNotEmpty) {
         params['workItemTypes'] = workItemTypes.trim();
+      }
+      if (assignedTo != null && assignedTo.trim().isNotEmpty) {
+        params['assignedTo'] = assignedTo.trim();
       }
       if (tag != null && tag.trim().isNotEmpty) {
         params['tag'] = tag.trim();
@@ -581,10 +656,67 @@ class AzureDevOpsService {
       final map = data is Map
           ? Map<String, dynamic>.from(data)
           : <String, dynamic>{};
-      return AzureDevOpsWorkItemTypeMetadata.fromJson(map);
+      final metadata = AzureDevOpsWorkItemTypeMetadata.fromJson(map);
+      final typeKey = _normalizeWorkItemTypeKey(metadata.workItemType);
+      if (typeKey.isNotEmpty) {
+        _metadataByTypeCache[typeKey] = metadata;
+      }
+      return metadata;
     }, contexto: 'obtener metadatos Work Item #$workItemId');
   }
 
+  /// `GET /tools/azure-devops/workitem-states?workItemTypes=...`
+  ///
+  /// Devuelve la lista real de estados configurados en Azure DevOps para uno o
+  /// más tipos de Work Item, usando caché en memoria por combinación de tipos.
+  Future<List<AzureDevOpsWorkItemStateOption>> getWorkItemStates({
+    String? workItemTypes,
+    bool forceRefresh = false,
+  }) async {
+    final normalizedTypes = (workItemTypes ?? '')
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final cacheKey =
+        (normalizedTypes.map((e) => e.toLowerCase()).toList()..sort()).join(
+          '|',
+        );
+
+    if (!forceRefresh && _statesByTypesCache.containsKey(cacheKey)) {
+      return _statesByTypesCache[cacheKey]!;
+    }
+
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{};
+      if (normalizedTypes.isNotEmpty) {
+        params['workItemTypes'] = normalizedTypes.join(',');
+      }
+      final uri = Uri.parse(
+        '$base/workitem-states',
+      ).replace(queryParameters: params.isEmpty ? null : params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final states = <AzureDevOpsWorkItemStateOption>[];
+      if (data is List) {
+        for (final item in data) {
+          if (item is Map) {
+            final opt = AzureDevOpsWorkItemStateOption.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+            if (opt.name.trim().isNotEmpty) {
+              states.add(opt);
+            }
+          }
+        }
+      }
+      _statesByTypesCache[cacheKey] = states;
+      return states;
+    }, contexto: 'obtener estados de Work Items en Azure DevOps');
+  }
   // ── 3.11. Adjuntar archivo a un Work Item ────────────────────────────────
 
   /// `POST /tools/azure-devops/workitems/{workItemId}/adjuntos`

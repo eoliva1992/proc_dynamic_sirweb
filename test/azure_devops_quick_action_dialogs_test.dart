@@ -1,0 +1,653 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:proc_dynamic_sirweb/models/azure_devops_models.dart';
+import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
+import 'package:proc_dynamic_sirweb/services/azure_devops_auth_service.dart';
+import 'package:proc_dynamic_sirweb/services/azure_devops_service.dart';
+import 'package:proc_dynamic_sirweb/services/connection_status_service.dart';
+import 'package:proc_dynamic_sirweb/services/note_service.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_quick_action_dialogs.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_card_menu.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/devops_markdown_editor.dart';
+
+Map<String, dynamic> _detailPayload({
+  int id = 301,
+  String workItemType = 'Solicitud Mesa Ayuda',
+  String state = 'Prueba',
+  String? certValue = '<p>Pendiente de evidencia QA</p>',
+}) {
+  return {
+    'summary': {
+      'id': id,
+      'rev': 7,
+      'workItemType': workItemType,
+      'title': 'Pase rápido #$id',
+      'state': state,
+      'reason': 'Moved to state $state',
+      'assignedTo': 'Erick Oliva',
+      'tags': ['SIRWEB'],
+    },
+    'description': '<p>Descripción de prueba</p>',
+    'extraFields': {'Custom.Certificacion': ?certValue},
+    'relations': [],
+    'comments': [],
+    'attachments': [],
+  };
+}
+
+Map<String, dynamic> _metadataPayload({
+  required String workItemType,
+  bool withTextCertification = true,
+  bool withBoolCertification = false,
+}) {
+  return {
+    'workItemType': workItemType,
+    'states': [
+      {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+      {'name': 'Prueba', 'color': '007acc', 'category': 'InProgress'},
+      {'name': 'Certificado', 'color': '339933', 'category': 'Resolved'},
+      {'name': 'Hecho', 'color': '107c10', 'category': 'Completed'},
+    ],
+    'fields': [
+      {
+        'referenceName': 'System.Description',
+        'name': 'Descripción',
+        'type': 'html',
+        'alwaysRequired': false,
+        'allowedValues': [],
+      },
+      if (withTextCertification)
+        {
+          'referenceName': 'Custom.Certificacion',
+          'name': 'Certificación',
+          'type': 'html',
+          'alwaysRequired': false,
+          'allowedValues': ['Pendiente', 'Certificado', 'Observado'],
+        },
+      if (withBoolCertification)
+        {
+          'referenceName': 'Custom.Certificacion',
+          'name': 'Certificación',
+          'type': 'boolean',
+          'alwaysRequired': false,
+          'allowedValues': [],
+        },
+    ],
+  };
+}
+
+void main() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    NoteService.setHttpClientForTesting(
+      MockClient((_) async => http.Response('{}', 200)),
+    );
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
+    await AzureDevOpsAuthService.instance.saveCredentials(
+      mode: AzureDevOpsAuthMode.pat,
+      token: 'pat-quick-dialogs-test',
+    );
+  });
+
+  tearDown(() {
+    AzureDevOpsService.setHttpClientForTesting(null);
+    AzureDevOpsService.instance.clearMetadataCacheForTesting();
+    NoteService.setHttpClientForTesting(null);
+    ConnectionStatusService.instance.stopHeartbeatForTesting();
+  });
+
+  test(
+    'prefetchMetadataForTypes cachea 1 request por tipo y distingue hasCertificationCommentBox',
+    () async {
+      int metadataRequests = 0;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/metadata')) {
+            metadataRequests++;
+            if (req.url.path.contains('/workitems/101/')) {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': _metadataPayload(
+                    workItemType: 'Solicitud Mesa Ayuda',
+                    withTextCertification: true,
+                  ),
+                }),
+                200,
+              );
+            }
+            if (req.url.path.contains('/workitems/202/')) {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': _metadataPayload(
+                    workItemType: 'Bug',
+                    withTextCertification: false,
+                    withBoolCertification: true,
+                  ),
+                }),
+                200,
+              );
+            }
+            if (req.url.path.contains('/workitems/303/')) {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': _metadataPayload(
+                    workItemType: 'Task',
+                    withTextCertification: false,
+                  ),
+                }),
+                200,
+              );
+            }
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      final firstUpdated = await AzureDevOpsService.instance
+          .prefetchMetadataForTypes({
+            'Solicitud Mesa Ayuda': 101,
+            'Bug': 202,
+            'Task': 303,
+          });
+      expect(firstUpdated, isTrue);
+      expect(metadataRequests, 3);
+
+      // Segunda invocación para los mismos tipos no debe hacer nuevas llamadas HTTP
+      final secondUpdated = await AzureDevOpsService.instance
+          .prefetchMetadataForTypes({'solicitud mesa ayuda': 999, 'BUG': 888});
+      expect(secondUpdated, isFalse);
+      expect(metadataRequests, 3);
+
+      expect(
+        AzureDevOpsService.instance
+            .getCachedMetadataForType('Solicitud Mesa Ayuda')
+            ?.hasCertificationCommentBox,
+        isTrue,
+      );
+      expect(
+        AzureDevOpsService.instance
+            .getCachedMetadataForType('Bug')
+            ?.hasCertificationCommentBox,
+        isFalse,
+      );
+      expect(
+        AzureDevOpsService.instance
+            .getCachedMetadataForType('Task')
+            ?.hasCertificationCommentBox,
+        isFalse,
+      );
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsStateChangeDialog cambia estado con MenuAnchor, motivo, comentario y emoji',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Map<String, dynamic>? sentEstadoBody;
+      bool mutatedCalled = false;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/301/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _metadataPayload(workItemType: 'Solicitud Mesa Ayuda'),
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/301')) {
+            return http.Response(
+              jsonEncode({'success': true, 'data': _detailPayload(id: 301)}),
+              200,
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path.endsWith('/workitems/301/estado')) {
+            sentEstadoBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 301,
+                  'rev': 8,
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'title': 'Pase rápido #301',
+                  'state': sentEstadoBody!['nuevoEstado'],
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      AzureDevOpsWorkItemSummary? dialogResult;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    dialogResult = await showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 301,
+                      ticketDespliegueId: 'tk-301',
+                      initialState: 'Prueba',
+                      workItemTitle: 'Pase rápido #301',
+                      workItemType: 'Solicitud Mesa Ayuda',
+                      onMutated: () => mutatedCalled = true,
+                    );
+                  },
+                  child: const Text('Abrir estado'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir estado'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Cambiar estado · Work Item #301'), findsOneWidget);
+      expect(find.byType(MenuAnchor), findsOneWidget);
+
+      // Seleccionar estado "Certificado" desde MenuAnchor
+      await tester.tap(find.byType(MenuAnchor));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, 'Certificado'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.compare_arrows_rounded), findsOneWidget);
+
+      // Escribir motivo
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Motivo (opcional)'),
+        'Aprobado en QA',
+      );
+      await tester.pumpAndSettle();
+
+      // Escribir comentario y agregar emoji
+      final commentField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(commentField, 'Listo para producción ');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Insertar emoji'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('✅'));
+      await tester.pumpAndSettle();
+
+      // Enviar cambio de estado
+      await tester.tap(find.text('Aplicar estado'));
+      await tester.pumpAndSettle();
+
+      expect(sentEstadoBody, isNotNull);
+      expect(sentEstadoBody!['nuevoEstado'], 'Certificado');
+      expect(sentEstadoBody!['motivo'], 'Aprobado en QA');
+      expect(sentEstadoBody!['comentario'], contains('✅'));
+      expect(sentEstadoBody!['expectedRev'], 7);
+      expect(mutatedCalled, isTrue);
+      expect(dialogResult?.state, 'Certificado');
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsCertificationDialog edita Custom.Certificacion y guarda PATCH con auditoría',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Map<String, dynamic>? sentPatchBody;
+      bool mutatedCalled = false;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/302/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _metadataPayload(workItemType: 'Solicitud Mesa Ayuda'),
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/302')) {
+            return http.Response(
+              jsonEncode({'success': true, 'data': _detailPayload(id: 302)}),
+              200,
+            );
+          }
+          if (req.method == 'PATCH' &&
+              req.url.path.endsWith('/workitems/302')) {
+            sentPatchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 302,
+                  'rev': 8,
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'title': 'Pase rápido #302',
+                  'state': 'Prueba',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      AzureDevOpsWorkItemSummary? dialogResult;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    dialogResult = await showAzureDevOpsCertificationDialog(
+                      ctx,
+                      workItemId: 302,
+                      ticketDespliegueId: 'tk-302',
+                      workItemTitle: 'Pase rápido #302',
+                      workItemType: 'Solicitud Mesa Ayuda',
+                      onMutated: () => mutatedCalled = true,
+                    );
+                  },
+                  child: const Text('Abrir certificación'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir certificación'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Certificación · Work Item #302'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Certificado'), findsOneWidget);
+
+      // Editar texto de certificación
+      final certField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(certField, '**QA Certificado** sin observaciones');
+      await tester.pumpAndSettle();
+
+      // Agregar comentario de auditoría
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Comentario de auditoría (opcional)'),
+        'Evidencia cargada desde consulta',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Guardar certificación'));
+      await tester.pumpAndSettle();
+
+      expect(sentPatchBody, isNotNull);
+      final extra =
+          sentPatchBody!['camposAdicionalesJson'] as Map<String, dynamic>;
+      expect(
+        extra['Custom.Certificacion'],
+        contains('<strong>QA Certificado</strong>'),
+      );
+      expect(sentPatchBody!['comentario'], 'Evidencia cargada desde consulta');
+      expect(sentPatchBody!['expectedRev'], 7);
+      expect(mutatedCalled, isTrue);
+      expect(dialogResult?.id, 302);
+    },
+  );
+
+  testWidgets(
+    'DeployTicketCardMenu muestra Cambiar estado y condiciona Certificación según callback',
+    (tester) async {
+      final ticket = DeployTicket(
+        id: 'tk-1',
+        numeroSolicitud: '1001',
+        tipoSolicitud: 'Mesa Ayuda',
+        autoriza: 'AUT',
+        usuarioCrea: 'EOLIVA',
+        database: 'DESA',
+        databaseDestino: 'PROD',
+      );
+
+      bool stateClicked = false;
+      bool certClicked = false;
+      bool commentClicked = false;
+
+      // Caso 1: Con los 3 callbacks (tipo con caja de certificación)
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: DeployTicketCardMenu(
+                ticket: ticket,
+                onChangeWorkItemState: () => stateClicked = true,
+                onCertifyWorkItem: () => certClicked = true,
+                onCommentWorkItem: () => commentClicked = true,
+                onCreateHotfix: () {},
+                onPushHotfix: () {},
+                onExport: () {},
+                onCreateFolder: () {},
+                onCopyIndex: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byType(IconButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Cambiar estado Work Item'), findsOneWidget);
+      expect(find.text('Certificación Work Item'), findsOneWidget);
+      expect(find.text('Comentarios Work Item'), findsOneWidget);
+
+      await tester.tap(find.text('Certificación Work Item'));
+      await tester.pumpAndSettle();
+      expect(certClicked, isTrue);
+
+      // Reabrir y probar Cambiar estado
+      await tester.tap(find.byType(IconButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cambiar estado Work Item'));
+      await tester.pumpAndSettle();
+      expect(stateClicked, isTrue);
+
+      // Reabrir y probar Comentarios
+      await tester.tap(find.byType(IconButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Comentarios Work Item'));
+      await tester.pumpAndSettle();
+      expect(commentClicked, isTrue);
+
+      // Caso 2: Estado + Comentarios sin Certificación (tipo sin caja de certificación)
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: DeployTicketCardMenu(
+                ticket: ticket,
+                onChangeWorkItemState: () {},
+                onCertifyWorkItem: null,
+                onCommentWorkItem: () {},
+                onCreateHotfix: () {},
+                onPushHotfix: () {},
+                onExport: () {},
+                onCreateFolder: () {},
+                onCopyIndex: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byType(IconButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Cambiar estado Work Item'), findsOneWidget);
+      expect(find.text('Certificación Work Item'), findsNothing);
+      expect(find.text('Comentarios Work Item'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsCommentsDialog separa Histórico y Nuevo comentario, publica con emoji y refresca histórico',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Map<String, dynamic>? sentCommentBody;
+      bool mutatedCalled = false;
+      final commentsStore = <Map<String, dynamic>>[
+        {
+          'id': 1,
+          'text': '<p>Comentario inicial de QA</p>',
+          'createdBy': 'Ana QA',
+          'createdByEmail': 'ana@empresa.com',
+          'createdDate': '2026-12-05T10:00:00Z',
+        },
+      ];
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/305')) {
+            final payload = _detailPayload(id: 305);
+            payload['comments'] = commentsStore;
+            return http.Response(
+              jsonEncode({'success': true, 'data': payload}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path.endsWith('/workitems/305/comentarios')) {
+            sentCommentBody = jsonDecode(req.body) as Map<String, dynamic>;
+            final created = {
+              'id': 2,
+              'text': sentCommentBody!['comentario'],
+              'createdBy': 'Erick Oliva',
+              'createdByEmail': 'eoliva@empresa.com',
+              'createdDate': '2026-12-06T12:00:00Z',
+            };
+            commentsStore.add(created);
+            return http.Response(
+              jsonEncode({'success': true, 'data': created}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsCommentsDialog(
+                      ctx,
+                      workItemId: 305,
+                      ticketDespliegueId: 'tk-305',
+                      workItemTitle: 'Pase rápido #305',
+                      workItemType: 'Solicitud Mesa Ayuda',
+                      onMutated: () => mutatedCalled = true,
+                    );
+                  },
+                  child: const Text('Abrir comentarios'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir comentarios'));
+      await tester.pumpAndSettle();
+
+      // 1) Verifica vista tipo chat: histórico y compositor visibles a la vez
+      expect(find.text('Comentarios · Work Item #305'), findsOneWidget);
+      expect(find.text('1 mensaje'), findsOneWidget);
+      expect(find.text('Ana QA'), findsOneWidget);
+      expect(find.textContaining('Comentario inicial de QA'), findsOneWidget);
+      expect(find.byType(DevOpsMarkdownEditor), findsOneWidget);
+
+      // 2) Verifica controles de ventana flotante: minimizar, restaurar, maximizar
+      expect(find.byTooltip('Minimizar'), findsOneWidget);
+      expect(find.byTooltip('Maximizar (F11)'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Minimizar'));
+      await tester.pumpAndSettle();
+      expect(find.text('Chat #305'), findsOneWidget);
+
+      await tester.tap(find.text('Chat #305'));
+      await tester.pumpAndSettle();
+      expect(find.text('Comentarios · Work Item #305'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Maximizar (F11)'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Restaurar (F11)'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Restaurar (F11)'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Maximizar (F11)'), findsOneWidget);
+
+      // 3) Escribir comentario directamente en la caja inferior con emoji
+      final editorField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(editorField, '**Validado** en ambiente QA ');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Insertar emoji'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('✅'));
+      await tester.pumpAndSettle();
+
+      // 4) Enviar comentario y verificar actualización en el chat
+      await tester.tap(find.text('Comentar #305'));
+      await tester.pumpAndSettle();
+
+      expect(sentCommentBody, isNotNull);
+      expect(
+        sentCommentBody!['comentario'],
+        contains('<strong>Validado</strong>'),
+      );
+      expect(sentCommentBody!['comentario'], contains('✅'));
+      expect(mutatedCalled, isTrue);
+
+      expect(find.text('2 mensajes'), findsOneWidget);
+      expect(find.text('Erick Oliva'), findsOneWidget);
+    },
+  );
+}

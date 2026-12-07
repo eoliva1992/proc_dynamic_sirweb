@@ -293,6 +293,8 @@ void main() {
         200,
         scrollable: detailScrollable,
       );
+      await tester.ensureVisible(certChip);
+      await tester.pumpAndSettle();
       await tester.tap(certChip);
       await tester.pumpAndSettle();
 
@@ -462,15 +464,112 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Secciones (4/5 visibles)'), findsOneWidget);
 
+      // Maximizar / restaurar Comentario del cambio de estado en Detalle
+      final stateCommentEditor = find.byWidgetPredicate(
+        (w) =>
+            w is DevOpsMarkdownEditor &&
+            w.title == 'Comentario del cambio de estado (opcional)',
+      );
+      final stateExpandBtn = find.descendant(
+        of: stateCommentEditor,
+        matching: find.byTooltip('Maximizar editor'),
+      );
+      expect(stateExpandBtn, findsOneWidget);
+      await tester.tap(stateExpandBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('Colapsar todo'), findsNothing);
+      expect(find.text('Vista expandida'), findsOneWidget);
+      expect(find.text('Aplicar estado'), findsOneWidget);
+      expect(find.byTooltip('Restaurar tamaño'), findsOneWidget);
+      await tester.tap(find.text('Restaurar'));
+      await tester.pumpAndSettle();
+      expect(find.text('Colapsar todo'), findsOneWidget);
+      expect(find.text('Vista expandida'), findsNothing);
+
+      // Maximizar / restaurar editores de contenido: Descripción, Criterios, Resolución y Certificación
+      final detailScrollable = find.byType(Scrollable).first;
+      for (final title in [
+        'Descripción',
+        'Criterios de Aceptación',
+        'Resolución',
+        'Certificación',
+      ]) {
+        final editorFinder = find.byWidgetPredicate(
+          (w) => w is DevOpsMarkdownEditor && w.title == title,
+        );
+        await tester.scrollUntilVisible(
+          editorFinder,
+          200,
+          scrollable: detailScrollable,
+        );
+        final expandBtn = find.descendant(
+          of: editorFinder,
+          matching: find.byTooltip('Maximizar editor'),
+        );
+        await tester.ensureVisible(expandBtn);
+        await tester.pumpAndSettle();
+        expect(expandBtn, findsOneWidget);
+        await tester.tap(expandBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Colapsar todo'), findsNothing);
+        expect(find.text('Vista expandida'), findsOneWidget);
+        expect(find.text('Guardar cambios'), findsOneWidget);
+        if (title == 'Certificación') {
+          expect(
+            find.widgetWithText(ChoiceChip, 'Certificado'),
+            findsOneWidget,
+          );
+        }
+        await tester.tap(find.text('Restaurar'));
+        await tester.pumpAndSettle();
+        expect(find.text('Colapsar todo'), findsOneWidget);
+        expect(find.text('Vista expandida'), findsNothing);
+      }
+
+      // Modificar un campo para mostrar Comentario de auditoría y maximizarlo / restaurarlo
+      final certChip2 = find.widgetWithText(ChoiceChip, 'Certificado').last;
+      await tester.scrollUntilVisible(
+        certChip2,
+        200,
+        scrollable: detailScrollable,
+      );
+      await tester.ensureVisible(certChip2);
+      await tester.pumpAndSettle();
+      await tester.tap(certChip2);
+      await tester.pumpAndSettle();
+
+      final auditCommentEditor = find.byWidgetPredicate(
+        (w) =>
+            w is DevOpsMarkdownEditor &&
+            w.title == 'Comentario de auditoría (opcional)',
+      );
+      expect(auditCommentEditor, findsOneWidget);
+      final auditExpandBtn = find.descendant(
+        of: auditCommentEditor,
+        matching: find.byTooltip('Maximizar editor'),
+      );
+      expect(auditExpandBtn, findsOneWidget);
+      await tester.tap(auditExpandBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('Colapsar todo'), findsNothing);
+      expect(find.text('Vista expandida'), findsOneWidget);
+      expect(find.text('Guardar cambios'), findsOneWidget);
+      expect(find.byTooltip('Restaurar tamaño'), findsOneWidget);
+      await tester.tap(find.byTooltip('Restaurar tamaño'));
+      await tester.pumpAndSettle();
+      expect(find.text('Colapsar todo'), findsOneWidget);
+
       // Pestaña Comentarios: maximizar / restaurar caja + pegar imagen con Ctrl+V
       await tester.tap(find.text('Comentarios (0)'));
       await tester.pumpAndSettle();
       expect(find.text('Sin comentarios registrados.'), findsOneWidget);
-      expect(find.byTooltip('Maximizar caja de comentario'), findsOneWidget);
+      expect(find.byTooltip('Maximizar editor'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Maximizar caja de comentario'));
+      await tester.tap(find.byTooltip('Maximizar editor'));
       await tester.pumpAndSettle();
       expect(find.text('Sin comentarios registrados.'), findsNothing);
+      expect(find.text('Vista expandida'), findsOneWidget);
       expect(find.byTooltip('Restaurar tamaño'), findsOneWidget);
 
       // Pegar imagen con Ctrl+V dentro del compositor de comentarios
@@ -498,14 +597,24 @@ void main() {
         ),
       );
 
+      // Insertar emoji desde el selector de la barra de herramientas
+      expect(find.byTooltip('Insertar emoji'), findsOneWidget);
+      await tester.tap(find.byTooltip('Insertar emoji'));
+      await tester.pumpAndSettle();
+      expect(find.text('Estado y revisión'), findsOneWidget);
+      await tester.tap(find.text('🚀'));
+      await tester.pumpAndSettle();
+      expect(commentField.controller?.text, contains('🚀'));
+
       // Restaurar tamaño vuelve a mostrar la lista de comentarios
       await tester.tap(find.byTooltip('Restaurar tamaño'));
       await tester.pumpAndSettle();
       expect(find.text('Sin comentarios registrados.'), findsOneWidget);
 
-      // Pestaña Adjuntos: editor unificado con indicación clara
+      // Pestaña Adjuntos: editor unificado con indicación clara + maximizar / restaurar
       await tester.tap(find.text('Adjuntos (2)'));
       await tester.pumpAndSettle();
+      expect(find.text('evidencia_qa.txt'), findsOneWidget);
       expect(
         find.textContaining('no crea un comentario en Discussion'),
         findsOneWidget,
@@ -518,6 +627,17 @@ void main() {
         ),
         findsOneWidget,
       );
+
+      await tester.tap(find.byTooltip('Maximizar editor'));
+      await tester.pumpAndSettle();
+      expect(find.text('evidencia_qa.txt'), findsNothing);
+      expect(find.text('Vista expandida'), findsOneWidget);
+      expect(find.text('Adjuntar archivo'), findsOneWidget);
+      expect(find.byTooltip('Restaurar tamaño'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Restaurar tamaño'));
+      await tester.pumpAndSettle();
+      expect(find.text('evidencia_qa.txt'), findsOneWidget);
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
