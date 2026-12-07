@@ -1008,7 +1008,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                       separatorBuilder: (_, _) => const SizedBox(height: 6),
                       itemBuilder: (context, index) {
                         final wi = _items[index];
-                        final isSelected = _inspectorOpen && _selected?.id == wi.id;
+                        final isSelected =
+                            _inspectorOpen && _selected?.id == wi.id;
                         final accentColor = wi.tieneTicketDespliegueLocal
                             ? Colors.green
                             : const Color(0xFF0078D4);
@@ -1016,489 +1017,435 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                           borderRadius: BorderRadius.circular(11),
                           onTap: () => _openInspectorFor(wi),
                           child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 140),
-                                  decoration: BoxDecoration(
+                            duration: const Duration(milliseconds: 140),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? cs.primaryContainer.withValues(
+                                      alpha: isDark ? 0.30 : 0.35,
+                                    )
+                                  : (isDark
+                                        ? const Color(0xFF21232A)
+                                        : cs.surfaceContainerLowest),
+                              borderRadius: BorderRadius.circular(11),
+                              border: Border.all(
+                                color: isSelected
+                                    ? cs.primary
+                                    : cs.outlineVariant.withValues(
+                                        alpha: isDark ? 0.35 : 0.55,
+                                      ),
+                                width: isSelected ? 1.4 : 1.0,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: IntrinsicHeight(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Container(
+                                    width: 4,
                                     color: isSelected
-                                        ? cs.primaryContainer.withValues(
-                                            alpha: isDark ? 0.30 : 0.35,
-                                          )
-                                        : (isDark
-                                              ? const Color(0xFF21232A)
-                                              : cs.surfaceContainerLowest),
-                                    borderRadius: BorderRadius.circular(11),
-                                    border: Border.all(
-                                      color: isSelected
-                                          ? cs.primary
-                                          : cs.outlineVariant.withValues(
-                                              alpha: isDark ? 0.35 : 0.55,
-                                            ),
-                                      width: isSelected ? 1.4 : 1.0,
-                                    ),
+                                        ? cs.primary
+                                        : accentColor.withValues(alpha: 0.75),
                                   ),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: IntrinsicHeight(
-                                    child: Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        Container(
-                                          width: 4,
-                                          color: isSelected
-                                              ? cs.primary
-                                              : accentColor.withValues(
-                                                  alpha: 0.75,
-                                                ),
-                                        ),
-                                        Expanded(
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 10,
-                                            ),
-                                            child: Row(
+                                  Expanded(
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
                                               children: [
-                                                Expanded(
-                                                  child: Column(
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
-                                                    children: [
-                                                      Wrap(
-                                                        spacing: 6,
-                                                        runSpacing: 4,
-                                                        crossAxisAlignment:
-                                                            WrapCrossAlignment
-                                                                .center,
-                                                        children: [
-                                                          Text(
-                                                            '#${wi.id}',
-                                                            style:
-                                                                const TextStyle(
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .w800,
-                                                                  fontSize:
-                                                                      13.5,
+                                                Wrap(
+                                                  spacing: 6,
+                                                  runSpacing: 4,
+                                                  crossAxisAlignment:
+                                                      WrapCrossAlignment.center,
+                                                  children: [
+                                                    Text(
+                                                      '#${wi.id}',
+                                                      style: const TextStyle(
+                                                        fontWeight:
+                                                            FontWeight.w800,
+                                                        fontSize: 13.5,
+                                                      ),
+                                                    ),
+                                                    if (wi.workItemType
+                                                        .trim()
+                                                        .isNotEmpty)
+                                                      Builder(
+                                                        builder: (_) {
+                                                          final typeColor =
+                                                              _workItemTypeAccent(
+                                                                wi.workItemType,
+                                                                cs,
+                                                              );
+                                                          return Container(
+                                                            padding:
+                                                                const EdgeInsets.symmetric(
+                                                                  horizontal:
+                                                                      6.5,
+                                                                  vertical: 2,
                                                                 ),
-                                                          ),
-                                                          if (wi.workItemType
-                                                              .trim()
-                                                              .isNotEmpty)
-                                                            Builder(
-                                                              builder: (_) {
-                                                                final typeColor =
-                                                                    _workItemTypeAccent(
-                                                                      wi.workItemType,
-                                                                      cs,
-                                                                    );
-                                                                return Container(
-                                                                  padding:
-                                                                      const EdgeInsets.symmetric(
-                                                                        horizontal:
-                                                                            6.5,
-                                                                        vertical:
-                                                                            2,
-                                                                      ),
-                                                                  decoration: BoxDecoration(
-                                                                    color: typeColor.withValues(
-                                                                      alpha:
-                                                                          isDark
-                                                                          ? 0.22
-                                                                          : 0.12,
-                                                                    ),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(
-                                                                          6,
-                                                                        ),
-                                                                    border: Border.all(
-                                                                      color: typeColor.withValues(
-                                                                        alpha:
-                                                                            0.4,
-                                                                      ),
-                                                                      width:
-                                                                          0.8,
-                                                                    ),
+                                                            decoration: BoxDecoration(
+                                                              color: typeColor
+                                                                  .withValues(
+                                                                    alpha:
+                                                                        isDark
+                                                                        ? 0.22
+                                                                        : 0.12,
                                                                   ),
-                                                                  child: Text(
-                                                                    wi.workItemType,
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          10,
-                                                                      fontWeight:
-                                                                          FontWeight
-                                                                              .w700,
-                                                                      color:
-                                                                          isDark
-                                                                          ? typeColor.withValues(
-                                                                              alpha: 0.95,
-                                                                            )
-                                                                          : typeColor,
-                                                                    ),
+                                                              borderRadius:
+                                                                  BorderRadius.circular(
+                                                                    6,
                                                                   ),
-                                                                );
-                                                              },
-                                                            ),
-                                                          DevOpsStateBadge(
-                                                            state: wi.state,
-                                                          ),
-                                                          if (wi
-                                                              .tieneTicketDespliegueLocal)
-                                                            Container(
-                                                              padding:
-                                                                  const EdgeInsets.symmetric(
-                                                                    horizontal:
-                                                                        7,
-                                                                    vertical:
-                                                                        2.5,
-                                                                  ),
-                                                              decoration: BoxDecoration(
-                                                                color: Colors
-                                                                    .green
+                                                              border: Border.all(
+                                                                color: typeColor
                                                                     .withValues(
                                                                       alpha:
-                                                                          0.14,
+                                                                          0.4,
                                                                     ),
-                                                                borderRadius:
-                                                                    BorderRadius.circular(
-                                                                      6,
-                                                                    ),
-                                                                border: Border.all(
-                                                                  color: Colors
-                                                                      .green
-                                                                      .withValues(
-                                                                        alpha:
-                                                                            0.35,
-                                                                      ),
-                                                                  width: 0.8,
-                                                                ),
-                                                              ),
-                                                              child: const Row(
-                                                                mainAxisSize:
-                                                                    MainAxisSize
-                                                                        .min,
-                                                                children: [
-                                                                  Icon(
-                                                                    Icons
-                                                                        .check_circle_outline_rounded,
-                                                                    size: 11,
-                                                                    color: Colors
-                                                                        .green,
-                                                                  ),
-                                                                  SizedBox(
-                                                                    width: 4,
-                                                                  ),
-                                                                  Text(
-                                                                    'Con ficha local',
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          10,
-                                                                      fontWeight:
-                                                                          FontWeight
-                                                                              .w700,
-                                                                      color: Colors
-                                                                          .green,
-                                                                    ),
-                                                                  ),
-                                                                ],
+                                                                width: 0.8,
                                                               ),
                                                             ),
-                                                        ],
-                                                      ),
-                                                      const SizedBox(height: 5),
-                                                      Text(
-                                                        wi.title,
-                                                        style: const TextStyle(
-                                                          fontSize: 12.8,
-                                                          fontWeight:
-                                                              FontWeight.w600,
-                                                        ),
-                                                        maxLines: 2,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                      ),
-                                                      if (wi.assignedTo !=
-                                                              null ||
-                                                          (wi.createdBy !=
-                                                                  null &&
-                                                              wi.createdBy!
-                                                                  .trim()
-                                                                  .isNotEmpty) ||
-                                                          (wi.createdDate !=
-                                                                  null &&
-                                                              wi.createdDate!
-                                                                  .trim()
-                                                                  .isNotEmpty) ||
-                                                          wi
-                                                              .tags
-                                                              .isNotEmpty) ...[
-                                                        const SizedBox(
-                                                          height: 5,
-                                                        ),
-                                                        Wrap(
-                                                          spacing: 8,
-                                                          runSpacing: 4,
-                                                          crossAxisAlignment:
-                                                              WrapCrossAlignment
-                                                                  .center,
-                                                          children: [
-                                                            if (wi.assignedTo !=
-                                                                null)
-                                                              Row(
-                                                                mainAxisSize:
-                                                                    MainAxisSize
-                                                                        .min,
-                                                                children: [
-                                                                  Icon(
-                                                                    Icons
-                                                                        .person_outline_rounded,
-                                                                    size: 12,
-                                                                    color: cs
-                                                                        .onSurfaceVariant,
-                                                                  ),
-                                                                  const SizedBox(
-                                                                    width: 3,
-                                                                  ),
-                                                                  Text(
-                                                                    wi.assignedTo!,
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          11,
-                                                                      color: cs
-                                                                          .onSurfaceVariant,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            if (wi.createdBy !=
-                                                                    null &&
-                                                                wi.createdBy!
-                                                                    .trim()
-                                                                    .isNotEmpty)
-                                                              Row(
-                                                                mainAxisSize:
-                                                                    MainAxisSize
-                                                                        .min,
-                                                                children: [
-                                                                  Icon(
-                                                                    Icons
-                                                                        .assignment_ind_outlined,
-                                                                    size: 12,
-                                                                    color: cs
-                                                                        .onSurfaceVariant,
-                                                                  ),
-                                                                  const SizedBox(
-                                                                    width: 3,
-                                                                  ),
-                                                                  Text(
-                                                                    'Asignó: ${wi.createdBy!.trim()}',
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          11,
-                                                                      color: cs
-                                                                          .onSurfaceVariant,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            if (wi.createdDate !=
-                                                                    null &&
-                                                                wi.createdDate!
-                                                                    .trim()
-                                                                    .isNotEmpty)
-                                                              Row(
-                                                                mainAxisSize:
-                                                                    MainAxisSize
-                                                                        .min,
-                                                                children: [
-                                                                  Icon(
-                                                                    Icons
-                                                                        .schedule_rounded,
-                                                                    size: 12,
-                                                                    color: cs
-                                                                        .onSurfaceVariant,
-                                                                  ),
-                                                                  const SizedBox(
-                                                                    width: 3,
-                                                                  ),
-                                                                  Text(
-                                                                    _formatShortDate(
-                                                                      wi.createdDate,
-                                                                    ),
-                                                                    style: TextStyle(
-                                                                      fontSize:
-                                                                          11,
-                                                                      color: cs
-                                                                          .onSurfaceVariant,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            ...wi.tags.map(
-                                                              (t) => Container(
-                                                                padding:
-                                                                    const EdgeInsets.symmetric(
-                                                                      horizontal:
-                                                                          6,
-                                                                      vertical:
-                                                                          1.5,
-                                                                    ),
-                                                                decoration: BoxDecoration(
-                                                                  color: cs
-                                                                      .secondaryContainer
-                                                                      .withValues(
+                                                            child: Text(
+                                                              wi.workItemType,
+                                                              style: TextStyle(
+                                                                fontSize: 10,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color: isDark
+                                                                    ? typeColor.withValues(
                                                                         alpha:
-                                                                            isDark
-                                                                            ? 0.55
-                                                                            : 0.7,
-                                                                      ),
-                                                                  borderRadius:
-                                                                      BorderRadius.circular(
-                                                                        5,
-                                                                      ),
+                                                                            0.95,
+                                                                      )
+                                                                    : typeColor,
+                                                              ),
+                                                            ),
+                                                          );
+                                                        },
+                                                      ),
+                                                    DevOpsStateBadge(
+                                                      state: wi.state,
+                                                    ),
+                                                    if (wi
+                                                        .tieneTicketDespliegueLocal)
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 7,
+                                                              vertical: 2.5,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: Colors.green
+                                                              .withValues(
+                                                                alpha: 0.14,
+                                                              ),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                6,
+                                                              ),
+                                                          border: Border.all(
+                                                            color: Colors.green
+                                                                .withValues(
+                                                                  alpha: 0.35,
                                                                 ),
-                                                                child: Text(
-                                                                  t,
-                                                                  style: TextStyle(
-                                                                    fontSize:
-                                                                        10,
-                                                                    fontWeight:
-                                                                        FontWeight
-                                                                            .w600,
-                                                                    color: cs
-                                                                        .onSecondaryContainer,
-                                                                  ),
-                                                                ),
+                                                            width: 0.8,
+                                                          ),
+                                                        ),
+                                                        child: const Row(
+                                                          mainAxisSize:
+                                                              MainAxisSize.min,
+                                                          children: [
+                                                            Icon(
+                                                              Icons
+                                                                  .check_circle_outline_rounded,
+                                                              size: 11,
+                                                              color:
+                                                                  Colors.green,
+                                                            ),
+                                                            SizedBox(width: 4),
+                                                            Text(
+                                                              'Con ficha local',
+                                                              style: TextStyle(
+                                                                fontSize: 10,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color: Colors
+                                                                    .green,
                                                               ),
                                                             ),
                                                           ],
                                                         ),
-                                                      ],
-                                                    ],
-                                                  ),
-                                                ),
-                                                IconButtonTheme(
-                                                  data: IconButtonThemeData(
-                                                    style: IconButton.styleFrom(
-                                                      visualDensity:
-                                                          VisualDensity.compact,
-                                                      padding:
-                                                          const EdgeInsets.all(
-                                                            4,
-                                                          ),
-                                                      minimumSize: const Size(
-                                                        28,
-                                                        28,
                                                       ),
-                                                      tapTargetSize:
-                                                          MaterialTapTargetSize
-                                                              .shrinkWrap,
-                                                    ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 5),
+                                                Text(
+                                                  wi.title,
+                                                  style: const TextStyle(
+                                                    fontSize: 12.8,
+                                                    fontWeight: FontWeight.w600,
                                                   ),
-                                                  child: Row(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                                if (wi.assignedTo != null ||
+                                                    (wi.createdBy != null &&
+                                                        wi.createdBy!
+                                                            .trim()
+                                                            .isNotEmpty) ||
+                                                    (wi.createdDate != null &&
+                                                        wi.createdDate!
+                                                            .trim()
+                                                            .isNotEmpty) ||
+                                                    wi.tags.isNotEmpty) ...[
+                                                  const SizedBox(height: 5),
+                                                  Wrap(
+                                                    spacing: 8,
+                                                    runSpacing: 4,
+                                                    crossAxisAlignment:
+                                                        WrapCrossAlignment
+                                                            .center,
                                                     children: [
-                                                      IconButton(
-                                                        key: ValueKey(
-                                                          'candidate_card_quick_state_btn_${wi.id}',
-                                                        ),
-                                                        tooltip:
-                                                            'Cambiar estado Work Item #${wi.id}',
-                                                        icon: const Icon(
-                                                          Icons
-                                                              .published_with_changes_rounded,
-                                                          size: 16,
-                                                          color: Color(
-                                                            0xFF0078D4,
-                                                          ),
-                                                        ),
-                                                        onPressed: () =>
-                                                            _openQuickStateChange(
-                                                              wi,
+                                                      if (wi.assignedTo != null)
+                                                        Row(
+                                                          mainAxisSize:
+                                                              MainAxisSize.min,
+                                                          children: [
+                                                            Icon(
+                                                              Icons
+                                                                  .person_outline_rounded,
+                                                              size: 12,
+                                                              color: cs
+                                                                  .onSurfaceVariant,
                                                             ),
-                                                      ),
-                                                      if (_hasCertificationCommentBox(
-                                                        wi,
-                                                      ))
-                                                        IconButton(
-                                                          key: ValueKey(
-                                                            'candidate_card_quick_cert_btn_${wi.id}',
-                                                          ),
-                                                          tooltip:
-                                                              'Certificación Work Item #${wi.id}',
-                                                          icon: Icon(
-                                                            Icons
-                                                                .verified_outlined,
-                                                            size: 16,
-                                                            color: Colors
-                                                                .teal
-                                                                .shade400,
-                                                          ),
-                                                          onPressed: () =>
-                                                              _openQuickCertification(
-                                                                wi,
+                                                            const SizedBox(
+                                                              width: 3,
+                                                            ),
+                                                            Text(
+                                                              wi.assignedTo!,
+                                                              style: TextStyle(
+                                                                fontSize: 11,
+                                                                color: cs
+                                                                    .onSurfaceVariant,
                                                               ),
-                                                        ),
-                                                      IconButton(
-                                                        key: ValueKey(
-                                                          'candidate_card_quick_comments_btn_${wi.id}',
-                                                        ),
-                                                        tooltip:
-                                                            'Comentarios Work Item #${wi.id}',
-                                                        icon: Icon(
-                                                          Icons.forum_outlined,
-                                                          size: 16,
-                                                          color: Colors
-                                                              .amber
-                                                              .shade700,
-                                                        ),
-                                                        onPressed: () =>
-                                                            _openQuickComments(
-                                                              wi,
                                                             ),
+                                                          ],
+                                                        ),
+                                                      if (wi.createdBy !=
+                                                              null &&
+                                                          wi.createdBy!
+                                                              .trim()
+                                                              .isNotEmpty)
+                                                        Row(
+                                                          mainAxisSize:
+                                                              MainAxisSize.min,
+                                                          children: [
+                                                            Icon(
+                                                              Icons
+                                                                  .assignment_ind_outlined,
+                                                              size: 12,
+                                                              color: cs
+                                                                  .onSurfaceVariant,
+                                                            ),
+                                                            const SizedBox(
+                                                              width: 3,
+                                                            ),
+                                                            Text(
+                                                              'Asignó: ${wi.createdBy!.trim()}',
+                                                              style: TextStyle(
+                                                                fontSize: 11,
+                                                                color: cs
+                                                                    .onSurfaceVariant,
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      if (wi.createdDate !=
+                                                              null &&
+                                                          wi.createdDate!
+                                                              .trim()
+                                                              .isNotEmpty)
+                                                        Row(
+                                                          mainAxisSize:
+                                                              MainAxisSize.min,
+                                                          children: [
+                                                            Icon(
+                                                              Icons
+                                                                  .schedule_rounded,
+                                                              size: 12,
+                                                              color: cs
+                                                                  .onSurfaceVariant,
+                                                            ),
+                                                            const SizedBox(
+                                                              width: 3,
+                                                            ),
+                                                            Text(
+                                                              _formatShortDate(
+                                                                wi.createdDate,
+                                                              ),
+                                                              style: TextStyle(
+                                                                fontSize: 11,
+                                                                color: cs
+                                                                    .onSurfaceVariant,
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ...wi.tags.map(
+                                                        (t) => Container(
+                                                          padding:
+                                                              const EdgeInsets.symmetric(
+                                                                horizontal: 6,
+                                                                vertical: 1.5,
+                                                              ),
+                                                          decoration: BoxDecoration(
+                                                            color: cs
+                                                                .secondaryContainer
+                                                                .withValues(
+                                                                  alpha: isDark
+                                                                      ? 0.55
+                                                                      : 0.7,
+                                                                ),
+                                                            borderRadius:
+                                                                BorderRadius.circular(
+                                                                  5,
+                                                                ),
+                                                          ),
+                                                          child: Text(
+                                                            t,
+                                                            style: TextStyle(
+                                                              fontSize: 10,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                              color: cs
+                                                                  .onSecondaryContainer,
+                                                            ),
+                                                          ),
+                                                        ),
                                                       ),
                                                     ],
-                                                  ),
-                                                ),
-                                                if (!wi
-                                                    .tieneTicketDespliegueLocal) ...[
-                                                  const SizedBox(width: 6),
-                                                  FilledButton.tonalIcon(
-                                                    style: FilledButton.styleFrom(
-                                                      shape: RoundedRectangleBorder(
-                                                        borderRadius:
-                                                            BorderRadius.circular(
-                                                              8,
-                                                            ),
-                                                      ),
-                                                    ),
-                                                    onPressed: () =>
-                                                        _createLocalTicketFromWorkItem(
-                                                          wi,
-                                                        ),
-                                                    icon: const Icon(
-                                                      Icons.add_rounded,
-                                                      size: 15,
-                                                    ),
-                                                    label: const Text(
-                                                      'Crear ficha',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                      ),
-                                                    ),
                                                   ),
                                                 ],
                                               ],
                                             ),
                                           ),
-                                        ),
-                                      ],
+                                          IconButtonTheme(
+                                            data: IconButtonThemeData(
+                                              style: IconButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                padding: const EdgeInsets.all(
+                                                  4,
+                                                ),
+                                                minimumSize: const Size(28, 28),
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                IconButton(
+                                                  key: ValueKey(
+                                                    'candidate_card_quick_state_btn_${wi.id}',
+                                                  ),
+                                                  tooltip:
+                                                      'Cambiar estado Work Item #${wi.id}',
+                                                  icon: const Icon(
+                                                    Icons
+                                                        .published_with_changes_rounded,
+                                                    size: 16,
+                                                    color: Color(0xFF0078D4),
+                                                  ),
+                                                  onPressed: () =>
+                                                      _openQuickStateChange(wi),
+                                                ),
+                                                if (_hasCertificationCommentBox(
+                                                  wi,
+                                                ))
+                                                  IconButton(
+                                                    key: ValueKey(
+                                                      'candidate_card_quick_cert_btn_${wi.id}',
+                                                    ),
+                                                    tooltip:
+                                                        'Certificación Work Item #${wi.id}',
+                                                    icon: Icon(
+                                                      Icons.verified_outlined,
+                                                      size: 16,
+                                                      color:
+                                                          Colors.teal.shade400,
+                                                    ),
+                                                    onPressed: () =>
+                                                        _openQuickCertification(
+                                                          wi,
+                                                        ),
+                                                  ),
+                                                IconButton(
+                                                  key: ValueKey(
+                                                    'candidate_card_quick_comments_btn_${wi.id}',
+                                                  ),
+                                                  tooltip:
+                                                      'Comentarios Work Item #${wi.id}',
+                                                  icon: Icon(
+                                                    Icons.forum_outlined,
+                                                    size: 16,
+                                                    color:
+                                                        Colors.amber.shade700,
+                                                  ),
+                                                  onPressed: () =>
+                                                      _openQuickComments(wi),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          if (!wi
+                                              .tieneTicketDespliegueLocal) ...[
+                                            const SizedBox(width: 6),
+                                            FilledButton.tonalIcon(
+                                              style: FilledButton.styleFrom(
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(8),
+                                                ),
+                                              ),
+                                              onPressed: () =>
+                                                  _createLocalTicketFromWorkItem(
+                                                    wi,
+                                                  ),
+                                              icon: const Icon(
+                                                Icons.add_rounded,
+                                                size: 15,
+                                              ),
+                                              label: const Text(
+                                                'Crear ficha',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                ),
-                              );
-                            },
-                          );
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    );
 
               return Stack(
                 fit: StackFit.expand,
