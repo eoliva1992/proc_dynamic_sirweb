@@ -1179,6 +1179,7 @@ class _InfoEventoModalState extends State<_InfoEventoModal> {
                     label: const Text('Buscar', style: TextStyle(fontSize: 13)),
                     style: FilledButton.styleFrom(
                       backgroundColor: accent,
+                      foregroundColor: Colors.white,
                       padding: const EdgeInsets.symmetric(horizontal: 14),
                     ),
                   ),

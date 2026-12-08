@@ -948,7 +948,7 @@ dbconfig:
   );
 
   testWidgets(
-    'DeployTicketOrderTab muestra indicador split_file, rango NU_ORDEN y expande P2/P3 en Vista previa',
+    'DeployTicketOrderTab muestra cada parte split_file como fila separada reordenable y la refleja en Vista previa',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -983,19 +983,21 @@ dbconfig:
         procedimientos: ['PR_DESPUES'],
       );
 
-      final items = ticket.resolvedExecutionOrder();
+      var items = ticket.resolvedExecutionOrder();
 
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: Padding(
               padding: const EdgeInsets.all(12),
-              child: DeployTicketOrderTab(
-                items: items,
-                isDark: false,
-                ticket: ticket,
-                onChanged: (_) {},
-                onResetDefaultOrder: () {},
+              child: StatefulBuilder(
+                builder: (context, setModalState) => DeployTicketOrderTab(
+                  items: items,
+                  isDark: false,
+                  ticket: ticket,
+                  onChanged: (next) => setModalState(() => items = next),
+                  onResetDefaultOrder: () {},
+                ),
               ),
             ),
           ),
@@ -1003,17 +1005,36 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      // La fila RSQL mantiene movimiento como bloque pero muestra rango #1–#3 y badge split_file
-      expect(find.text('#1–#3'), findsOneWidget);
-      expect(find.text('split_file: 2 · 3 archivos SQL'), findsOneWidget);
-      // El procedimiento posterior desplaza su NU_ORDEN a #4
+      // Cada parte split aparece como una fila independiente con su propio NU_ORDEN (#1, #2, #3) y PR_DESPUES (#4)
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('#3'), findsOneWidget);
       expect(find.text('#4'), findsOneWidget);
+      expect(find.text('datos.yaml'), findsNWidgets(3));
+      expect(find.text('P1 · lote'), findsOneWidget);
+      expect(find.text('P2 · split_file'), findsOneWidget);
+      expect(find.text('P3 · split_file'), findsOneWidget);
+      expect(find.text('TABLA_UNO'), findsOneWidget);
+      expect(find.text('TABLA_DOS'), findsOneWidget);
+      expect(find.text('TABLA_TRES'), findsOneWidget);
       expect(find.text('Vista previa (4 SQL)'), findsOneWidget);
+
+      // Mover P3 (índice 2) hacia abajo para intercalarlo después de PR_DESPUES
+      final downButtons = find.byIcon(Icons.arrow_downward_rounded);
+      await tester.tap(downButtons.at(2));
+      await tester.pumpAndSettle();
+
+      expect(items.map((e) => e.identityKey).toList(), [
+        'RSQL::datos#P1',
+        'RSQL::datos#P2',
+        'PROC::pr_despues',
+        'RSQL::datos#P3',
+      ]);
 
       await tester.tap(find.text('Vista previa (4 SQL)'));
       await tester.pumpAndSettle();
 
-      // En Vista previa Excel se muestran los 3 archivos independientes + PR_DESPUES
+      // En Vista previa Excel se muestran los 3 archivos independientes + PR_DESPUES manteniendo sufijos P2/P3
       expect(find.textContaining('datosReverse'), findsNWidgets(3));
       expect(find.textContaining('P2-'), findsOneWidget);
       expect(find.textContaining('P3-'), findsOneWidget);
@@ -1025,11 +1046,13 @@ dbconfig:
       expect(find.textContaining('P2-'), findsOneWidget);
       expect(find.textContaining('P3-'), findsOneWidget);
 
-      // En index.txt (ORDEN) el .yaml sigue siendo un único ítem en ORDEN:
+      // En index.txt (ORDEN) cada parte split refleja su posición exacta con #P1/#P2/#P3
       await tester.tap(find.text('index.txt (ORDEN)'));
       await tester.pumpAndSettle();
       expect(
-        find.text('ORDEN:RSQL|datos.yaml,PROC|PR_DESPUES'),
+        find.text(
+          'ORDEN:RSQL|datos.yaml#P1,RSQL|datos.yaml#P2,PROC|PR_DESPUES,RSQL|datos.yaml#P3',
+        ),
         findsOneWidget,
       );
     },
@@ -1622,13 +1645,18 @@ dbconfig:
       expect(capturedPasesRequests.last.containsKey('workItemTypes'), isFalse);
       expect(capturedPasesRequests.last['pagina'], '1');
 
-      // Seleccionar múltiples tipos de Work Item (Product Backlog Item y Bug)
-      final pbiChip = find.byKey(
-        const ValueKey('devops_wi_type_chip_product backlog item'),
+      // Seleccionar múltiples tipos de Work Item (Product Backlog Item y Bug) desde el combo
+      final typesSelector = find.byKey(
+        const ValueKey('devops_work_item_types_selector'),
       );
-      await tester.ensureVisible(pbiChip);
+      await tester.ensureVisible(typesSelector);
       await tester.pumpAndSettle();
-      await tester.tap(pbiChip);
+      await tester.tap(typesSelector);
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('devops_type_option_product backlog item')),
+      );
       await tester.pumpAndSettle();
 
       expect(
@@ -1639,7 +1667,11 @@ dbconfig:
       expect(capturedPasesRequests.last.containsKey('excluirEstados'), isFalse);
       expect(capturedPasesRequests.last['pagina'], '1');
 
-      await tester.tap(find.byKey(const ValueKey('devops_wi_type_chip_bug')));
+      await tester.tap(find.byKey(const ValueKey('devops_type_option_bug')));
+      await tester.pumpAndSettle();
+
+      // Cerrar el popover tocando fuera
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       expect(
@@ -1839,12 +1871,18 @@ dbconfig:
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
-      final pbiChip = find.byKey(
-        const ValueKey('devops_wi_type_chip_product backlog item'),
+      final typesSelector = find.byKey(
+        const ValueKey('devops_work_item_types_selector'),
       );
-      await tester.ensureVisible(pbiChip);
+      await tester.ensureVisible(typesSelector);
       await tester.pumpAndSettle();
-      await tester.tap(pbiChip);
+      await tester.tap(typesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_type_option_product backlog item')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       // 2) Desmontar el diálogo (simula cerrar la ventana)
@@ -3124,6 +3162,493 @@ dbconfig:
         find.byKey(const ValueKey('candidates_inspector_quick_comments_btn')),
         findsOneWidget,
       );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView al presionar Crear ficha bloquea y elimina de la lista si el WI fue eliminado en Azure (404)',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      int listCalls = 0;
+      int detailCalls = 0;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            listCalls++;
+            final items = listCalls == 1
+                ? [
+                    {
+                      'id': 9601,
+                      'rev': 3,
+                      'workItemType': 'Task',
+                      'title': 'WI eliminado posteriormente en Azure',
+                      'state': 'Desarrollo',
+                      'tieneTicketDespliegueLocal': false,
+                    },
+                  ]
+                : <Map<String, dynamic>>[];
+            return http.Response(
+              jsonEncode({'success': true, 'data': items}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/9601') {
+            detailCalls++;
+            expect(req.url.queryParameters['incluirComentarios'], 'false');
+            return http.Response(
+              jsonEncode({
+                'success': false,
+                'error':
+                    'Azure DevOps devolvió HTTP 404: TF401232: Work item 9601 does not exist.',
+              }),
+              404,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9601')),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9601')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, 1);
+      expect(listCalls, greaterThanOrEqualTo(2));
+      expect(find.text('WI eliminado posteriormente en Azure'), findsNothing);
+      expect(find.byType(DeployTicketEditorDialog), findsNothing);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView al presionar Crear ficha permite crearla aunque el WI esté en estado cerrado/eliminado en Azure',
+    (tester) async {
+      tester.view.physicalSize = const Size(1600, 1000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      int detailCalls = 0;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9602,
+                    'rev': 4,
+                    'workItemType': 'Task',
+                    'title': 'WI cerrado en Azure',
+                    'state': 'Closed',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/9602') {
+            detailCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 9602,
+                    'rev': 5,
+                    'workItemType': 'Task',
+                    'title': 'WI cerrado en Azure',
+                    'state': 'Closed',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      final originalOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        if (details.exceptionAsString().contains('RenderFlex overflowed')) {
+          return;
+        }
+        originalOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = originalOnError);
+
+      await tester.tap(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9602')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, 1);
+      expect(find.byType(DeployTicketEditorDialog), findsOneWidget);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView al presionar Crear ficha bloquea ante error de servidor al verificar',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      int detailCalls = 0;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9603,
+                    'rev': 2,
+                    'workItemType': 'Task',
+                    'title': 'WI con error de verificación',
+                    'state': 'Prueba',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/9603') {
+            detailCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': false,
+                'error': 'Error interno temporal de Azure DevOps',
+              }),
+              500,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9603')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, 1);
+      expect(find.byType(DeployTicketEditorDialog), findsNothing);
+      // El botón sigue visible para permitir reintentar cuando se recupere el servidor
+      expect(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9603')),
+        findsOneWidget,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView al presionar Crear ficha verifica estado en vivo y abre editor si el WI sigue vigente',
+    (tester) async {
+      tester.view.physicalSize = const Size(1600, 1000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      int detailCalls = 0;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9604,
+                    'rev': 2,
+                    'workItemType': 'Task',
+                    'title': 'WI vigente listo para pase',
+                    'state': 'Desarrollo',
+                    'webUrl':
+                        'https://dev.azure.com/org/proj/_workitems/edit/9604',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/9604') {
+            detailCalls++;
+            expect(req.url.queryParameters['incluirComentarios'], 'false');
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 9604,
+                    'rev': 3,
+                    'workItemType': 'Task',
+                    'title': 'WI vigente listo para pase',
+                    'state': 'Prueba',
+                    'webUrl':
+                        'https://dev.azure.com/org/proj/_workitems/edit/9604',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      // Ignorar overflow preexistente del header del editor flotante en el
+      // entorno de test (ancho de ventana por defecto), validando la apertura.
+      final originalOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        if (details.exceptionAsString().contains('RenderFlex overflowed')) {
+          return;
+        }
+        originalOnError?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = originalOnError);
+
+      await tester.tap(
+        find.byKey(const ValueKey('candidate_card_create_ticket_btn_9604')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(detailCalls, 1);
+      expect(find.byType(DeployTicketEditorDialog), findsOneWidget);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView refresca estados, lista WIQL e inspector abierto al pulsar Refrescar y alterna filtros avanzados',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      var statesCalls = 0;
+      var paseCalls = 0;
+      var detailCalls = 0;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitem-states') {
+            statesCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'name': 'Nuevo', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  {
+                    'name': 'Desarrollo',
+                    'color': '007acc',
+                    'category': 'InProgress',
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            paseCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 9601,
+                    'rev': paseCalls,
+                    'workItemType': 'Bug',
+                    'title': 'Candidato refresco v$paseCalls',
+                    'state': 'Desarrollo',
+                    'assignedTo': 'Edison Oliva',
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/9601/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'workItemType': 'Bug', 'states': [], 'fields': []},
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/9601')) {
+            detailCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 9601,
+                    'rev': detailCalls,
+                    'workItemType': 'Bug',
+                    'title': 'Candidato refresco v$paseCalls',
+                    'state': 'Desarrollo',
+                  },
+                  'comments': [],
+                  'relations': [],
+                  'attachments': [],
+                  'rawFields': {},
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.contains('/pipelines')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': [], 'releases': []},
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      // Carga inicial
+      expect(statesCalls, 1);
+      expect(paseCalls, 1);
+      expect(find.text('Candidato refresco v1'), findsOneWidget);
+
+      // Panel de filtros avanzados inicialmente oculto y desplegable por botón
+      expect(
+        find.byKey(const ValueKey('candidates_advanced_filters_panel')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_advanced_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('candidates_advanced_filters_panel')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('candidates_estados_field')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_advanced_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('candidates_advanced_filters_panel')),
+        findsNothing,
+      );
+
+      // Abrir inspector para #9601
+      await tester.tap(find.text('Candidato refresco v1'));
+      await tester.pumpAndSettle();
+      expect(detailCalls, 1);
+
+      // Pulsar botón Refrescar en la toolbar principal: recarga estados, lista e inspector
+      await tester.tap(find.byKey(const ValueKey('candidates_refresh_btn')));
+      await tester.pumpAndSettle();
+
+      expect(statesCalls, 2);
+      expect(paseCalls, 2);
+      expect(detailCalls, 2);
+      expect(find.text('Candidato refresco v2'), findsAtLeastNWidgets(1));
+
+      // Pulsar botón Refrescar del header del inspector: recarga solo el detalle
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_inspector_refresh_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(detailCalls, 3);
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },

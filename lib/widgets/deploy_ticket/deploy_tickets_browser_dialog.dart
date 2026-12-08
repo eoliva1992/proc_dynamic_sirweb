@@ -34,7 +34,9 @@ import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_card_menu.dart';
 import 'deploy_ticket_editor_dialog.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
+import 'devops_project_selector.dart';
 import 'devops_state_multi_selector.dart';
+import 'devops_work_item_type_multi_selector.dart';
 import 'push_hotfix_dialog.dart';
 import 'reverse_sql_config_dialog.dart';
 import 'script_code_editor_dialog.dart';
@@ -162,7 +164,11 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   // Enriquecimiento consolidado de Azure DevOps (no bloqueante)
   Map<String, TicketPaseConsolidado> _consolidatedByTicketId = {};
+  List<AzureDevOpsProjectOption> _availableDevOpsProjects = const [];
+  String _selectedDevOpsProject = 'SirWeb';
+  bool _loadingDevOpsProjects = false;
   List<AzureDevOpsWorkItemStateOption> _availableDevOpsStates = const [];
+  List<AzureDevOpsWorkItemTypeOption> _availableDevOpsWorkItemTypes = const [];
   PasesConsolidadosResult? _consolidatedSummary;
   bool _loadingDevOps = false;
   String? _syncingTicketId;
@@ -431,24 +437,92 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       return;
     }
     if (!mounted) return;
+    unawaited(_loadAvailableDevOpsProjects());
+    await _loadAvailableDevOpsTypes();
+    if (!mounted) return;
     unawaited(_loadAvailableDevOpsStates());
     await _fetchDevOpsConsolidation(silent: true);
   }
 
+  Future<void> _loadAvailableDevOpsProjects() async {
+    if (mounted) {
+      setState(() => _loadingDevOpsProjects = true);
+    }
+    try {
+      final projects = await AzureDevOpsService.instance.getProjects();
+      if (!mounted) return;
+      setState(() {
+        if (projects.isNotEmpty) {
+          _availableDevOpsProjects = projects;
+        }
+        _loadingDevOpsProjects = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _loadingDevOpsProjects = false);
+      }
+    }
+  }
+
+  Future<void> _loadAvailableDevOpsTypes({bool forceRefresh = false}) async {
+    try {
+      final types = await AzureDevOpsService.instance.getWorkItemTypes(
+        project: _selectedDevOpsProject,
+        forceRefresh: forceRefresh,
+      );
+      if (!mounted) return;
+      setState(() => _availableDevOpsWorkItemTypes = types);
+    } catch (_) {
+      // Silencioso: si falla o aún no hay credenciales, usa el respaldo local y observados.
+    }
+  }
+
   Future<void> _loadAvailableDevOpsStates() async {
+    final selectedTypes = _parseEstadoTokens(_devOpsWorkItemTypesCtrl.text);
+    final embeddedStates = AzureDevOpsService.extractStatesFromWorkItemTypes(
+      _availableDevOpsWorkItemTypes,
+      selectedWorkItemTypes: selectedTypes,
+    );
+    if (embeddedStates.isNotEmpty) {
+      if (mounted) {
+        setState(() => _availableDevOpsStates = embeddedStates);
+      }
+      return;
+    }
+
     try {
       final states = await AzureDevOpsService.instance.getWorkItemStates(
+        project: _selectedDevOpsProject,
         workItemTypes: _devOpsWorkItemTypesCtrl.text.trim().isEmpty
             ? null
             : _devOpsWorkItemTypesCtrl.text.trim(),
       );
       if (!mounted) return;
-      if (states.isNotEmpty) {
-        setState(() => _availableDevOpsStates = states);
-      }
+      setState(() => _availableDevOpsStates = states);
     } catch (_) {
       // Silencioso: si falla o aún no hay credenciales, usa los estados observados.
     }
+  }
+
+  Future<void> _onDevOpsProjectChanged(String project) async {
+    final clean = project.trim();
+    if (clean.isEmpty) return;
+    if (clean.toLowerCase() == _selectedDevOpsProject.trim().toLowerCase()) {
+      return;
+    }
+    setState(() {
+      _selectedDevOpsProject = clean;
+      _devOpsEstadosCtrl.clear();
+      _devOpsWorkItemTypesCtrl.clear();
+      _availableDevOpsWorkItemTypes = const [];
+      _availableDevOpsStates = const [];
+    });
+    unawaited(_saveFilters());
+    await _loadAvailableDevOpsTypes();
+    if (!mounted) return;
+    await _loadAvailableDevOpsStates();
+    if (!mounted) return;
+    _fetchTickets(resetPage: true);
   }
 
   Future<void> _fetchDevOpsConsolidation({bool silent = true}) async {
@@ -790,6 +864,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       final dbd = (decoded['selectedDbd'] as String?)?.trim();
       _selectedDb = (db != null && db.isNotEmpty) ? db : null;
       _selectedDbd = (dbd != null && dbd.isNotEmpty) ? dbd : null;
+      final savedProject = (decoded['devOpsProject'] as String?)?.trim();
+      if (savedProject != null && savedProject.isNotEmpty) {
+        _selectedDevOpsProject = savedProject;
+      }
       _devOpsEstadosCtrl.text = (decoded['devOpsEstados'] as String?) ?? '';
       _devOpsWorkItemTypesCtrl.text =
           (decoded['devOpsWorkItemTypes'] as String?) ?? '';
@@ -857,7 +935,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       final payload = <String, dynamic>{
         'search': _searchCtrl.text,
         'autoriza': _autorizaCtrl.text,
-        'tipoSolicitud': _tipoSolicitudCtrl.text,
+        'tipoSoProject': _selectedDevOpsProject,
+        'devOpslicitud': _tipoSolicitudCtrl.text,
         'usuarioCrea': _usuarioCreaCtrl.text,
         'selectedDb': _selectedDb,
         'selectedDbd': _selectedDbd,
@@ -3456,29 +3535,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         .toList();
   }
 
-  bool _isWorkItemTypeTokenSelected(String type) {
-    final lower = type.toLowerCase();
-    return _parseEstadoTokens(
-      _devOpsWorkItemTypesCtrl.text,
-    ).any((t) => t.toLowerCase() == lower);
-  }
-
-  void _toggleWorkItemTypeToken(String type) {
-    final current = _parseEstadoTokens(_devOpsWorkItemTypesCtrl.text);
-    final lower = type.toLowerCase();
-    final existsIdx = current.indexWhere((t) => t.toLowerCase() == lower);
-    if (existsIdx >= 0) {
-      current.removeAt(existsIdx);
-    } else {
-      current.add(type);
-    }
-    setState(() {
-      _devOpsWorkItemTypesCtrl.text = current.join(', ');
-    });
-    unawaited(_loadAvailableDevOpsStates());
-    _fetchTickets(resetPage: true);
-  }
-
   Widget _buildDevOpsWorkItemTypeBadge(String workItemType, bool isDark) {
     final clean = workItemType.trim();
     if (clean.isEmpty) return const SizedBox.shrink();
@@ -3551,6 +3607,23 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         quickStateOptions.add(st);
       }
     }
+    final selectedTypesLower = _devOpsWorkItemTypesCtrl.text
+        .split(RegExp(r'[,;]'))
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    for (final typeOpt in _availableDevOpsWorkItemTypes) {
+      if (selectedTypesLower.isNotEmpty &&
+          !selectedTypesLower.contains(typeOpt.name.trim().toLowerCase())) {
+        continue;
+      }
+      for (final st in typeOpt.states) {
+        final clean = st.name.trim();
+        if (clean.isNotEmpty && seenStates.add(clean.toLowerCase())) {
+          quickStateOptions.add(st);
+        }
+      }
+    }
     for (final s in _observedDevOpsStates) {
       final clean = s.trim();
       if (clean.isNotEmpty && seenStates.add(clean.toLowerCase())) {
@@ -3566,14 +3639,25 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     }
 
     final seenWiTypes = <String>{};
-    final quickWiTypes = <String>[];
-    for (final t in [
-      ..._defaultWorkItemTypes,
-      ..._observedDevOpsWorkItemTypes,
-    ]) {
+    final quickWiTypeOptions = <AzureDevOpsWorkItemTypeOption>[];
+    for (final opt in _availableDevOpsWorkItemTypes) {
+      final clean = opt.name.trim();
+      if (clean.isNotEmpty && seenWiTypes.add(clean.toLowerCase())) {
+        quickWiTypeOptions.add(opt);
+      }
+    }
+    if (quickWiTypeOptions.isEmpty) {
+      for (final t in _defaultWorkItemTypes) {
+        final clean = t.trim();
+        if (clean.isNotEmpty && seenWiTypes.add(clean.toLowerCase())) {
+          quickWiTypeOptions.add(AzureDevOpsWorkItemTypeOption(name: clean));
+        }
+      }
+    }
+    for (final t in _observedDevOpsWorkItemTypes) {
       final clean = t.trim();
       if (clean.isNotEmpty && seenWiTypes.add(clean.toLowerCase())) {
-        quickWiTypes.add(clean);
+        quickWiTypeOptions.add(AzureDevOpsWorkItemTypeOption(name: clean));
       }
     }
 
@@ -3599,6 +3683,16 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           ],
         ),
         const SizedBox(height: 8),
+        _buildSidebarFieldLabel('PROYECTO DEVOPS', cs),
+        DevOpsProjectSelector(
+          triggerKey: const ValueKey('devops_project_selector'),
+          availableProjects: _availableDevOpsProjects,
+          selectedProject: _selectedDevOpsProject,
+          loading: _loadingDevOpsProjects,
+          onRefresh: () => unawaited(_loadAvailableDevOpsProjects()),
+          onChanged: (project) => unawaited(_onDevOpsProjectChanged(project)),
+        ),
+        const SizedBox(height: 10),
 
         _buildSidebarFieldLabel('ESTADOS DEVOPS', cs),
         DevOpsStateMultiSelector(
@@ -3618,54 +3712,18 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         const SizedBox(height: 10),
 
         _buildSidebarFieldLabel('TIPOS DE WORK ITEM', cs),
-        SizedBox(
-          height: 32,
-          child: TextField(
-            key: const ValueKey('devops_work_item_types_filter_field'),
-            controller: _devOpsWorkItemTypesCtrl,
-            focusNode: _devOpsWorkItemTypesFocus,
-            onChanged: (_) => _onFilterChanged(),
-            onSubmitted: (_) => _fetchTickets(resetPage: true),
-            style: const TextStyle(fontSize: 12, height: 1.2),
-            decoration: _buildCompactFilterInputDecoration(
-              cs: cs,
-              inputBg: inputBg,
-              inputBorderColor: inputBorderColor,
-              isDark: isDark,
-              hintText: 'Ej. Product Backlog Item, Bug...',
-              prefixIcon: Icons.layers_outlined,
-              prefixColor: devOpsAccent,
-              showClear: _devOpsWorkItemTypesCtrl.text.isNotEmpty,
-              clearTooltip: 'Limpiar tipos de Work Item',
-              onClear: () {
-                setState(() => _devOpsWorkItemTypesCtrl.clear());
-                unawaited(_loadAvailableDevOpsStates());
-                _fetchTickets(resetPage: true);
-              },
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 5,
-          runSpacing: 5,
-          children: [
-            for (final wiType in quickWiTypes)
-              FilterChip(
-                key: ValueKey('devops_wi_type_chip_${wiType.toLowerCase()}'),
-                label: Text(wiType, style: const TextStyle(fontSize: 11)),
-                selected: _isWorkItemTypeTokenSelected(wiType),
-                visualDensity: VisualDensity.compact,
-                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                labelPadding: const EdgeInsets.symmetric(horizontal: 2),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                showCheckmark: false,
-                onSelected: (_) => _toggleWorkItemTypeToken(wiType),
-              ),
-          ],
+        DevOpsWorkItemTypeMultiSelector(
+          triggerKey: const ValueKey('devops_work_item_types_selector'),
+          availableTypes: quickWiTypeOptions,
+          selectedTypes: _parseEstadoTokens(_devOpsWorkItemTypesCtrl.text),
+          placeholder: 'Todos los tipos',
+          onChanged: (types) {
+            setState(() {
+              _devOpsWorkItemTypesCtrl.text = types.join(', ');
+            });
+            unawaited(_loadAvailableDevOpsStates());
+            _fetchTickets(resetPage: true);
+          },
         ),
       ],
     );

@@ -282,6 +282,7 @@ void main() {
         );
 
         final items = await AzureDevOpsService.instance.getWorkItemsPase(
+          project: 'App_Intermediarios',
           estados: 'Prueba',
           excluirEstados: 'Hecho,Closed',
           workItemTypes: 'Product Backlog Item,Bug',
@@ -289,6 +290,7 @@ void main() {
           top: 50,
         );
         await AzureDevOpsService.instance.getWorkItemsPase(
+          project: '   ',
           estados: '  ',
           excluirEstados: '',
           workItemTypes: '',
@@ -296,10 +298,12 @@ void main() {
           top: 50,
         );
 
+        expect(capturedQueries[0]['project'], 'App_Intermediarios');
         expect(capturedQueries[0]['estados'], 'Prueba');
         expect(capturedQueries[0]['excluirEstados'], 'Hecho,Closed');
         expect(capturedQueries[0]['workItemTypes'], 'Product Backlog Item,Bug');
         expect(capturedQueries[0]['assignedTo'], 'eoliva@empresa.com');
+        expect(capturedQueries[1].containsKey('project'), isFalse);
         expect(capturedQueries[1].containsKey('estados'), isFalse);
         expect(capturedQueries[1].containsKey('excluirEstados'), isFalse);
         expect(capturedQueries[1].containsKey('workItemTypes'), isFalse);
@@ -311,7 +315,67 @@ void main() {
     );
 
     test(
-      'getWorkItemStates consulta el endpoint real, cachea por tipos y parsea color y category',
+      'getProjects consulta /projects sin caché global, envía stateFilter/top y ordena por name',
+      () async {
+        var callCount = 0;
+        final capturedQueries = <Map<String, String>>[];
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            callCount++;
+            expect(req.url.path, '/tools/azure-devops/projects');
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'message': 'Se obtuvieron 3 proyectos.',
+                'data': [
+                  {
+                    'id': '2',
+                    'name': 'SirWeb',
+                    'description': 'Portal principal',
+                    'state': 'wellFormed',
+                    'visibility': 'private',
+                  },
+                  {
+                    'id': '1',
+                    'name': 'App_Intermediarios',
+                    'description': 'App móvil',
+                    'state': 'wellFormed',
+                    'visibility': 'private',
+                  },
+                  {'id': '3', 'name': 'SOA', 'state': 'wellFormed'},
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+
+        final first = await AzureDevOpsService.instance.getProjects();
+        final second = await AzureDevOpsService.instance.getProjects(
+          stateFilter: 'all',
+          top: 999,
+        );
+
+        expect(callCount, 2);
+        expect(capturedQueries[0]['stateFilter'], 'wellFormed');
+        expect(capturedQueries[0]['top'], '200');
+        expect(capturedQueries[1]['stateFilter'], 'all');
+        expect(capturedQueries[1]['top'], '500');
+        expect(first.map((e) => e.name).toList(), [
+          'App_Intermediarios',
+          'SirWeb',
+          'SOA',
+        ]);
+        expect(first.first.description, 'App móvil');
+        expect(second.length, 3);
+      },
+    );
+
+    test(
+      'getWorkItemStates consulta el endpoint real, cachea por (project, tipos) y parsea color y category',
       () async {
         var callCount = 0;
         final capturedQueries = <Map<String, String>>[];
@@ -351,13 +415,20 @@ void main() {
         final cached = await AzureDevOpsService.instance.getWorkItemStates(
           workItemTypes: 'bug, Product Backlog Item',
         );
+        final otherProject = await AzureDevOpsService.instance
+            .getWorkItemStates(
+              workItemTypes: 'Product Backlog Item, Bug',
+              project: 'App_Intermediarios',
+            );
         final refreshed = await AzureDevOpsService.instance.getWorkItemStates(
           workItemTypes: 'Product Backlog Item, Bug',
           forceRefresh: true,
         );
 
-        expect(callCount, 2);
+        expect(callCount, 3);
         expect(capturedQueries[0]['workItemTypes'], 'Product Backlog Item,Bug');
+        expect(capturedQueries[0].containsKey('project'), isFalse);
+        expect(capturedQueries[1]['project'], 'App_Intermediarios');
         expect(first.map((e) => e.name).toList(), [
           'Nuevo',
           'Desarrollo',
@@ -367,7 +438,66 @@ void main() {
         expect(first[1].color, '007acc');
         expect(first[1].category, 'InProgress');
         expect(cached.length, 4);
+        expect(otherProject.length, 4);
         expect(refreshed.length, 4);
+      },
+    );
+
+    test(
+      'getWorkItemTypes consulta /workitem-types, filtra deshabilitados/duplicados y cachea',
+      () async {
+        var callCount = 0;
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            callCount++;
+            expect(req.url.path, '/tools/azure-devops/workitem-types');
+            expect(req.method, 'GET');
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'description': 'Elemento del backlog',
+                    'color': '009CCC',
+                    'isDisabled': false,
+                  },
+                  {
+                    'name': 'Bug',
+                    'description': 'Defecto',
+                    'color': 'CC293D',
+                    'isDisabled': false,
+                  },
+                  {
+                    'name': 'Tipo Deshabilitado',
+                    'color': '999999',
+                    'isDisabled': true,
+                  },
+                  'Task',
+                  'bug',
+                ],
+              }),
+              200,
+            );
+          }),
+        );
+
+        final first = await AzureDevOpsService.instance.getWorkItemTypes();
+        final cached = await AzureDevOpsService.instance.getWorkItemTypes();
+        final refreshed = await AzureDevOpsService.instance.getWorkItemTypes(
+          forceRefresh: true,
+        );
+
+        expect(callCount, 2);
+        expect(first.map((e) => e.name).toList(), [
+          'Product Backlog Item',
+          'Bug',
+          'Task',
+        ]);
+        expect(first.first.color, '009CCC');
+        expect(first.first.description, 'Elemento del backlog');
+        expect(cached.length, 3);
+        expect(refreshed.length, 3);
       },
     );
 
@@ -419,12 +549,91 @@ void main() {
             'Error en ConsultarWorkItemAzureDevOps: Azure DevOps devolvió HTTP 404: '
             'TF401232: Work item 1366 does not exist, or you do not have permissions to read it.';
         expect(AzureDevOpsApiException.looksLikeAuthError(msg), isFalse);
+        expect(AzureDevOpsApiException.looksLikeNotFound(msg), isTrue);
         expect(
           AzureDevOpsApiException.looksLikeAuthError(
             'Azure DevOps devolvió HTTP 401 Unauthorized',
           ),
           isTrue,
         );
+      },
+    );
+
+    test(
+      'getWorkItemDetail marca isNotFound=true cuando Azure devuelve HTTP 404 / TF401232',
+      () async {
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            expect(req.url.path, '/tools/azure-devops/workitems/1366');
+            expect(req.url.queryParameters['incluirComentarios'], 'false');
+            return http.Response(
+              jsonEncode({
+                'success': false,
+                'error':
+                    'Azure DevOps devolvió HTTP 404: TF401232: Work item 1366 does not exist.',
+              }),
+              404,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }),
+        );
+
+        await expectLater(
+          () => AzureDevOpsService.instance.getWorkItemDetail(
+            1366,
+            incluirComentarios: false,
+          ),
+          throwsA(
+            isA<AzureDevOpsApiException>()
+                .having((e) => e.isNotFound, 'isNotFound', isTrue)
+                .having((e) => e.isAuthError, 'isAuthError', isFalse)
+                .having((e) => e.statusCode, 'statusCode', 404),
+          ),
+        );
+      },
+    );
+
+    test(
+      'isAzureDevOpsBlockedForDeployTicketState detecta eliminados/cancelados/cerrados/hecho y permite activos',
+      () {
+        for (final blocked in [
+          'Removed',
+          'Eliminado',
+          'Eliminada',
+          'Deleted',
+          'Cancelado',
+          'Cancelled',
+          'Rechazado',
+          'Cerrado',
+          'Closed',
+          'Hecho',
+          'Done',
+          'Completado',
+          'Completed',
+        ]) {
+          expect(
+            isAzureDevOpsBlockedForDeployTicketState(blocked),
+            isTrue,
+            reason: 'Estado "$blocked" debería bloquear creación de ficha',
+          );
+        }
+
+        for (final allowed in [
+          'Nuevo',
+          'New',
+          'Desarrollo',
+          'En Curso',
+          'Prueba',
+          'Active',
+          'Por Hacer',
+          'Aprobado',
+        ]) {
+          expect(
+            isAzureDevOpsBlockedForDeployTicketState(allowed),
+            isFalse,
+            reason: 'Estado "$allowed" debería permitir creación de ficha',
+          );
+        }
       },
     );
 
@@ -470,6 +679,270 @@ void main() {
         expect(sentBody?.containsKey('quitarTags'), isFalse);
         expect(sentBody?.containsKey('prioridad'), isFalse);
         expect(updated.rev, 6);
+      },
+    );
+
+    test(
+      'crearWorkItem envía POST /workitems solo con campos provistos y parsea el resumen',
+      () async {
+        await AzureDevOpsAuthService.instance.saveCredentials(
+          mode: AzureDevOpsAuthMode.pat,
+          token: 'pat-create-test',
+        );
+
+        String? capturedMethod;
+        String? capturedPath;
+        String? capturedPat;
+        Map<String, dynamic>? capturedBody;
+
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            capturedMethod = req.method;
+            capturedPath = req.url.path;
+            capturedPat = req.headers['X-AzDo-Pat'];
+            capturedBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 348120,
+                  'rev': 1,
+                  'workItemType': 'Product Backlog Item',
+                  'title': 'Nuevo requerimiento SirWeb',
+                  'state': 'Nuevo',
+                  'assignedTo': 'Elvis Oliva',
+                  'assignedToEmail': 'eoliva@humano.com.do',
+                  'priority': 2,
+                  'tags': ['SirWeb', 'QA'],
+                  'webUrl':
+                      'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/348120',
+                },
+              }),
+              201,
+            );
+          }),
+        );
+
+        final created = await AzureDevOpsService.instance.crearWorkItem(
+          const AzureDevOpsCreateWorkItemRequest(
+            workItemType: 'Product Backlog Item',
+            title: 'Nuevo requerimiento SirWeb',
+            project: 'App_Intermediarios',
+            description: '<p>Detalle técnico</p>',
+            asignadoA: 'eoliva@humano.com.do',
+            prioridad: 2,
+            tags: ['SirWeb', 'QA', 'SirWeb'],
+            parentWorkItemId: 339000,
+            camposAdicionalesJson: {'Custom.Ambiente': 'QA'},
+            comentario: 'Creado desde pruebas unitarias',
+            usuarioEjecuta: 'HUMANO\\EOLIVA',
+            notificarInvolucrados: true,
+          ),
+        );
+
+        expect(capturedMethod, 'POST');
+        expect(capturedPath, '/tools/azure-devops/workitems');
+        expect(capturedPat, 'pat-create-test');
+        expect(capturedBody?['workItemType'], 'Product Backlog Item');
+        expect(capturedBody?['titulo'], 'Nuevo requerimiento SirWeb');
+        expect(capturedBody?['project'], 'App_Intermediarios');
+        expect(capturedBody?['descripcion'], '<p>Detalle técnico</p>');
+        expect(capturedBody?['asignadoA'], 'eoliva@humano.com.do');
+        expect(capturedBody?['prioridad'], 2);
+        expect(capturedBody?['tags'], 'SirWeb, QA');
+        expect(capturedBody?['parentWorkItemId'], 339000);
+        expect(capturedBody?['camposAdicionalesJson'], {
+          'Custom.Ambiente': 'QA',
+        });
+        expect(capturedBody?['comentario'], 'Creado desde pruebas unitarias');
+        expect(capturedBody?['usuarioEjecuta'], 'eoliva');
+        expect(capturedBody?.containsKey('title'), isFalse);
+        expect(capturedBody?.containsKey('description'), isFalse);
+        expect(capturedBody?.containsKey('iterationPath'), isFalse);
+        expect(capturedBody?.containsKey('areaPath'), isFalse);
+        expect(capturedBody?.containsKey('estadoInicial'), isFalse);
+
+        expect(created.id, 348120);
+        expect(created.rev, 1);
+        expect(created.workItemType, 'Product Backlog Item');
+        expect(created.state, 'Nuevo');
+        expect(created.tags, ['SirWeb', 'QA']);
+      },
+    );
+
+    test('crearWorkItem marca needsRenewal ante 401/403', () async {
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.bearer,
+        token: 'expired-jwt',
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((_) async {
+          return http.Response(
+            jsonEncode({'success': false, 'error': 'Token expirado (401).'}),
+            401,
+          );
+        }),
+      );
+
+      await expectLater(
+        () => AzureDevOpsService.instance.crearWorkItem(
+          const AzureDevOpsCreateWorkItemRequest(
+            workItemType: 'Bug',
+            title: 'Error en cálculo',
+          ),
+        ),
+        throwsA(
+          isA<AzureDevOpsApiException>().having(
+            (e) => e.isAuthError,
+            'isAuthError',
+            isTrue,
+          ),
+        ),
+      );
+      expect(AzureDevOpsAuthService.instance.needsRenewal.value, isTrue);
+    });
+
+    test(
+      'getWorkItemTypes consulta por project e incluirDeshabilitados, parsea metadatos/states y segmenta la caché',
+      () async {
+        final requestedUris = <Uri>[];
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            requestedUris.add(req.url);
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            final includeDisabled =
+                req.url.queryParameters['incluirDeshabilitados'] == 'true';
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'message': 'Tipos cargados para $project',
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'referenceName':
+                        'Microsoft.VSTS.WorkItemTypes.ProductBacklogItem',
+                    'description': 'Elemento del backlog',
+                    'color': '009CCC',
+                    'iconUrl': 'https://dev.azure.com/icon/pbi.svg',
+                    'isDisabled': false,
+                    'project': project,
+                    'states': [
+                      {
+                        'name': 'New',
+                        'color': 'b2b2b2',
+                        'category': 'Proposed',
+                      },
+                      {
+                        'name': 'Committed',
+                        'color': '007acc',
+                        'category': 'InProgress',
+                      },
+                    ],
+                  },
+                  {
+                    'name': 'Tipo Deshabilitado',
+                    'referenceName': 'Custom.DisabledType',
+                    'color': '999999',
+                    'isDisabled': true,
+                    'project': project,
+                    'states': [],
+                  },
+                  if (includeDisabled)
+                    {
+                      'name': 'Bug',
+                      'referenceName': 'Microsoft.VSTS.WorkItemTypes.Bug',
+                      'color': 'CC293D',
+                      'isDisabled': false,
+                      'project': project,
+                      'states': [
+                        {
+                          'name': 'Done',
+                          'color': '339933',
+                          'category': 'Completed',
+                        },
+                      ],
+                    },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }),
+        );
+
+        // 1. Consulta por defecto (sin query params): filtra isDisabled=true
+        final defaultTypes = await AzureDevOpsService.instance
+            .getWorkItemTypes();
+        expect(requestedUris.length, 1);
+        expect(requestedUris.last.path, '/tools/azure-devops/workitem-types');
+        expect(requestedUris.last.queryParameters, isEmpty);
+        expect(defaultTypes.map((t) => t.name), ['Product Backlog Item']);
+        expect(
+          defaultTypes.first.referenceName,
+          'Microsoft.VSTS.WorkItemTypes.ProductBacklogItem',
+        );
+        expect(
+          defaultTypes.first.iconUrl,
+          'https://dev.azure.com/icon/pbi.svg',
+        );
+        expect(defaultTypes.first.project, 'SirWeb');
+        expect(defaultTypes.first.states.map((s) => s.name), [
+          'New',
+          'Committed',
+        ]);
+        expect(defaultTypes.first.states.first.category, 'Proposed');
+
+        // 2. Segunda llamada con mismos parámetros usa caché
+        final cachedDefault = await AzureDevOpsService.instance
+            .getWorkItemTypes();
+        expect(requestedUris.length, 1);
+        expect(cachedDefault.length, 1);
+
+        // 3. Consulta para otro proyecto envía ?project=App_Intermediarios
+        final otherProjectTypes = await AzureDevOpsService.instance
+            .getWorkItemTypes(project: 'App_Intermediarios');
+        expect(requestedUris.length, 2);
+        expect(
+          requestedUris.last.queryParameters['project'],
+          'App_Intermediarios',
+        );
+        expect(
+          requestedUris.last.queryParameters.containsKey(
+            'incluirDeshabilitados',
+          ),
+          isFalse,
+        );
+        expect(otherProjectTypes.first.project, 'App_Intermediarios');
+        expect(otherProjectTypes.length, 1);
+
+        // 4. incluirDeshabilitados=true envía query param y conserva isDisabled=true
+        final withDisabled = await AzureDevOpsService.instance.getWorkItemTypes(
+          project: 'App_Intermediarios',
+          incluirDeshabilitados: true,
+        );
+        expect(requestedUris.length, 3);
+        expect(
+          requestedUris.last.queryParameters['project'],
+          'App_Intermediarios',
+        );
+        expect(
+          requestedUris.last.queryParameters['incluirDeshabilitados'],
+          'true',
+        );
+        expect(withDisabled.map((t) => t.name), [
+          'Product Backlog Item',
+          'Tipo Deshabilitado',
+          'Bug',
+        ]);
+        expect(withDisabled[1].isDisabled, isTrue);
+
+        // 5. forceRefresh=true vuelve a consultar el servidor
+        await AzureDevOpsService.instance.getWorkItemTypes(
+          project: 'App_Intermediarios',
+          forceRefresh: true,
+        );
+        expect(requestedUris.length, 4);
       },
     );
   });

@@ -1253,6 +1253,109 @@ dbconfig:
     );
 
     test(
+      'exportarTicket respeta orden personalizado cuando una parte split_file se intercala con SQL manteniendo su sufijo P2/P3',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_split_interleaved_test_',
+        );
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        final now = DateTime.now();
+        final fechaDdmmyyyy = DeployTicketExporterService.formatDateDdmmyyyy(
+          now,
+        );
+        final fechaYmd = DeployTicketExporterService.formatDateYmd(now);
+
+        const yamlContent = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_LOTE
+      filters:
+        id: "= 1"
+    - dml: insert
+      name: TABLA_SPLIT_P2
+      split_file: true
+      filters:
+        id: "= 2"
+''';
+
+        final ticket = DeployTicket(
+          id: 'ticket-split-interleaved',
+          version: 1,
+          autoriza: 'TESTUSER',
+          tipoSolicitud: 'Normal',
+          numeroSolicitud: '9998',
+          usuarioCrea: 'EOLIVA',
+          sql: const [
+            DeployTicketScript(
+              nombre: 'medio.sql',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+          reverseSql: const [
+            DeployTicketScript(nombre: 'datos.yaml', contenido: yamlContent),
+          ],
+          ordenEjecucion: const [
+            DeployTicketOrderItem(
+              categoria: 'RSQL',
+              nombre: 'datos.yaml',
+              nuOrden: 1,
+              splitPart: 2,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'SQL',
+              nombre: 'medio.sql',
+              nuOrden: 2,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'RSQL',
+              nombre: 'datos.yaml',
+              nuOrden: 3,
+              splitPart: 1,
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService();
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+        );
+
+        final scriptFiles = files
+            .where((f) => f.categoria == 'RSQL' || f.categoria == 'SQL')
+            .toList();
+
+        expect(scriptFiles.length, 3);
+        expect(
+          scriptFiles[0].nombreArchivo,
+          '01-eoliva-datosReverse${fechaDdmmyyyy}P2-$fechaYmd-V1.sql',
+        );
+        expect(
+          scriptFiles[1].nombreArchivo,
+          '02-eoliva-medio-$fechaDdmmyyyy-V1.sql',
+        );
+        expect(
+          scriptFiles[2].nombreArchivo,
+          '03-eoliva-datosReverse$fechaDdmmyyyy-$fechaYmd-V1.sql',
+        );
+
+        final firstContent = await File(
+          scriptFiles[0].rutaCompleta,
+        ).readAsString();
+        expect(firstContent.contains('TABLA_SPLIT_P2'), isTrue);
+        expect(firstContent.contains('TABLA_LOTE'), isFalse);
+
+        final thirdContent = await File(
+          scriptFiles[2].rutaCompleta,
+        ).readAsString();
+        expect(thirdContent.contains('TABLA_LOTE'), isTrue);
+        expect(thirdContent.contains('TABLA_SPLIT_P2'), isFalse);
+      },
+    );
+
+    test(
       'exportarTicket limpia extensiones en mayusculas (.YML, .YAML, .SQL) en RSQL, SQL y BLK',
       () async {
         final tempDir = await Directory.systemTemp.createTemp(

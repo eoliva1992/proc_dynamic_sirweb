@@ -18,6 +18,7 @@ import '../constellation_background.dart';
 import '../floating_window.dart';
 import '../notes/note_editor_window.dart';
 import 'artifact_list_editor.dart';
+import 'azure_devops_upload_ticket_files_dialog.dart';
 import 'azure_devops_work_item_panel.dart';
 import 'create_ticket_folder_dialog.dart';
 import 'deploy_script_config_dialog.dart';
@@ -126,6 +127,9 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       _objetos.length +
       _triggers.length +
       _bloqueLogico.length;
+
+  int get _totalOrderSteps =>
+      _buildTicketFromInputs().defaultExecutionOrder().length;
 
   @override
   void initState() {
@@ -453,6 +457,23 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   Future<void> _exportDeployProduction() async {
     final ticket = _buildTicketFromInputs();
     await DeployTicketExportProgressDialog.show(context, ticket: ticket);
+  }
+
+  Future<void> _uploadTicketFilesToAzure() async {
+    final ticket = _buildTicketFromInputs();
+    final wiId = extractAzureDevOpsWorkItemId(url: ticket.url);
+    if (wiId == null) {
+      AppToast.warning(
+        'Ingresa una URL de Azure DevOps válida en General & Solicitud para subir archivos al ticket.',
+      );
+      return;
+    }
+    await showAzureDevOpsUploadTicketFilesDialog(
+      context,
+      ticket: ticket,
+      workItemId: wiId,
+      ticketLoader: () async => _buildTicketFromInputs(),
+    );
   }
 
   Future<void> _exportIndexTxt() async {
@@ -833,6 +854,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                   ),
                   minimumSize: const Size(60, 30),
                   backgroundColor: cs.primary.withValues(alpha: 0.15),
+                  foregroundColor: cs.onSurface,
                 ),
                 icon: const Icon(Icons.file_download_outlined, size: 14),
                 label: const Text(
@@ -840,6 +862,42 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                   style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
                 ),
                 onPressed: _exportDeployProduction,
+              ),
+              const SizedBox(width: 6),
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _urlCtrl,
+                builder: (context, value, _) {
+                  final wiId = extractAzureDevOpsWorkItemId(url: value.text);
+                  return Tooltip(
+                    message: wiId != null
+                        ? 'Generar archivos del pase temporalmente y subirlos al Work Item #$wiId'
+                        : 'Ingresa una URL de Azure DevOps en General & Solicitud para habilitar',
+                    child: FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 0,
+                        ),
+                        minimumSize: const Size(60, 30),
+                        backgroundColor: wiId != null
+                            ? const Color(0xFF0078D4).withValues(alpha: 0.16)
+                            : null,
+                        foregroundColor: wiId != null ? cs.onSurface : null,
+                      ),
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 14),
+                      label: const Text(
+                        'Subir a Azure',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      onPressed: wiId != null
+                          ? _uploadTicketFilesToAzure
+                          : null,
+                    ),
+                  );
+                },
               ),
               const SizedBox(width: 6),
               FilledButton.tonalIcon(
@@ -952,7 +1010,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               ),
               Tab(
                 icon: const Icon(Icons.low_priority_rounded, size: 16),
-                text: 'Orden ($_totalArtifacts)',
+                text: 'Orden ($_totalOrderSteps)',
               ),
               Tab(
                 icon: const Icon(Icons.sticky_note_2_outlined, size: 16),
@@ -1628,7 +1686,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     final targetKey =
         '${categoria.trim().toUpperCase()}::${DeployTicketOrderItem.normalizeNameForIdentity(categoria, oldName)}';
     _ordenEjecucion = _ordenEjecucion.map((item) {
-      if (item.identityKey == targetKey) {
+      if (item.baseIdentityKey == targetKey) {
         return item.copyWith(nombre: newName);
       }
       return item;

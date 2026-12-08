@@ -1,10 +1,12 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../../models/azure_devops_models.dart';
 import '../../models/deploy_ticket.dart';
 import '../../services/deploy_ticket_exporter_service.dart';
 import '../app_toast.dart';
 import '../floating_window.dart' show showFloatingDialog;
+import 'azure_devops_upload_ticket_files_dialog.dart';
 
 /// Diálogo modal interactivo para exportar todos los artefactos de un Pase a Producción.
 ///
@@ -155,6 +157,15 @@ class _DeployTicketExportProgressDialogState
         }
       } catch (_) {}
     }
+  }
+
+  void _openUploadExportedToAzure(int workItemId) {
+    showAzureDevOpsUploadTicketFilesDialog(
+      context,
+      ticket: widget.ticket,
+      workItemId: workItemId,
+      refreshTicketBeforeGenerate: widget.ticket.id.trim().isNotEmpty,
+    );
   }
 
   @override
@@ -512,6 +523,22 @@ class _DeployTicketExportProgressDialogState
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   if (_result != null) ...[
+                    if (_result!.isNotEmpty &&
+                        extractAzureDevOpsWorkItemId(url: widget.ticket.url) !=
+                            null) ...[
+                      FilledButton.tonalIcon(
+                        icon: const Icon(
+                          Icons.cloud_upload_outlined,
+                          size: 16,
+                          color: Color(0xFF0078D4),
+                        ),
+                        label: const Text('Subir a Azure'),
+                        onPressed: () => _openUploadExportedToAzure(
+                          extractAzureDevOpsWorkItemId(url: widget.ticket.url)!,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
                     OutlinedButton.icon(
                       icon: const Icon(Icons.folder_open_rounded, size: 16),
                       label: const Text('Abrir Carpeta'),

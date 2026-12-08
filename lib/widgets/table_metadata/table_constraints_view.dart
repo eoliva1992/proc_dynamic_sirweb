@@ -77,7 +77,9 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
         title: Row(
           children: [
             Icon(
-              nextEnable ? Icons.check_circle_outline : Icons.warning_amber_rounded,
+              nextEnable
+                  ? Icons.check_circle_outline
+                  : Icons.warning_amber_rounded,
               color: nextEnable ? Colors.green : Colors.amber.shade700,
               size: 22,
             ),
@@ -101,7 +103,9 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF1E1E20) : const Color(0xFFF4F6F9),
+                color: isDark
+                    ? const Color(0xFF1E1E20)
+                    : const Color(0xFFF4F6F9),
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: isDark ? Colors.white12 : Colors.black12,
@@ -126,7 +130,10 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: nextEnable ? Colors.green : Colors.redAccent,
+              backgroundColor: nextEnable
+                  ? Colors.green.shade700
+                  : Colors.red.shade700,
+              foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.of(dialogCtx).pop(true),
             child: Text(actionWord),
@@ -420,7 +427,8 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
                           // Referencia FK (Clickable para ir a la definición de la tabla referenciada)
                           Expanded(
                             flex: 3,
-                            child: (c.rTableName != null &&
+                            child:
+                                (c.rTableName != null &&
                                     c.rTableName!.isNotEmpty)
                                 ? Align(
                                     alignment: Alignment.centerLeft,
@@ -441,13 +449,16 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
                                             vertical: 2.5,
                                           ),
                                           decoration: BoxDecoration(
-                                            color: const Color(0xFF107C10)
-                                                .withValues(alpha: 0.1),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
+                                            color: const Color(
+                                              0xFF107C10,
+                                            ).withValues(alpha: 0.1),
+                                            borderRadius: BorderRadius.circular(
+                                              4,
+                                            ),
                                             border: Border.all(
-                                              color: const Color(0xFF107C10)
-                                                  .withValues(alpha: 0.35),
+                                              color: const Color(
+                                                0xFF107C10,
+                                              ).withValues(alpha: 0.35),
                                               width: 0.8,
                                             ),
                                           ),
@@ -531,8 +542,9 @@ class _TableConstraintsViewState extends State<TableConstraintsView>
                                                 : Colors.red.withValues(
                                                     alpha: 0.12,
                                                   ),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
+                                            borderRadius: BorderRadius.circular(
+                                              4,
+                                            ),
                                             border: Border.all(
                                               color: c.isEnabled
                                                   ? Colors.green.withValues(

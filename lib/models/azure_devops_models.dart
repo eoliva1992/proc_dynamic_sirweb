@@ -152,6 +152,66 @@ class AzureDevOpsWorkItemSummary {
       ]),
     );
   }
+
+  /// Indica si el estado actual del Work Item corresponde a un estado terminal
+  /// o no apto para crear una nueva ficha de pase (eliminado, cancelado,
+  /// rechazado, cerrado o hecho/completado).
+  bool get isClosedOrRemovedState =>
+      isAzureDevOpsBlockedForDeployTicketState(state);
+}
+
+/// Evalúa si un estado de Work Item en Azure DevOps corresponde a un estado
+/// terminal o bloqueado para crear una nueva ficha de pase.
+bool isAzureDevOpsBlockedForDeployTicketState(String state) {
+  final normalized = _normalizeStateToken(state);
+  if (normalized.isEmpty) return false;
+  const exactBlocked = <String>{
+    'removed',
+    'eliminado',
+    'eliminada',
+    'deleted',
+    'cancelado',
+    'cancelada',
+    'cancelled',
+    'canceled',
+    'rechazado',
+    'rechazada',
+    'rejected',
+    'cerrado',
+    'cerrada',
+    'closed',
+    'hecho',
+    'done',
+    'completado',
+    'completada',
+    'completed',
+  };
+  if (exactBlocked.contains(normalized)) return true;
+  return normalized.contains('removed') ||
+      normalized.contains('eliminad') ||
+      normalized.contains('deleted') ||
+      normalized.contains('cancelad') ||
+      normalized.contains('canceled') ||
+      normalized.contains('cancelled') ||
+      normalized.contains('rechazad') ||
+      normalized.contains('rejected') ||
+      normalized.contains('cerrad') ||
+      normalized.contains('closed') ||
+      normalized.contains('completad') ||
+      normalized.contains('completed') ||
+      RegExp(r'\b(hecho|done)\b').hasMatch(normalized);
+}
+
+String _normalizeStateToken(String raw) {
+  return raw
+      .trim()
+      .toLowerCase()
+      .replaceAll('á', 'a')
+      .replaceAll('é', 'e')
+      .replaceAll('í', 'i')
+      .replaceAll('ó', 'o')
+      .replaceAll('ú', 'u')
+      .replaceAll('ü', 'u');
 }
 
 class AzureDevOpsComment {
@@ -427,6 +487,40 @@ class AzureDevOpsWorkItemTypeMetadata {
     final field = certificationField;
     return field != null && !field.isBoolean;
   }
+
+  /// Indica si el tipo de Work Item declara explícitamente un campo por `referenceName`.
+  bool hasField(String referenceName) {
+    final lower = referenceName.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    return fields.any((f) => f.referenceName.toLowerCase() == lower);
+  }
+
+  AzureDevOpsWorkItemFieldDefinition? get descriptionField => findField(
+    exactReferenceNames: const ['System.Description'],
+    keywords: const ['system.description'],
+  );
+
+  AzureDevOpsWorkItemFieldDefinition? get systemInfoField => findField(
+    exactReferenceNames: const [
+      'Microsoft.VSTS.TCM.SystemInfo',
+      'Custom.SystemInfo',
+      'Custom.InformacionSistema',
+    ],
+    keywords: const [
+      'systeminfo',
+      'system info',
+      'informacion del sistema',
+      'informacion sistema',
+    ],
+  );
+
+  AzureDevOpsWorkItemFieldDefinition? get reproStepsField => findField(
+    exactReferenceNames: const [
+      'Microsoft.VSTS.TCM.ReproSteps',
+      'Custom.ReproSteps',
+    ],
+    keywords: const ['reprosteps', 'repro steps', 'pasos para reproducir'],
+  );
 }
 
 class AzureDevOpsWorkItemDetail {
@@ -837,31 +931,250 @@ class AzureDevOpsPipelinesPaseResult {
   }
 }
 
+/// Opción de tipo de Work Item devuelta por `GET /tools/azure-devops/workitem-types`.
+class AzureDevOpsWorkItemTypeOption {
+  final String name;
+  final String? referenceName;
+  final String? description;
+  final String? color;
+  final String? iconUrl;
+  final bool isDisabled;
+  final String? project;
+  final List<AzureDevOpsWorkItemStateOption> states;
+
+  const AzureDevOpsWorkItemTypeOption({
+    required this.name,
+    this.referenceName,
+    this.description,
+    this.color,
+    this.iconUrl,
+    this.isDisabled = false,
+    this.project,
+    this.states = const [],
+  });
+
+  factory AzureDevOpsWorkItemTypeOption.fromJson(Map<String, dynamic> json) {
+    final rawStates = _readList(json, ['states', 'States']) ?? const [];
+    final parsedStates = <AzureDevOpsWorkItemStateOption>[];
+    final seenStates = <String>{};
+    for (final item in rawStates) {
+      AzureDevOpsWorkItemStateOption? st;
+      if (item is Map) {
+        st = AzureDevOpsWorkItemStateOption.fromJson(
+          Map<String, dynamic>.from(item),
+        );
+      } else if (item is String && item.trim().isNotEmpty) {
+        st = AzureDevOpsWorkItemStateOption(name: item.trim());
+      }
+      if (st != null &&
+          st.name.trim().isNotEmpty &&
+          seenStates.add(st.name.trim().toLowerCase())) {
+        parsedStates.add(st);
+      }
+    }
+
+    return AzureDevOpsWorkItemTypeOption(
+      name:
+          _readString(json, ['name', 'Name', 'workItemType', 'WorkItemType']) ??
+          '',
+      referenceName: _readNullableString(json, [
+        'referenceName',
+        'ReferenceName',
+      ]),
+      description: _readNullableString(json, ['description', 'Description']),
+      color: _readNullableString(json, ['color', 'Color']),
+      iconUrl: _readNullableString(json, ['iconUrl', 'IconUrl']),
+      isDisabled: _readBool(json, ['isDisabled', 'IsDisabled']),
+      project: _readNullableString(json, ['project', 'Project']),
+      states: parsedStates,
+    );
+  }
+}
+
+/// Proyecto de Azure DevOps devuelto por `GET /tools/azure-devops/projects`.
+class AzureDevOpsProjectOption {
+  final String id;
+  final String name;
+  final String? description;
+  final String? state;
+  final String? visibility;
+  final String? url;
+  final String? lastUpdateTime;
+
+  const AzureDevOpsProjectOption({
+    this.id = '',
+    required this.name,
+    this.description,
+    this.state,
+    this.visibility,
+    this.url,
+    this.lastUpdateTime,
+  });
+
+  factory AzureDevOpsProjectOption.fromJson(Map<String, dynamic> json) {
+    return AzureDevOpsProjectOption(
+      id: _readString(json, ['id', 'Id']) ?? '',
+      name: _readString(json, ['name', 'Name', 'project', 'Project']) ?? '',
+      description: _readNullableString(json, ['description', 'Description']),
+      state: _readNullableString(json, ['state', 'State']),
+      visibility: _readNullableString(json, ['visibility', 'Visibility']),
+      url: _readNullableString(json, ['url', 'Url']),
+      lastUpdateTime: _readNullableString(json, [
+        'lastUpdateTime',
+        'LastUpdateTime',
+      ]),
+    );
+  }
+}
+
+/// Solicitud para crear un nuevo Work Item en Azure DevOps vía
+/// `POST /tools/azure-devops/workitems`.
+class AzureDevOpsCreateWorkItemRequest {
+  final String workItemType;
+  final String title;
+  final String? project;
+  final String? description;
+  final String? asignadoA;
+  final String? estadoInicial;
+  final int? prioridad;
+  final List<String> tags;
+  final String? iterationPath;
+  final String? areaPath;
+  final int? parentWorkItemId;
+  final Map<String, dynamic>? camposAdicionalesJson;
+  final String? comentario;
+  final String? usuarioEjecuta;
+  final bool notificarInvolucrados;
+
+  const AzureDevOpsCreateWorkItemRequest({
+    required this.workItemType,
+    required this.title,
+    this.project,
+    this.description,
+    this.asignadoA,
+    this.estadoInicial,
+    this.prioridad,
+    this.tags = const [],
+    this.iterationPath,
+    this.areaPath,
+    this.parentWorkItemId,
+    this.camposAdicionalesJson,
+    this.comentario,
+    this.usuarioEjecuta,
+    this.notificarInvolucrados = true,
+  });
+
+  /// Serializa el payload JSON omitiendo campos opcionales nulos o vacíos,
+  /// siguiendo el contrato MCPSirweb (`titulo`, `descripcion`, `project`,
+  /// `comentario`).
+  Map<String, dynamic> toJson({required String resolvedUsuarioEjecuta}) {
+    final body = <String, dynamic>{
+      'workItemType': workItemType.trim(),
+      'titulo': title.trim(),
+      'usuarioEjecuta': resolvedUsuarioEjecuta,
+      'notificarInvolucrados': notificarInvolucrados,
+    };
+
+    final proj = project?.trim();
+    if (proj != null && proj.isNotEmpty) {
+      body['project'] = proj;
+    }
+    final desc = description?.trim();
+    if (desc != null && desc.isNotEmpty) {
+      body['descripcion'] = desc;
+    }
+    final assignee = asignadoA?.trim();
+    if (assignee != null && assignee.isNotEmpty) {
+      body['asignadoA'] = assignee;
+    }
+    final state = estadoInicial?.trim();
+    if (state != null && state.isNotEmpty) {
+      body['estadoInicial'] = state;
+    }
+    if (prioridad != null) {
+      body['prioridad'] = prioridad;
+    }
+    final cleanedTags = tags
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList();
+    if (cleanedTags.isNotEmpty) {
+      body['tags'] = cleanedTags.join(', ');
+    }
+    final iter = iterationPath?.trim();
+    if (iter != null && iter.isNotEmpty) {
+      body['iterationPath'] = iter;
+    }
+    final area = areaPath?.trim();
+    if (area != null && area.isNotEmpty) {
+      body['areaPath'] = area;
+    }
+    if (parentWorkItemId != null && parentWorkItemId! > 0) {
+      body['parentWorkItemId'] = parentWorkItemId;
+    }
+    if (camposAdicionalesJson != null && camposAdicionalesJson!.isNotEmpty) {
+      body['camposAdicionalesJson'] = camposAdicionalesJson;
+    }
+    final note = comentario?.trim();
+    if (note != null && note.isNotEmpty) {
+      body['comentario'] = note;
+    }
+    return body;
+  }
+}
+
+/// Resultado devuelto por el asistente guiado de creación de Work Items.
+class AzureDevOpsCreateWorkItemResult {
+  final AzureDevOpsWorkItemSummary workItem;
+  final bool createLocalTicket;
+
+  const AzureDevOpsCreateWorkItemResult({
+    required this.workItem,
+    this.createLocalTicket = false,
+  });
+}
+
 /// Excepción tipada para errores devueltos por `/tools/azure-devops/*`.
 class AzureDevOpsApiException implements Exception {
   final String message;
   final bool isAuthError;
   final bool isRevisionConflict;
+  final bool isNotFound;
   final int? statusCode;
 
   const AzureDevOpsApiException(
     this.message, {
     this.isAuthError = false,
     this.isRevisionConflict = false,
+    this.isNotFound = false,
     this.statusCode,
   });
 
   @override
   String toString() => message;
 
+  static bool looksLikeNotFound(String text, {int? statusCode}) {
+    if (statusCode == 404) return true;
+    final lower = text.toLowerCase();
+    return lower.contains('http 404') ||
+        RegExp(r'\b404\b').hasMatch(lower) ||
+        lower.contains('tf401232') ||
+        lower.contains('does not exist') ||
+        lower.contains('no existe') ||
+        lower.contains('no encontrado') ||
+        lower.contains('not found') ||
+        lower.contains('was deleted') ||
+        lower.contains('has been deleted') ||
+        lower.contains('fue eliminado');
+  }
+
   static bool looksLikeAuthError(String text) {
     final lower = text.toLowerCase();
     // Un 404 / TF401232 de Azure DevOps indica que el Work Item no existe
     // (por ejemplo, un número de solicitud local que no es un Work Item ID),
     // no que la credencial/PAT sea inválida.
-    if (lower.contains('http 404') ||
-        lower.contains('tf401232') ||
-        lower.contains('does not exist')) {
+    if (looksLikeNotFound(text)) {
       return false;
     }
     return RegExp(r'\b(401|403)\b').hasMatch(lower) ||

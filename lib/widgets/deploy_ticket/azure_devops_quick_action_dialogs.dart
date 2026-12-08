@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/azure_devops_models.dart';
+import '../../models/mesa_ayuda_closure_info.dart';
 import '../../services/azure_devops_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
@@ -14,6 +15,7 @@ import '../floating_window.dart'
 import 'azure_devops_auth_dialog.dart';
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
+import 'mesa_ayuda_closure_dialog.dart';
 
 /// Abre una ventana flotante rápida para cambiar el estado de un Work Item de
 /// Azure DevOps directamente desde la consulta de fichas de pase.
@@ -94,7 +96,7 @@ Future<bool?> showAzureDevOpsCommentsDialog(
 // SHELL FLOTANTE REUTILIZABLE (MOVER, REDIMENSIONAR, MINIMIZAR, MAXIMIZAR)
 // =============================================================================
 
-class _QuickActionFloatingWindowShell extends StatefulWidget {
+class QuickActionFloatingWindowShell extends StatefulWidget {
   final String title;
   final String? subtitle;
   final String minimizedTitle;
@@ -110,7 +112,8 @@ class _QuickActionFloatingWindowShell extends StatefulWidget {
   final List<Widget> headerExtraActions;
   final Widget child;
 
-  const _QuickActionFloatingWindowShell({
+  const QuickActionFloatingWindowShell({
+    super.key,
     required this.title,
     this.subtitle,
     required this.minimizedTitle,
@@ -128,12 +131,12 @@ class _QuickActionFloatingWindowShell extends StatefulWidget {
   });
 
   @override
-  State<_QuickActionFloatingWindowShell> createState() =>
+  State<QuickActionFloatingWindowShell> createState() =>
       _QuickActionFloatingWindowShellState();
 }
 
 class _QuickActionFloatingWindowShellState
-    extends State<_QuickActionFloatingWindowShell> {
+    extends State<QuickActionFloatingWindowShell> {
   double _width = 640;
   double _height = 540;
   Offset _offset = Offset.zero;
@@ -754,10 +757,27 @@ class _AzureDevOpsStateChangeDialogState
   bool _submitting = false;
   bool _notificar = true;
   bool _commentExpanded = false;
+  bool _autoPromptedMesaAyuda = false;
+  MesaAyudaClosureData? _pendingMesaAyudaClosure;
   String? _error;
 
   AzureDevOpsWorkItemDetail? _detail;
   AzureDevOpsWorkItemTypeMetadata? _metadata;
+
+  String get _effectiveWorkItemType =>
+      _detail?.summary.workItemType ?? (widget.workItemType ?? '');
+
+  String get _systemInfoFieldRef =>
+      resolveSystemInfoFieldReferenceName(metadata: _metadata, detail: _detail);
+
+  String get _currentSystemInfoRaw =>
+      _detail?.readExtraField(_systemInfoFieldRef)?.toString() ?? '';
+
+  bool get _needsMesaAyudaClosureNow =>
+      _detail != null &&
+      isMesaDeAyudaWorkItemType(_effectiveWorkItemType) &&
+      isClosedOrDoneState(_detail!.summary.state) &&
+      !hasMesaAyudaClosureText(_currentSystemInfoRaw);
 
   @override
   void initState() {
@@ -808,6 +828,14 @@ class _AzureDevOpsStateChangeDialogState
         }
         _loading = false;
       });
+      if (!_autoPromptedMesaAyuda && _needsMesaAyudaClosureNow) {
+        _autoPromptedMesaAyuda = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _openMesaAyudaClosureStandalone();
+          }
+        });
+      }
     } on AzureDevOpsApiException catch (e) {
       if (!mounted) return;
       if (e.isAuthError) {
@@ -863,6 +891,111 @@ class _AzureDevOpsStateChangeDialogState
     return result;
   }
 
+  Future<void> _openMesaAyudaClosureStandalone() async {
+    final detail = _detail;
+    if (detail == null || _submitting) return;
+    final fieldLabel = _metadata?.systemInfoField?.name.isNotEmpty == true
+        ? _metadata!.systemInfoField!.name
+        : 'System Info';
+
+    final res = await showMesaAyudaClosureDialog(
+      context,
+      workItemId: widget.workItemId,
+      workItemTitle: detail.summary.title,
+      targetState: detail.summary.state,
+      existingSystemInfo: _currentSystemInfoRaw,
+      systemInfoFieldLabel: fieldLabel,
+      isTransitioningState: false,
+    );
+    if (!mounted || res == null || !res.shouldSave) return;
+
+    setState(() => _submitting = true);
+    try {
+      final fieldRef = _systemInfoFieldRef;
+      final asHtml = isSystemInfoHtmlField(
+        metadata: _metadata,
+        existingRaw: _currentSystemInfoRaw,
+      );
+      final merged = appendMesaAyudaClosureToSystemInfo(
+        existingRaw: _currentSystemInfoRaw,
+        data: res.data!,
+        asHtml: asHtml,
+      );
+      final updated = await AzureDevOpsService.instance.actualizarWorkItem(
+        widget.workItemId,
+        ticketDespliegueId: widget.ticketDespliegueId,
+        camposAdicionalesJson: {fieldRef: merged},
+        expectedRev: detail.summary.rev,
+        notificarInvolucrados: _notificar,
+      );
+      if (!mounted) return;
+      final nextExtra = Map<String, dynamic>.from(detail.extraFields);
+      nextExtra[fieldRef] = merged;
+      setState(() {
+        _detail = detail.copyWith(summary: updated, extraFields: nextExtra);
+      });
+      AppToast.success('Detalle técnico guardado en $fieldLabel.');
+      widget.onMutated?.call();
+    } on AzureDevOpsApiException catch (e) {
+      if (!mounted) return;
+      if (e.isAuthError) {
+        final renewed = await AzureDevOpsAuthDialog.show(
+          context,
+          renewalReason: e.message,
+        );
+        if (renewed && mounted) {
+          await _loadData();
+        }
+      } else if (e.isRevisionConflict) {
+        AppToast.warning(
+          'El Work Item cambió en Azure DevOps. Se recargó la última revisión.',
+        );
+        await _loadData();
+      } else {
+        AppToast.error(e.message);
+      }
+    } catch (e) {
+      if (mounted) {
+        AppToast.error(e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _onStateSelected(String newState) async {
+    final previousState = _estadoCtrl.text;
+    setState(() => _estadoCtrl.text = newState);
+
+    if (!isMesaDeAyudaWorkItemType(_effectiveWorkItemType) ||
+        !isClosedOrDoneState(newState) ||
+        hasMesaAyudaClosureText(_currentSystemInfoRaw) ||
+        _pendingMesaAyudaClosure != null) {
+      return;
+    }
+
+    final fieldLabel = _metadata?.systemInfoField?.name.isNotEmpty == true
+        ? _metadata!.systemInfoField!.name
+        : 'System Info';
+    final closureRes = await showMesaAyudaClosureDialog(
+      context,
+      workItemId: widget.workItemId,
+      workItemTitle: _detail?.summary.title ?? widget.workItemTitle,
+      targetState: newState,
+      existingSystemInfo: _currentSystemInfoRaw,
+      systemInfoFieldLabel: fieldLabel,
+      isTransitioningState: true,
+    );
+    if (!mounted) return;
+    if (closureRes == null || closureRes.isCancelled) {
+      setState(() => _estadoCtrl.text = previousState);
+      return;
+    }
+    if (closureRes.shouldSave && closureRes.data != null) {
+      setState(() => _pendingMesaAyudaClosure = closureRes.data);
+    }
+  }
+
   Future<void> _submit() async {
     final nuevoEstado = _estadoCtrl.text.trim();
     if (nuevoEstado.isEmpty) {
@@ -870,8 +1003,44 @@ class _AzureDevOpsStateChangeDialogState
       return;
     }
 
+    final MesaAyudaClosureData? pendingClosureData =
+        (isMesaDeAyudaWorkItemType(_effectiveWorkItemType) &&
+            isClosedOrDoneState(nuevoEstado) &&
+            !hasMesaAyudaClosureText(_currentSystemInfoRaw))
+        ? _pendingMesaAyudaClosure
+        : null;
+
     setState(() => _submitting = true);
     try {
+      int? expectedRev = _detail?.summary.rev;
+      if (pendingClosureData != null) {
+        final fieldRef = _systemInfoFieldRef;
+        final asHtml = isSystemInfoHtmlField(
+          metadata: _metadata,
+          existingRaw: _currentSystemInfoRaw,
+        );
+        final merged = appendMesaAyudaClosureToSystemInfo(
+          existingRaw: _currentSystemInfoRaw,
+          data: pendingClosureData,
+          asHtml: asHtml,
+        );
+        final patched = await AzureDevOpsService.instance.actualizarWorkItem(
+          widget.workItemId,
+          ticketDespliegueId: widget.ticketDespliegueId,
+          camposAdicionalesJson: {fieldRef: merged},
+          expectedRev: expectedRev,
+          notificarInvolucrados: false,
+        );
+        if (!mounted) return;
+        expectedRev = patched.rev;
+        if (_detail != null) {
+          final nextExtra = Map<String, dynamic>.from(_detail!.extraFields);
+          nextExtra[fieldRef] = merged;
+          _detail = _detail!.copyWith(summary: patched, extraFields: nextExtra);
+        }
+        _pendingMesaAyudaClosure = null;
+      }
+
       final updated = await AzureDevOpsService.instance.cambiarEstado(
         workItemId: widget.workItemId,
         ticketDespliegueId: widget.ticketDespliegueId,
@@ -882,7 +1051,7 @@ class _AzureDevOpsStateChangeDialogState
         comentario: _comentarioCtrl.text.trim().isEmpty
             ? null
             : _comentarioCtrl.text.trim(),
-        expectedRev: _detail?.summary.rev,
+        expectedRev: expectedRev,
         notificarInvolucrados: _notificar,
       );
       if (!mounted) return;
@@ -965,7 +1134,9 @@ class _AzureDevOpsStateChangeDialogState
             _parseQuickHexColor(st.color) ??
             _quickStateAccentColor(st.name, cs);
         return MenuItemButton(
-          onPressed: () => setState(() => _estadoCtrl.text = st.name),
+          onPressed: () {
+            _onStateSelected(st.name);
+          },
           style: ButtonStyle(
             minimumSize: const WidgetStatePropertyAll(Size(220, 36)),
             padding: const WidgetStatePropertyAll(
@@ -1214,7 +1385,7 @@ class _AzureDevOpsStateChangeDialogState
       if (title.isNotEmpty) title,
     ].join(' · ');
 
-    return _QuickActionFloatingWindowShell(
+    return QuickActionFloatingWindowShell(
       title: 'Cambiar estado · Work Item #${widget.workItemId}',
       subtitle: subtitle,
       minimizedTitle: 'Estado #${widget.workItemId}',
@@ -1319,6 +1490,118 @@ class _AzureDevOpsStateChangeDialogState
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (_needsMesaAyudaClosureNow) ...[
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? Colors.amber.shade900.withValues(alpha: 0.28)
+                              : Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: isDark
+                                ? Colors.amber.shade700.withValues(alpha: 0.55)
+                                : Colors.amber.shade300,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.support_agent_rounded,
+                              size: 18,
+                              color: isDark
+                                  ? Colors.amber.shade200
+                                  : Colors.amber.shade900,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Este ticket de Mesa de Ayuda está cerrado y aún no tiene el detalle técnico en System Info (opcional).',
+                                style: TextStyle(
+                                  fontSize: 11.6,
+                                  color: isDark
+                                      ? Colors.amber.shade100
+                                      : Colors.amber.shade900,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.tonalIcon(
+                              onPressed: _submitting
+                                  ? null
+                                  : _openMesaAyudaClosureStandalone,
+                              icon: const Icon(
+                                Icons.edit_note_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                'Completar',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ] else if (_pendingMesaAyudaClosure != null &&
+                        isClosedOrDoneState(selectedState)) ...[
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer.withValues(
+                            alpha: isDark ? 0.25 : 0.45,
+                          ),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: cs.primary.withValues(alpha: 0.4),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.check_circle_outline_rounded,
+                              size: 16,
+                              color: cs.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Detalle técnico listo para anexarse en System Info al aplicar el estado.',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: cs.onSurface,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _submitting
+                                  ? null
+                                  : () => setState(
+                                      () => _pendingMesaAyudaClosure = null,
+                                    ),
+                              child: const Text(
+                                'Quitar',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -1694,7 +1977,7 @@ class _AzureDevOpsCertificationDialogState
       if (title.isNotEmpty) title,
     ].join(' · ');
 
-    return _QuickActionFloatingWindowShell(
+    return QuickActionFloatingWindowShell(
       title: 'Certificación · Work Item #${widget.workItemId}',
       subtitle: subtitle,
       minimizedTitle: 'Certificación #${widget.workItemId}',
@@ -2611,7 +2894,7 @@ class _AzureDevOpsCommentsDialogState
       if (title.isNotEmpty) title,
     ].join(' · ');
 
-    return _QuickActionFloatingWindowShell(
+    return QuickActionFloatingWindowShell(
       title: 'Comentarios · Work Item #${widget.workItemId}',
       subtitle: subtitle,
       minimizedTitle: 'Chat #${widget.workItemId}',

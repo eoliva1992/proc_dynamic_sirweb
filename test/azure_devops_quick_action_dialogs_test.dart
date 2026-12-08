@@ -650,4 +650,243 @@ void main() {
       expect(find.text('Erick Oliva'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Mesa de Ayuda al pasar a Hecho abre diálogo opcional, anexa System Info y encadena rev al cambiar estado',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Map<String, dynamic>? sentPatchBody;
+      Map<String, dynamic>? sentStateBody;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/401')) {
+            final payload = _detailPayload(
+              id: 401,
+              workItemType: 'Mesa de Ayuda',
+              state: 'Prueba',
+            );
+            (payload['extraFields']
+                    as Map<String, dynamic>)['Microsoft.VSTS.TCM.SystemInfo'] =
+                '<p>Dato previo de soporte</p>';
+            return http.Response(
+              jsonEncode({'success': true, 'data': payload}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/metadata')) {
+            final meta = _metadataPayload(workItemType: 'Mesa de Ayuda');
+            (meta['fields'] as List).add({
+              'referenceName': 'Microsoft.VSTS.TCM.SystemInfo',
+              'name': 'System Info',
+              'type': 'html',
+              'alwaysRequired': false,
+              'allowedValues': [],
+            });
+            return http.Response(
+              jsonEncode({'success': true, 'data': meta}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'PATCH' &&
+              req.url.path.endsWith('/workitems/401')) {
+            sentPatchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 401,
+                  'rev': 8,
+                  'workItemType': 'Mesa de Ayuda',
+                  'title': 'Pase rápido #401',
+                  'state': 'Prueba',
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path.endsWith('/workitems/401/estado')) {
+            sentStateBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 401,
+                  'rev': 9,
+                  'workItemType': 'Mesa de Ayuda',
+                  'title': 'Pase rápido #401',
+                  'state': 'Hecho',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      AzureDevOpsWorkItemSummary? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    result = await showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 401,
+                      initialState: 'Prueba',
+                      workItemTitle: 'Pase rápido #401',
+                      workItemType: 'Mesa de Ayuda',
+                    );
+                  },
+                  child: const Text('Abrir estado MA'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir estado MA'));
+      await tester.pumpAndSettle();
+
+      // Cambiar estado a Hecho en el combobox: debe abrir el diálogo de cierre técnico de inmediato
+      await tester.tap(find.text('Prueba').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Hecho').last);
+      await tester.pumpAndSettle();
+
+      // Debe abrirse el diálogo opcional de cierre técnico sin pulsar "Aplicar estado"
+      expect(find.text('Cierre técnico · Mesa de Ayuda'), findsOneWidget);
+      expect(sentPatchBody, isNull);
+      expect(sentStateBody, isNull);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Causa técnica (opcional)'),
+        'Índice faltante en tabla',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Solución técnica (opcional)'),
+        'Se creó índice compuesto',
+      );
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Definitivo'));
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Sí').first);
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Sí').last);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Guardar y continuar'));
+      await tester.pumpAndSettle();
+
+      // Aún no se ha guardado hasta aplicar el estado
+      expect(sentPatchBody, isNull);
+      expect(sentStateBody, isNull);
+      expect(
+        find.text(
+          'Detalle técnico listo para anexarse en System Info al aplicar el estado.',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Aplicar estado'));
+      await tester.pumpAndSettle();
+
+      expect(sentPatchBody, isNotNull);
+      final extra =
+          sentPatchBody!['camposAdicionalesJson'] as Map<String, dynamic>;
+      final sysInfo = extra['Microsoft.VSTS.TCM.SystemInfo'] as String;
+      expect(sysInfo, startsWith('<p>Dato previo de soporte</p><hr/>'));
+      expect(sysInfo, contains('Índice faltante en tabla'));
+      expect(sysInfo, contains('Definitivo'));
+      expect(sentPatchBody!['expectedRev'], 7);
+
+      expect(sentStateBody, isNotNull);
+      expect(sentStateBody!['nuevoEstado'], 'Hecho');
+      expect(sentStateBody!['expectedRev'], 8);
+      expect(result?.state, 'Hecho');
+    },
+  );
+
+  testWidgets(
+    'Mesa de Ayuda ya cerrado sin System Info auto-abre diálogo opcional 1 vez y permite omitir',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/402')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _detailPayload(
+                  id: 402,
+                  workItemType: 'Mesa de Ayuda',
+                  state: 'Hecho',
+                ),
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _metadataPayload(workItemType: 'Mesa de Ayuda'),
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 402,
+                      initialState: 'Hecho',
+                      workItemTitle: 'Ticket ya cerrado',
+                      workItemType: 'Mesa de Ayuda',
+                    );
+                  },
+                  child: const Text('Abrir cerrado'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir cerrado'));
+      await tester.pumpAndSettle();
+
+      // Auto-abierto 1 vez
+      expect(find.text('Cierre técnico · Mesa de Ayuda'), findsOneWidget);
+      await tester.tap(find.text('Omitir por ahora'));
+      await tester.pumpAndSettle();
+
+      // Tras omitir, el diálogo se cierra y queda el banner con botón manual
+      expect(find.text('Cierre técnico · Mesa de Ayuda'), findsNothing);
+      expect(find.text('Completar'), findsOneWidget);
+    },
+  );
 }

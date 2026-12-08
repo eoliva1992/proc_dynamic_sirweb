@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/azure_devops_models.dart';
+import '../../models/mesa_ayuda_closure_info.dart';
 import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
 import '../../services/notification_service.dart';
@@ -17,6 +18,7 @@ import 'azure_devops_auth_dialog.dart';
 import 'azure_devops_work_item_window.dart';
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
+import 'mesa_ayuda_closure_dialog.dart';
 
 /// Panel embebible de detalle y acciones de un Work Item de Azure DevOps.
 ///
@@ -91,18 +93,32 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   final TextEditingController _descripcionCtrl = TextEditingController();
   final TextEditingController _criteriosAceptacionCtrl =
       TextEditingController();
+  final TextEditingController _systemInfoCtrl = TextEditingController();
+  final TextEditingController _reproStepsCtrl = TextEditingController();
   final TextEditingController _resolucionCtrl = TextEditingController();
   final TextEditingController _certificacionCtrl = TextEditingController();
   bool? _certificacionBoolValue;
 
   String _origDescripcion = '';
   String _origCriteriosAceptacion = '';
+  String _origSystemInfo = '';
+  String _origReproSteps = '';
   String _origResolucion = '';
   String _origCertificacion = '';
   bool? _origCertificacionBool;
   bool _origAcWasHtml = true;
+  bool _origSystemInfoWasHtml = true;
+  bool _origReproStepsWasHtml = true;
   bool _origResWasHtml = false;
   bool _origCertWasHtml = false;
+
+  /// Registra los `workItemId` a los que ya se les auto-mostró el diálogo de
+  /// cierre técnico de Mesa de Ayuda en esta sesión del panel.
+  final Set<int> _autoPromptedMesaAyudaIds = {};
+
+  /// Datos de cierre técnico de Mesa de Ayuda capturados al seleccionar un
+  /// estado cerrado/hecho en el combobox, pendientes de aplicarse al confirmar.
+  MesaAyudaClosureData? _pendingMesaAyudaClosure;
 
   // Formulario Adjuntos
   final TextEditingController _adjuntoComentarioCtrl = TextEditingController();
@@ -140,6 +156,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   void didUpdateWidget(covariant AzureDevOpsWorkItemPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.workItemId != widget.workItemId) {
+      _pendingMesaAyudaClosure = null;
       _loadAll();
     }
   }
@@ -161,6 +178,8 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     _comentarioCtrl.dispose();
     _descripcionCtrl.dispose();
     _criteriosAceptacionCtrl.dispose();
+    _systemInfoCtrl.dispose();
+    _reproStepsCtrl.dispose();
     _resolucionCtrl.dispose();
     _certificacionCtrl.dispose();
     _adjuntoComentarioCtrl.dispose();
@@ -227,6 +246,61 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         fallbackType: 'html',
       );
 
+  /// Campo `System Info` resuelto por metadata o por presencia en `extraFields`.
+  /// Para Work Items de tipo Mesa de Ayuda, se habilita como fallback estándar
+  /// (`Microsoft.VSTS.TCM.SystemInfo`) incluso si aún viene vacío.
+  AzureDevOpsWorkItemFieldDefinition? get _systemInfoField {
+    final resolved = _resolveField(
+      fromMetadata: (m) => m.systemInfoField,
+      fallbackExactKeys: const [
+        kDefaultSystemInfoFieldRef,
+        'Custom.SystemInfo',
+      ],
+      fallbackKeywords: const ['systeminfo', 'system info'],
+      fallbackDisplayName: 'System Info',
+      fallbackType: 'html',
+    );
+    if (resolved != null) return resolved;
+    final wiType = _detail?.summary.workItemType ?? _metadata?.workItemType;
+    if (isMesaDeAyudaWorkItemType(wiType)) {
+      return const AzureDevOpsWorkItemFieldDefinition(
+        referenceName: kDefaultSystemInfoFieldRef,
+        name: 'System Info',
+        type: 'html',
+      );
+    }
+    return null;
+  }
+
+  /// Campo `Repro Steps` resuelto por metadata o por presencia en `extraFields`.
+  AzureDevOpsWorkItemFieldDefinition? get _reproStepsField => _resolveField(
+    fromMetadata: (m) => m.reproStepsField,
+    fallbackExactKeys: const ['Microsoft.VSTS.TCM.ReproSteps'],
+    fallbackKeywords: const ['reprosteps', 'repro steps'],
+    fallbackDisplayName: 'Pasos para reproducir',
+    fallbackType: 'html',
+  );
+
+  /// Indica si se debe mostrar el editor de Descripción.
+  /// Cuando no hay metadata o el WI ya trae descripción, siempre se muestra;
+  /// cuando hay metadata con campos declarados, solo si el tipo incluye `System.Description`.
+  bool get _shouldShowDescriptionField {
+    final meta = _metadata;
+    if (meta == null || meta.fields.isEmpty) return true;
+    if (meta.descriptionField != null) return true;
+    return (_detail?.description ?? '').trim().isNotEmpty;
+  }
+
+  /// Indica si se debe mostrar el editor de Criterios de Aceptación.
+  /// Si la metadata del tipo de WI declara campos y NO incluye Criterios de
+  /// Aceptación (ni viene con valor), se oculta para reflejar el tipo real.
+  bool get _shouldShowAcceptanceCriteriaField {
+    if (_acceptanceCriteriaField != null) return true;
+    final meta = _metadata;
+    if (meta != null && meta.fields.isNotEmpty) return false;
+    return true;
+  }
+
   AzureDevOpsWorkItemFieldDefinition get _effectiveAcceptanceCriteriaField =>
       _acceptanceCriteriaField ??
       const AzureDevOpsWorkItemFieldDefinition(
@@ -234,6 +308,24 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         name: 'Criterios de Aceptación',
         type: 'html',
       );
+
+  String get _currentSystemInfoRaw {
+    final detail = _detail;
+    if (detail == null) return '';
+    final fieldRef = resolveSystemInfoFieldReferenceName(
+      metadata: _metadata,
+      detail: detail,
+    );
+    return detail.readExtraField(fieldRef)?.toString() ?? '';
+  }
+
+  bool get _needsMesaAyudaClosureNow {
+    final detail = _detail;
+    if (detail == null) return false;
+    return isMesaDeAyudaWorkItemType(detail.summary.workItemType) &&
+        isClosedOrDoneState(detail.summary.state) &&
+        !hasMesaAyudaClosureText(_currentSystemInfoRaw);
+  }
 
   AzureDevOpsWorkItemFieldDefinition? get _resolutionField => _resolveField(
     fromMetadata: (m) => m.resolutionField,
@@ -307,6 +399,16 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         _error = null;
         _syncFormDefaults(detail.summary, detail: detail);
       });
+      if (!silent &&
+          _needsMesaAyudaClosureNow &&
+          !_autoPromptedMesaAyudaIds.contains(detail.summary.id)) {
+        _autoPromptedMesaAyudaIds.add(detail.summary.id);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _openMesaAyudaClosureStandalone();
+          }
+        });
+      }
     } on AzureDevOpsApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -351,6 +453,28 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           containsDevOpsHtml(acRaw);
       _origCriteriosAceptacion = normalizeDevOpsRichTextToMarkdown(acRaw);
       _criteriosAceptacionCtrl.text = _origCriteriosAceptacion;
+
+      final sysInfoField = _systemInfoField;
+      final sysInfoRaw = sysInfoField != null
+          ? detail.readExtraField(sysInfoField.referenceName)?.toString() ?? ''
+          : '';
+      _origSystemInfoWasHtml = isSystemInfoHtmlField(
+        metadata: _metadata,
+        existingRaw: sysInfoRaw,
+      );
+      _origSystemInfo = normalizeDevOpsRichTextToMarkdown(sysInfoRaw);
+      _systemInfoCtrl.text = _origSystemInfo;
+
+      final reproField = _reproStepsField;
+      final reproRaw = reproField != null
+          ? detail.readExtraField(reproField.referenceName)?.toString() ?? ''
+          : '';
+      _origReproStepsWasHtml =
+          (reproField?.type?.toLowerCase() == 'html') ||
+          reproField?.type == null ||
+          containsDevOpsHtml(reproRaw);
+      _origReproSteps = normalizeDevOpsRichTextToMarkdown(reproRaw);
+      _reproStepsCtrl.text = _origReproSteps;
 
       final resField = _resolutionField;
       final resRaw = resField != null
@@ -412,8 +536,18 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       final parsed = int.tryParse(prioText);
       if (parsed != null && parsed != s.priority) return true;
     }
-    if (_descripcionCtrl.text != _origDescripcion) return true;
-    if (_criteriosAceptacionCtrl.text != _origCriteriosAceptacion) {
+    if (_shouldShowDescriptionField &&
+        _descripcionCtrl.text != _origDescripcion) {
+      return true;
+    }
+    if (_shouldShowAcceptanceCriteriaField &&
+        _criteriosAceptacionCtrl.text != _origCriteriosAceptacion) {
+      return true;
+    }
+    if (_systemInfoField != null && _systemInfoCtrl.text != _origSystemInfo) {
+      return true;
+    }
+    if (_reproStepsField != null && _reproStepsCtrl.text != _origReproSteps) {
       return true;
     }
     if (_resolutionField != null && _resolucionCtrl.text != _origResolucion) {
@@ -463,6 +597,118 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
+  Future<void> _openMesaAyudaClosureStandalone() async {
+    final detail = _detail;
+    if (detail == null || _submitting) return;
+    final sysField = _systemInfoField;
+    final fieldLabel = sysField != null && sysField.name.isNotEmpty
+        ? sysField.name
+        : 'System Info';
+
+    final res = await showMesaAyudaClosureDialog(
+      context,
+      workItemId: detail.summary.id,
+      workItemTitle: detail.summary.title,
+      targetState: detail.summary.state,
+      existingSystemInfo: _currentSystemInfoRaw,
+      systemInfoFieldLabel: fieldLabel,
+      isTransitioningState: false,
+    );
+    if (!mounted || res == null || !res.shouldSave) return;
+
+    setState(() => _submitting = true);
+    try {
+      final fieldRef = resolveSystemInfoFieldReferenceName(
+        metadata: _metadata,
+        detail: detail,
+      );
+      final asHtml = isSystemInfoHtmlField(
+        metadata: _metadata,
+        existingRaw: _currentSystemInfoRaw,
+      );
+      final merged = appendMesaAyudaClosureToSystemInfo(
+        existingRaw: _currentSystemInfoRaw,
+        data: res.data!,
+        asHtml: asHtml,
+      );
+      final updated = await AzureDevOpsService.instance.actualizarWorkItem(
+        detail.summary.id,
+        ticketDespliegueId: widget.ticketDespliegueId,
+        camposAdicionalesJson: {fieldRef: merged},
+        expectedRev: detail.summary.rev,
+        notificarInvolucrados: _notificarPatch,
+      );
+      if (!mounted) return;
+      final nextExtra = Map<String, dynamic>.from(detail.extraFields);
+      nextExtra[fieldRef] = merged;
+      final nextDetail = detail.copyWith(
+        summary: updated,
+        extraFields: nextExtra,
+      );
+      setState(() {
+        _detail = nextDetail;
+        _syncFormDefaults(updated, detail: nextDetail);
+      });
+      AppToast.success('Detalle técnico guardado en $fieldLabel.');
+      widget.onMutated?.call();
+      unawaited(_loadAll(silent: true));
+    } on AzureDevOpsApiException catch (e) {
+      if (!mounted) return;
+      if (e.isRevisionConflict) {
+        AppToast.warning(
+          'Conflicto de revisión detectado. Recargando Work Item...',
+        );
+        await _loadAll();
+      } else if (e.isAuthError) {
+        AppToast.error(e.message);
+        await _promptAuthRenewal(e.message);
+      } else {
+        AppToast.error(e.message);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      AppToast.error(e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _onStateSelected(String newState) async {
+    final detail = _detail;
+    final previousState = _estadoCtrl.text;
+    setState(() => _estadoCtrl.text = newState);
+
+    if (detail == null ||
+        !isMesaDeAyudaWorkItemType(detail.summary.workItemType) ||
+        !isClosedOrDoneState(newState) ||
+        hasMesaAyudaClosureText(_currentSystemInfoRaw) ||
+        _pendingMesaAyudaClosure != null) {
+      return;
+    }
+
+    final sysField = _systemInfoField;
+    final fieldLabel = sysField != null && sysField.name.isNotEmpty
+        ? sysField.name
+        : 'System Info';
+    final closureRes = await showMesaAyudaClosureDialog(
+      context,
+      workItemId: detail.summary.id,
+      workItemTitle: detail.summary.title,
+      targetState: newState,
+      existingSystemInfo: _currentSystemInfoRaw,
+      systemInfoFieldLabel: fieldLabel,
+      isTransitioningState: true,
+    );
+    if (!mounted) return;
+    if (closureRes == null || closureRes.isCancelled) {
+      setState(() => _estadoCtrl.text = previousState);
+      return;
+    }
+    if (closureRes.shouldSave && closureRes.data != null) {
+      setState(() => _pendingMesaAyudaClosure = closureRes.data);
+    }
+  }
+
   Future<void> _submitStateChange() async {
     final detail = _detail;
     if (detail == null) return;
@@ -472,26 +718,68 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       return;
     }
 
+    final MesaAyudaClosureData? pendingClosureData =
+        (isMesaDeAyudaWorkItemType(detail.summary.workItemType) &&
+            isClosedOrDoneState(nuevoEstado) &&
+            !hasMesaAyudaClosureText(_currentSystemInfoRaw))
+        ? _pendingMesaAyudaClosure
+        : null;
+
     setState(() => _submitting = true);
     try {
+      var workingDetail = detail;
+      int expectedRev = detail.summary.rev;
+      if (pendingClosureData != null) {
+        final fieldRef = resolveSystemInfoFieldReferenceName(
+          metadata: _metadata,
+          detail: workingDetail,
+        );
+        final asHtml = isSystemInfoHtmlField(
+          metadata: _metadata,
+          existingRaw: _currentSystemInfoRaw,
+        );
+        final merged = appendMesaAyudaClosureToSystemInfo(
+          existingRaw: _currentSystemInfoRaw,
+          data: pendingClosureData,
+          asHtml: asHtml,
+        );
+        final patched = await AzureDevOpsService.instance.actualizarWorkItem(
+          detail.summary.id,
+          ticketDespliegueId: widget.ticketDespliegueId,
+          camposAdicionalesJson: {fieldRef: merged},
+          expectedRev: expectedRev,
+          notificarInvolucrados: false,
+        );
+        if (!mounted) return;
+        expectedRev = patched.rev;
+        final nextExtra = Map<String, dynamic>.from(workingDetail.extraFields);
+        nextExtra[fieldRef] = merged;
+        workingDetail = workingDetail.copyWith(
+          summary: patched,
+          extraFields: nextExtra,
+        );
+        _pendingMesaAyudaClosure = null;
+      }
+
       final updated = await AzureDevOpsService.instance.cambiarEstado(
         workItemId: detail.summary.id,
         ticketDespliegueId: widget.ticketDespliegueId,
         nuevoEstado: nuevoEstado,
         motivo: _motivoCtrl.text,
         comentario: _estadoComentarioCtrl.text,
-        expectedRev: detail.summary.rev,
+        expectedRev: expectedRev,
         notificarInvolucrados: _notificarEstado,
       );
       if (!mounted) return;
       _motivoCtrl.clear();
       _estadoComentarioCtrl.clear();
+      final nextDetail = workingDetail.copyWith(summary: updated);
       setState(() {
         if (_maximizedDetailEditor == 'estado') {
           _maximizedDetailEditor = null;
         }
-        _detail = detail.copyWith(summary: updated);
-        _syncFormDefaults(updated);
+        _detail = nextDetail;
+        _syncFormDefaults(updated, detail: nextDetail);
       });
       AppToast.success(
         'Estado actualizado a "${updated.state}" (rev ${updated.rev}).',
@@ -608,17 +896,33 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     }
 
     // Campos de contenido editados explícitamente (convierte Markdown → HTML para campos HTML)
-    if (_descripcionCtrl.text != _origDescripcion) {
+    if (_shouldShowDescriptionField &&
+        _descripcionCtrl.text != _origDescripcion) {
       mergedExtra['System.Description'] = markdownToDevOpsHtml(
         _descripcionCtrl.text,
       );
     }
 
     final acField = _effectiveAcceptanceCriteriaField;
-    if (_criteriosAceptacionCtrl.text != _origCriteriosAceptacion) {
+    if (_shouldShowAcceptanceCriteriaField &&
+        _criteriosAceptacionCtrl.text != _origCriteriosAceptacion) {
       mergedExtra[acField.referenceName] = _origAcWasHtml
           ? markdownToDevOpsHtml(_criteriosAceptacionCtrl.text)
           : _criteriosAceptacionCtrl.text;
+    }
+
+    final sysInfoField = _systemInfoField;
+    if (sysInfoField != null && _systemInfoCtrl.text != _origSystemInfo) {
+      mergedExtra[sysInfoField.referenceName] = _origSystemInfoWasHtml
+          ? markdownToDevOpsHtml(_systemInfoCtrl.text)
+          : _systemInfoCtrl.text;
+    }
+
+    final reproField = _reproStepsField;
+    if (reproField != null && _reproStepsCtrl.text != _origReproSteps) {
+      mergedExtra[reproField.referenceName] = _origReproStepsWasHtml
+          ? markdownToDevOpsHtml(_reproStepsCtrl.text)
+          : _reproStepsCtrl.text;
     }
 
     final resField = _resolutionField;
@@ -1491,6 +1795,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       ..._hiddenExtraFieldKeys,
       if (_acceptanceCriteriaField != null)
         _acceptanceCriteriaField!.referenceName.toLowerCase(),
+      if (_systemInfoField != null)
+        _systemInfoField!.referenceName.toLowerCase(),
+      if (_reproStepsField != null)
+        _reproStepsField!.referenceName.toLowerCase(),
       if (_resolutionField != null)
         _resolutionField!.referenceName.toLowerCase(),
       if (_certificationField != null)
@@ -1513,6 +1821,71 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       ).toLowerCase().compareTo(_labelForExtraField(b.key).toLowerCase()),
     );
     return entries;
+  }
+
+  /// Campos adicionales definidos por la metadata del tipo de Work Item que
+  /// actualmente están vacíos (no se muestran en los editores dedicados ni en
+  /// `_otherExtraFields`), útiles para inspeccionar y precargar en el JSON.
+  List<AzureDevOpsWorkItemFieldDefinition> _emptyMetadataFields(
+    AzureDevOpsWorkItemDetail detail,
+  ) {
+    final meta = _metadata;
+    if (meta == null || meta.fields.isEmpty) return const [];
+    final handled = <String>{
+      ..._hiddenExtraFieldKeys,
+      if (_acceptanceCriteriaField != null)
+        _acceptanceCriteriaField!.referenceName.toLowerCase(),
+      if (_systemInfoField != null)
+        _systemInfoField!.referenceName.toLowerCase(),
+      if (_reproStepsField != null)
+        _reproStepsField!.referenceName.toLowerCase(),
+      if (_resolutionField != null)
+        _resolutionField!.referenceName.toLowerCase(),
+      if (_certificationField != null)
+        _certificationField!.referenceName.toLowerCase(),
+      ..._otherExtraFields(detail).map((e) => e.key.toLowerCase()),
+    };
+    final result = <AzureDevOpsWorkItemFieldDefinition>[];
+    for (final f in meta.fields) {
+      final refLower = f.referenceName.toLowerCase();
+      if (handled.contains(refLower)) continue;
+      if (refLower.startsWith('wef_') ||
+          refLower.startsWith('system.node') ||
+          refLower.startsWith('system.authorized') ||
+          refLower.startsWith('system.areaid') ||
+          refLower.startsWith('system.iterationid') ||
+          refLower.startsWith('system.personid') ||
+          refLower.startsWith('system.parent')) {
+        continue;
+      }
+      result.add(f);
+    }
+    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return result;
+  }
+
+  void _prefillFieldInExtraJson(AzureDevOpsWorkItemFieldDefinition field) {
+    Map<String, dynamic> current = {};
+    final raw = _camposAdicionalesCtrl.text.trim();
+    if (raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          current = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {
+        // Si el JSON actual está incompleto, se reemplaza por un objeto limpio.
+      }
+    }
+    if (!current.containsKey(field.referenceName)) {
+      current[field.referenceName] = field.allowedValues.isNotEmpty
+          ? field.allowedValues.first
+          : (field.isBoolean ? false : '');
+    }
+    _camposAdicionalesCtrl.text = const JsonEncoder.withIndent(
+      '  ',
+    ).convert(current);
+    setState(() {});
   }
 
   Color _stateAccentColor(String state, ColorScheme cs) {
@@ -1590,7 +1963,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         final dotColor =
             _parseHexColor(st.color) ?? _stateAccentColor(st.name, cs);
         return MenuItemButton(
-          onPressed: () => setState(() => _estadoCtrl.text = st.name),
+          onPressed: () => unawaited(_onStateSelected(st.name)),
           style: ButtonStyle(
             minimumSize: const WidgetStatePropertyAll(Size(220, 36)),
             padding: const WidgetStatePropertyAll(
@@ -1723,9 +2096,14 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           }.map((name) => AzureDevOpsWorkItemStateOption(name: name)).toList();
 
     final acField = _effectiveAcceptanceCriteriaField;
+    final showDescription = _shouldShowDescriptionField;
+    final showAc = _shouldShowAcceptanceCriteriaField;
+    final sysInfoField = _systemInfoField;
+    final reproField = _reproStepsField;
     final resField = _resolutionField;
     final certField = _certificationField;
     final otherFields = _otherExtraFields(detail);
+    final emptyMetaFields = _emptyMetadataFields(detail);
     final hasPending = _hasPendingFieldChanges;
     final allCollapsed = _kDetailSectionIds.every(
       (id) => _collapsedSections.contains(id),
@@ -1927,7 +2305,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       );
     }
 
-    if (activeMaximizedDetail == 'criterios') {
+    if (activeMaximizedDetail == 'criterios' && showAc) {
       return wrapMaximizedEditor(
         DevOpsMarkdownEditor(
           key: ValueKey('wi-ac-${s.id}-${acField.referenceName}'),
@@ -1939,6 +2317,53 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           controller: _criteriosAceptacionCtrl,
           hintText: 'Escribe los criterios de aceptación en Markdown...',
           isModified: _criteriosAceptacionCtrl.text != _origCriteriosAceptacion,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: patchActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'systemInfo' && sysInfoField != null) {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-sysinfo-${s.id}-${sysInfoField.referenceName}'),
+          title: sysInfoField.name.isNotEmpty
+              ? sysInfoField.name
+              : 'System Info',
+          referenceName: sysInfoField.referenceName,
+          icon: Icons.memory_rounded,
+          controller: _systemInfoCtrl,
+          hintText:
+              'Información técnica del sistema / detalle de cierre técnico en Markdown...',
+          isModified: _systemInfoCtrl.text != _origSystemInfo,
+          fillAvailableHeight: true,
+          showExpandToggle: true,
+          isExpanded: true,
+          onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
+          onUploadImage: _uploadInlineImage,
+          onChanged: () => setState(() {}),
+          footer: patchActionRow,
+        ),
+      );
+    }
+
+    if (activeMaximizedDetail == 'reproSteps' && reproField != null) {
+      return wrapMaximizedEditor(
+        DevOpsMarkdownEditor(
+          key: ValueKey('wi-repro-${s.id}-${reproField.referenceName}'),
+          title: reproField.name.isNotEmpty
+              ? reproField.name
+              : 'Pasos para reproducir',
+          referenceName: reproField.referenceName,
+          icon: Icons.bug_report_outlined,
+          controller: _reproStepsCtrl,
+          hintText: 'Describe los pasos para reproducir en Markdown...',
+          isModified: _reproStepsCtrl.text != _origReproSteps,
           fillAvailableHeight: true,
           showExpandToggle: true,
           isExpanded: true,
@@ -2327,6 +2752,113 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
               // 3. Contenido principal en editores Markdown inline (colapsable)
               const SizedBox(height: 12),
+              if (_needsMesaAyudaClosureNow) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? Colors.amber.shade900.withValues(alpha: 0.28)
+                        : Colors.amber.shade50,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isDark
+                          ? Colors.amber.shade700.withValues(alpha: 0.55)
+                          : Colors.amber.shade300,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.support_agent_rounded,
+                        size: 18,
+                        color: isDark
+                            ? Colors.amber.shade200
+                            : Colors.amber.shade900,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Ticket de Mesa de Ayuda cerrado sin detalle técnico en System Info (opcional).',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: isDark
+                                ? Colors.amber.shade100
+                                : Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonalIcon(
+                        onPressed: _submitting
+                            ? null
+                            : _openMesaAyudaClosureStandalone,
+                        icon: const Icon(Icons.edit_note_rounded, size: 15),
+                        label: const Text(
+                          'Completar cierre técnico',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (_pendingMesaAyudaClosure != null &&
+                  isClosedOrDoneState(_estadoCtrl.text)) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer.withValues(
+                      alpha: isDark ? 0.25 : 0.45,
+                    ),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.check_circle_outline_rounded,
+                        size: 16,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Detalle técnico listo para anexarse en System Info al aplicar el estado.',
+                          style: TextStyle(fontSize: 11.8, color: cs.onSurface),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _submitting
+                            ? null
+                            : () => setState(
+                                () => _pendingMesaAyudaClosure = null,
+                              ),
+                        child: const Text(
+                          'Quitar',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               _buildCollapsibleSection(
                 context,
                 sectionId: 'contenido',
@@ -2335,44 +2867,101 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    DevOpsMarkdownEditor(
-                      key: ValueKey('wi-desc-${s.id}'),
-                      title: 'Descripción',
-                      referenceName: 'System.Description',
-                      icon: Icons.notes_rounded,
-                      controller: _descripcionCtrl,
-                      hintText:
-                          'Escribe la descripción en Markdown (soporta encabezados, listas, código, enlaces e imágenes)...',
-                      isModified: _descripcionCtrl.text != _origDescripcion,
-                      showExpandToggle: true,
-                      isExpanded: false,
-                      onToggleExpand: () => setState(
-                        () => _maximizedDetailEditor = 'descripcion',
+                    if (showDescription) ...[
+                      DevOpsMarkdownEditor(
+                        key: ValueKey('wi-desc-${s.id}'),
+                        title: 'Descripción',
+                        referenceName: 'System.Description',
+                        icon: Icons.notes_rounded,
+                        controller: _descripcionCtrl,
+                        hintText:
+                            'Escribe la descripción en Markdown (soporta encabezados, listas, código, enlaces e imágenes)...',
+                        isModified: _descripcionCtrl.text != _origDescripcion,
+                        showExpandToggle: true,
+                        isExpanded: false,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'descripcion',
+                        ),
+                        onUploadImage: _uploadInlineImage,
+                        onChanged: () => setState(() {}),
                       ),
-                      onUploadImage: _uploadInlineImage,
-                      onChanged: () => setState(() {}),
-                    ),
-                    const SizedBox(height: 12),
-                    DevOpsMarkdownEditor(
-                      key: ValueKey('wi-ac-${s.id}-${acField.referenceName}'),
-                      title: acField.name.isNotEmpty
-                          ? acField.name
-                          : 'Criterios de Aceptación',
-                      referenceName: acField.referenceName,
-                      icon: Icons.fact_check_outlined,
-                      controller: _criteriosAceptacionCtrl,
-                      hintText:
-                          'Escribe los criterios de aceptación en Markdown...',
-                      isModified:
-                          _criteriosAceptacionCtrl.text !=
-                          _origCriteriosAceptacion,
-                      showExpandToggle: true,
-                      isExpanded: false,
-                      onToggleExpand: () =>
-                          setState(() => _maximizedDetailEditor = 'criterios'),
-                      onUploadImage: _uploadInlineImage,
-                      onChanged: () => setState(() {}),
-                    ),
+                    ],
+                    if (reproField != null) ...[
+                      if (showDescription) const SizedBox(height: 12),
+                      DevOpsMarkdownEditor(
+                        key: ValueKey(
+                          'wi-repro-${s.id}-${reproField.referenceName}',
+                        ),
+                        title: reproField.name.isNotEmpty
+                            ? reproField.name
+                            : 'Pasos para reproducir',
+                        referenceName: reproField.referenceName,
+                        icon: Icons.bug_report_outlined,
+                        controller: _reproStepsCtrl,
+                        hintText:
+                            'Describe los pasos para reproducir en Markdown...',
+                        isModified: _reproStepsCtrl.text != _origReproSteps,
+                        showExpandToggle: true,
+                        isExpanded: false,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'reproSteps',
+                        ),
+                        onUploadImage: _uploadInlineImage,
+                        onChanged: () => setState(() {}),
+                      ),
+                    ],
+                    if (sysInfoField != null) ...[
+                      if (showDescription || reproField != null)
+                        const SizedBox(height: 12),
+                      DevOpsMarkdownEditor(
+                        key: ValueKey(
+                          'wi-sysinfo-${s.id}-${sysInfoField.referenceName}',
+                        ),
+                        title: sysInfoField.name.isNotEmpty
+                            ? sysInfoField.name
+                            : 'System Info',
+                        referenceName: sysInfoField.referenceName,
+                        icon: Icons.memory_rounded,
+                        controller: _systemInfoCtrl,
+                        hintText:
+                            'Información técnica del sistema / detalle de cierre técnico en Markdown...',
+                        isModified: _systemInfoCtrl.text != _origSystemInfo,
+                        showExpandToggle: true,
+                        isExpanded: false,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'systemInfo',
+                        ),
+                        onUploadImage: _uploadInlineImage,
+                        onChanged: () => setState(() {}),
+                      ),
+                    ],
+                    if (showAc) ...[
+                      if (showDescription ||
+                          reproField != null ||
+                          sysInfoField != null)
+                        const SizedBox(height: 12),
+                      DevOpsMarkdownEditor(
+                        key: ValueKey('wi-ac-${s.id}-${acField.referenceName}'),
+                        title: acField.name.isNotEmpty
+                            ? acField.name
+                            : 'Criterios de Aceptación',
+                        referenceName: acField.referenceName,
+                        icon: Icons.fact_check_outlined,
+                        controller: _criteriosAceptacionCtrl,
+                        hintText:
+                            'Escribe los criterios de aceptación en Markdown...',
+                        isModified:
+                            _criteriosAceptacionCtrl.text !=
+                            _origCriteriosAceptacion,
+                        showExpandToggle: true,
+                        isExpanded: false,
+                        onToggleExpand: () => setState(
+                          () => _maximizedDetailEditor = 'criterios',
+                        ),
+                        onUploadImage: _uploadInlineImage,
+                        onChanged: () => setState(() {}),
+                      ),
+                    ],
                     if (resField != null) ...[
                       const SizedBox(height: 12),
                       _buildDynamicFieldEditor(
@@ -2590,6 +3179,45 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                           ),
                         );
                       }),
+                    if (emptyMetaFields.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Campos disponibles en ${_metadata?.workItemType ?? s.workItemType} (clic para agregar al JSON):',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: emptyMetaFields.take(18).map((field) {
+                          return Tooltip(
+                            message: field.referenceName,
+                            child: ActionChip(
+                              avatar: Icon(
+                                Icons.add_rounded,
+                                size: 14,
+                                color: cs.primary,
+                              ),
+                              label: Text(
+                                field.name.isNotEmpty
+                                    ? field.name
+                                    : field.referenceName,
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                              onPressed: () => _prefillFieldInExtraJson(field),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
                     const SizedBox(height: 4),
                     TextField(
                       controller: _camposAdicionalesCtrl,

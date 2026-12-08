@@ -77,7 +77,9 @@ class _TableTriggersViewState extends State<TableTriggersView>
         title: Row(
           children: [
             Icon(
-              nextEnable ? Icons.check_circle_outline : Icons.warning_amber_rounded,
+              nextEnable
+                  ? Icons.check_circle_outline
+                  : Icons.warning_amber_rounded,
               color: nextEnable ? Colors.green : Colors.amber.shade700,
               size: 22,
             ),
@@ -101,7 +103,9 @@ class _TableTriggersViewState extends State<TableTriggersView>
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF1E1E20) : const Color(0xFFF4F6F9),
+                color: isDark
+                    ? const Color(0xFF1E1E20)
+                    : const Color(0xFFF4F6F9),
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
                   color: isDark ? Colors.white12 : Colors.black12,
@@ -126,7 +130,10 @@ class _TableTriggersViewState extends State<TableTriggersView>
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: nextEnable ? Colors.green : Colors.redAccent,
+              backgroundColor: nextEnable
+                  ? Colors.green.shade700
+                  : Colors.red.shade700,
+              foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.of(dialogCtx).pop(true),
             child: Text(actionWord),
@@ -436,8 +443,9 @@ class _TableTriggersViewState extends State<TableTriggersView>
                                                 : Colors.red.withValues(
                                                     alpha: 0.12,
                                                   ),
-                                            borderRadius:
-                                                BorderRadius.circular(4),
+                                            borderRadius: BorderRadius.circular(
+                                              4,
+                                            ),
                                             border: Border.all(
                                               color: t.isEnabled
                                                   ? Colors.green.withValues(

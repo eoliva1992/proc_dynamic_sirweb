@@ -651,7 +651,11 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
               child: const Text('Cancelar'),
             ),
             TextButton(
-              style: TextButton.styleFrom(foregroundColor: Colors.red.shade700),
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(ctx).brightness == Brightness.dark
+                    ? Colors.red.shade300
+                    : Colors.red.shade700,
+              ),
               onPressed: () => Navigator.of(ctx).pop('discard'),
               child: const Text('Descartar y cerrar'),
             ),
@@ -706,7 +710,11 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
               child: const Text('Cancelar'),
             ),
             TextButton(
-              style: TextButton.styleFrom(foregroundColor: Colors.red.shade700),
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(ctx).brightness == Brightness.dark
+                    ? Colors.red.shade300
+                    : Colors.red.shade700,
+              ),
               onPressed: () => Navigator.of(ctx).pop('discard'),
               child: const Text('Descartar y cerrar'),
             ),
@@ -1396,6 +1404,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
               backgroundColor: newStatus
                   ? Colors.green.shade700
                   : Colors.red.shade700,
+              foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.of(ctx).pop(true),
             child: Text(newStatus ? 'Activar' : 'Desactivar'),

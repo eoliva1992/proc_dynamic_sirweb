@@ -22,18 +22,37 @@ typedef DiffHunk = ({int origStart, int origEnd, int modStart, int modEnd});
 
 enum DiffEditSide { none, source, target }
 
+/// Normaliza saltos de línea (`\r\n` y `\r` → `\n`) para evitar falsos
+/// positivos al comparar texto proveniente de distintos ambientes/archivos.
+String normalizeDiffEol(String text) =>
+    text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+
 /// Calcula hunks de diferencias a nivel de línea usando Unicode encoding.
-List<DiffHunk> computeHunks(String orig, String mod) {
-  if (orig == mod) return [];
-  final oL = orig.split('\n');
-  final mL = mod.split('\n');
+///
+/// Normaliza saltos de línea (`\r\n`/`\r` → `\n`) y, cuando
+/// [ignoreTrailingWhitespace] es `true` (por defecto), ignora espacios o
+/// tabuladores invisibles al final de cada línea para evitar falsos positivos
+/// entre ambientes Oracle (`ALL_SOURCE` / `CLOB`).
+List<DiffHunk> computeHunks(
+  String orig,
+  String mod, {
+  bool ignoreTrailingWhitespace = true,
+}) {
+  final cleanOrig = normalizeDiffEol(orig);
+  final cleanMod = normalizeDiffEol(mod);
+  if (cleanOrig == cleanMod) return [];
+  final oL = cleanOrig.split('\n');
+  final mL = cleanMod.split('\n');
+  String keyFor(String line) =>
+      ignoreTrailingWhitespace ? line.trimRight() : line;
   final idx = <String, int>{};
-  int code(String s) => idx.putIfAbsent(s, () {
+  int code(String s) => idx.putIfAbsent(keyFor(s), () {
     final n = idx.length + 1;
     return n < 0xD800 ? n : n + 0x800;
   });
   final enc1 = String.fromCharCodes(oL.map(code));
   final enc2 = String.fromCharCodes(mL.map(code));
+  if (enc1 == enc2) return [];
   final ds = dmp.diff(enc1, enc2, checklines: false, timeout: 0);
   final hunks = <DiffHunk>[];
   var o = 0, m = 0;
@@ -566,9 +585,11 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
   }
 
   void _fullRebuild() {
-    _oLines = widget.origText.split('\n');
-    _mLines = widget.modText.split('\n');
-    _hunks = computeHunks(widget.origText, widget.modText);
+    final cleanOrig = normalizeDiffEol(widget.origText);
+    final cleanMod = normalizeDiffEol(widget.modText);
+    _oLines = cleanOrig.split('\n');
+    _mLines = cleanMod.split('\n');
+    _hunks = computeHunks(cleanOrig, cleanMod);
     _rowsRebuild();
   }
 
@@ -1019,8 +1040,8 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
         style: base,
       );
     }
-    final left = showLeft ? text : other;
-    final right = showLeft ? other : text;
+    final left = showLeft ? text.trimRight() : other.trimRight();
+    final right = showLeft ? other.trimRight() : text.trimRight();
     final ds = dmp.diff(left, right, timeout: 0.5);
     final spans = <InlineSpan>[];
     for (final d in ds) {

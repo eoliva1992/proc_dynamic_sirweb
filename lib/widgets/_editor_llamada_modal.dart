@@ -3976,19 +3976,14 @@ void _mostrarSelectorFechaModal({
                         ),
                         // Calendario interactivo
                         Theme(
-                          data: (isDark ? ThemeData.dark() : ThemeData.light())
-                              .copyWith(
-                                colorScheme:
-                                    (isDark
-                                            ? const ColorScheme.dark()
-                                            : const ColorScheme.light())
-                                        .copyWith(
-                                          primary: _kLlamadaAccent,
-                                          onPrimary: Colors.white,
-                                          surface: bg,
-                                          onSurface: textCol,
-                                        ),
-                              ),
+                          data: Theme.of(context).copyWith(
+                            colorScheme: Theme.of(context).colorScheme.copyWith(
+                              primary: _kLlamadaAccent,
+                              onPrimary: Colors.white,
+                              surface: bg,
+                              onSurface: textCol,
+                            ),
+                          ),
                           child: SizedBox(
                             height: 280,
                             child: CalendarDatePicker(
@@ -4115,6 +4110,7 @@ void _mostrarSelectorFechaModal({
                               FilledButton(
                                 style: FilledButton.styleFrom(
                                   backgroundColor: _kLlamadaAccent,
+                                  foregroundColor: Colors.white,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 14,
                                     vertical: 7,

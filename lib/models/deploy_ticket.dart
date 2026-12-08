@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'reverse_sql_config.dart';
+
 /// Representa un script SQL o archivo de ingeniería inversa (RSQL) con su
 /// identificador, nombre, contenido y fecha de creación en la base de datos del servidor.
 class DeployTicketScript {
@@ -79,10 +81,16 @@ class DeployTicketOrderItem {
   final String nombre;
   final int nuOrden;
 
+  /// Parte 1-based cuando un archivo RSQL (`.yaml`) tiene `split_file: true`
+  /// y genera múltiples archivos SQL independientes (`P1`, `P2`, `P3`...).
+  /// Es `null` para artefactos no divididos.
+  final int? splitPart;
+
   const DeployTicketOrderItem({
     required this.categoria,
     required this.nombre,
     required this.nuOrden,
+    this.splitPart,
   });
 
   /// Normaliza el nombre por categoría para empatar artefactos registrados en `index.txt`
@@ -104,23 +112,38 @@ class DeployTicketOrderItem {
     return clean;
   }
 
-  String get identityKey =>
+  /// Clave base del artefacto sin distinguir parte split (ej. `RSQL::datos`).
+  String get baseIdentityKey =>
       '${categoria.trim().toUpperCase()}::${normalizeNameForIdentity(categoria, nombre)}';
+
+  String get identityKey =>
+      splitPart != null ? '$baseIdentityKey#P$splitPart' : baseIdentityKey;
 
   DeployTicketOrderItem copyWith({
     String? categoria,
     String? nombre,
     int? nuOrden,
+    int? splitPart,
+    bool clearSplitPart = false,
   }) {
     return DeployTicketOrderItem(
       categoria: categoria ?? this.categoria,
       nombre: nombre ?? this.nombre,
       nuOrden: nuOrden ?? this.nuOrden,
+      splitPart: clearSplitPart ? null : (splitPart ?? this.splitPart),
     );
   }
 
   factory DeployTicketOrderItem.fromJson(dynamic json) {
     if (json is Map<String, dynamic>) {
+      final rawSplit = json['splitPart'] ?? json['split_part'];
+      int? parsedSplit;
+      if (rawSplit is int && rawSplit > 0) {
+        parsedSplit = rawSplit;
+      } else if (rawSplit != null) {
+        final v = int.tryParse(rawSplit.toString().trim());
+        if (v != null && v > 0) parsedSplit = v;
+      }
       return DeployTicketOrderItem(
         categoria: (json['categoria'] ?? '').toString().trim().toUpperCase(),
         nombre: (json['nombre'] ?? '').toString().trim(),
@@ -130,6 +153,7 @@ class DeployTicketOrderItem {
                     (json['nuOrden'] ?? json['nu_orden'] ?? '0').toString(),
                   ) ??
                   0,
+        splitPart: parsedSplit,
       );
     }
     if (json is Map) {
@@ -142,6 +166,7 @@ class DeployTicketOrderItem {
     'categoria': categoria,
     'nombre': nombre,
     'nuOrden': nuOrden,
+    if (splitPart != null) 'splitPart': splitPart,
   };
 }
 
@@ -465,6 +490,11 @@ class DeployTicket {
   /// ejecución (`nuOrden` 1-based). Si [ordenEjecucion] contiene un orden previo,
   /// lo respeta para los elementos existentes y anexa al final cualquier artefacto
   /// nuevo que aún no estuviera en [ordenEjecucion].
+  ///
+  /// Para archivos RSQL (`.yaml`) divididos con `split_file: true`, cada grupo
+  /// generado se representa como un ítem independiente (`splitPart`: 1, 2, 3...)
+  /// para que pueda ordenarse por separado. Mantiene retrocompatibilidad con
+  /// órdenes guardados previamente sin `splitPart`.
   List<DeployTicketOrderItem> resolvedExecutionOrder() {
     final defaults = defaultExecutionOrder();
     if (ordenEjecucion.isEmpty) return defaults;
@@ -484,6 +514,34 @@ class DeployTicket {
       if (bucket != null && bucket.isNotEmpty) {
         final match = bucket.removeAt(0);
         resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+        continue;
+      }
+
+      final savedCat = saved.categoria.trim().toUpperCase();
+      if (savedCat == 'RSQL') {
+        if (saved.splitPart == null) {
+          // Retrocompatibilidad: orden antiguo tenía `RSQL|datos.yaml` sin splitPart,
+          // pero ahora el YAML genera múltiples partes -> expandir en esta posición.
+          final baseKey = saved.baseIdentityKey;
+          for (final item in defaults) {
+            if (item.baseIdentityKey != baseKey || item.splitPart == null) {
+              continue;
+            }
+            final partBucket = bucketsByKey[item.identityKey];
+            if (partBucket != null && partBucket.isNotEmpty) {
+              final match = partBucket.removeAt(0);
+              resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+            }
+          }
+        } else {
+          // Retrocompatibilidad inversa: orden guardado tenía `RSQL|datos.yaml#P1`,
+          // pero el usuario quitó `split_file` y ahora es un único archivo.
+          final baseBucket = bucketsByKey[saved.baseIdentityKey];
+          if (baseBucket != null && baseBucket.isNotEmpty) {
+            final match = baseBucket.removeAt(0);
+            resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+          }
+        }
       }
     }
 
@@ -500,6 +558,10 @@ class DeployTicket {
 
   /// Orden por defecto basado en la secuencia estándar por categoría:
   /// RN -> SQL -> RSQL -> OBJ -> TRG -> FUN -> PROC -> PCK -> BLK.
+  ///
+  /// Si un script RSQL (`.yaml`) tiene `split_file: true` y produce múltiples
+  /// grupos de archivos (`fileGroups.length > 1`), agrega un ítem separado por
+  /// cada parte (`splitPart`: 1, 2, 3...).
   List<DeployTicketOrderItem> defaultExecutionOrder() {
     final items = <DeployTicketOrderItem>[];
 
@@ -521,6 +583,33 @@ class DeployTicket {
       for (final s in list) {
         final name = s.nombre.trim();
         if (name.isEmpty) continue;
+        if (cat == 'RSQL') {
+          var groupCount = 1;
+          if (s.contenido.trim().isNotEmpty) {
+            try {
+              final config = ReverseSqlConfig.parseYaml(s.contenido);
+              final groups = config.fileGroups;
+              if (groups.length > 1) {
+                groupCount = groups.length;
+              }
+            } catch (_) {
+              groupCount = 1;
+            }
+          }
+          if (groupCount > 1) {
+            for (var part = 1; part <= groupCount; part++) {
+              items.add(
+                DeployTicketOrderItem(
+                  categoria: cat,
+                  nombre: name,
+                  nuOrden: items.length + 1,
+                  splitPart: part,
+                ),
+              );
+            }
+            continue;
+          }
+        }
         items.add(
           DeployTicketOrderItem(
             categoria: cat,
@@ -635,13 +724,28 @@ class DeployTicket {
             final sep = entry.indexOf('|');
             if (sep <= 0) continue;
             final cat = entry.substring(0, sep).trim().toUpperCase();
-            final name = entry.substring(sep + 1).trim();
+            var name = entry.substring(sep + 1).trim();
+            int? splitPart;
+            if (cat == 'RSQL') {
+              final partMatch = RegExp(
+                r'#P(\d+)$',
+                caseSensitive: false,
+              ).firstMatch(name);
+              if (partMatch != null) {
+                final parsedPart = int.tryParse(partMatch.group(1)!);
+                if (parsedPart != null && parsedPart > 0) {
+                  splitPart = parsedPart;
+                  name = name.substring(0, partMatch.start).trim();
+                }
+              }
+            }
             if (cat.isNotEmpty && name.isNotEmpty) {
               ordenEjecucion.add(
                 DeployTicketOrderItem(
                   categoria: cat,
                   nombre: name,
                   nuOrden: ordenEjecucion.length + 1,
+                  splitPart: splitPart,
                 ),
               );
             }
@@ -788,7 +892,10 @@ class DeployTicket {
           final cleanName = (cat == 'SQL' || cat == 'BLK')
               ? cleanIndexScriptName(item.nombre.trim())
               : item.nombre.trim();
-          return '$cat|$cleanName';
+          final splitSuffix = (cat == 'RSQL' && item.splitPart != null)
+              ? '#P${item.splitPart}'
+              : '';
+          return '$cat|$cleanName$splitSuffix';
         }
 
         sb.writeln('ORDEN:${resolvedOrder.map(formatOrderItem).join(',')}');

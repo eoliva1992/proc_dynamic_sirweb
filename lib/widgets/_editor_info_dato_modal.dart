@@ -2684,6 +2684,7 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                   ),
                   style: FilledButton.styleFrom(
                     backgroundColor: accent,
+                    foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                   ),
                 ),
@@ -3421,10 +3422,7 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
               },
               child: const Text('Deseleccionar todas'),
             ),
-            FilledButton(
-              onPressed: () => close(),
-              child: const Text('Listo'),
-            ),
+            FilledButton(onPressed: () => close(), child: const Text('Listo')),
           ],
         ),
       ),
@@ -3955,6 +3953,7 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                   ),
                   style: FilledButton.styleFrom(
                     backgroundColor: accent,
+                    foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                   ),
                 ),

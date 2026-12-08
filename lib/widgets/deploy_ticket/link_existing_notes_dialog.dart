@@ -338,6 +338,7 @@ class _LinkExistingNotesDialogState extends State<LinkExistingNotesDialog> {
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Colors.orange.shade800,
+              foregroundColor: Colors.white,
             ),
             onPressed: () => close(true),
             child: const Text('Reasignar y Vincular'),

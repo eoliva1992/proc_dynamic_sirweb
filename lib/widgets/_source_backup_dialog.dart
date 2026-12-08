@@ -197,7 +197,10 @@ extension _ObjectSourceBackup on _ObjectSourcePageState {
                     : null,
                 icon: const Icon(Icons.save_outlined, size: 16),
                 label: const Text('Guardar .sql'),
-                style: FilledButton.styleFrom(backgroundColor: typeColor),
+                style: FilledButton.styleFrom(
+                  backgroundColor: typeColor,
+                  foregroundColor: AppPalette.contrastOn(typeColor),
+                ),
               ),
             ],
           );

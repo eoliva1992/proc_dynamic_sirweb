@@ -408,5 +408,168 @@ dbconfig:
         expect(mixed.fileGroups[3].map((t) => t.name).toList(), ['TABLA_C']);
       },
     );
+
+    test(
+      'defaultExecutionOrder y resolvedExecutionOrder expanden RSQL con split_file en items independientes reordenables',
+      () {
+        const yamlConSplit = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_UNO
+    - dml: insert
+      name: TABLA_DOS
+      split_file: true
+    - dml: update
+      name: TABLA_TRES
+      split_file: true
+''';
+
+        const ticket = DeployTicket(
+          version: 1,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Matriz',
+          numeroSolicitud: '1700',
+          sql: [DeployTicketScript(nombre: '01_script.sql')],
+          reverseSql: [
+            DeployTicketScript(nombre: 'datos.yaml', contenido: yamlConSplit),
+          ],
+          procedimientos: ['PR_FIN'],
+        );
+
+        final defaults = ticket.defaultExecutionOrder();
+        expect(defaults.length, 5);
+        expect(defaults.map((e) => e.identityKey).toList(), [
+          'SQL::01_script',
+          'RSQL::datos#P1',
+          'RSQL::datos#P2',
+          'RSQL::datos#P3',
+          'PROC::pr_fin',
+        ]);
+        expect(defaults.map((e) => e.splitPart).toList(), [
+          null,
+          1,
+          2,
+          3,
+          null,
+        ]);
+
+        // Reordenar P2 antes del SQL y PR_FIN entre P1 y P3
+        final customOrder = [
+          const DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 1,
+            splitPart: 2,
+          ),
+          const DeployTicketOrderItem(
+            categoria: 'SQL',
+            nombre: '01_script.sql',
+            nuOrden: 2,
+          ),
+          const DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 3,
+            splitPart: 1,
+          ),
+          const DeployTicketOrderItem(
+            categoria: 'PROC',
+            nombre: 'PR_FIN',
+            nuOrden: 4,
+          ),
+          const DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 5,
+            splitPart: 3,
+          ),
+        ];
+
+        final orderedTicket = ticket.copyWith(ordenEjecucion: customOrder);
+        final resolved = orderedTicket.resolvedExecutionOrder();
+        expect(resolved.map((e) => e.identityKey).toList(), [
+          'RSQL::datos#P2',
+          'SQL::01_script',
+          'RSQL::datos#P1',
+          'PROC::pr_fin',
+          'RSQL::datos#P3',
+        ]);
+
+        // Roundtrip JSON preserva splitPart
+        final jsonMap = orderedTicket.toJsonForUpdate();
+        final fromJson = DeployTicket.fromJson({
+          ...jsonMap,
+          'reverseSql': [
+            {'nombre': 'datos.yaml', 'contenido': yamlConSplit},
+          ],
+          'sql': [
+            {'nombre': '01_script.sql', 'contenido': ''},
+          ],
+        });
+        expect(
+          fromJson.resolvedExecutionOrder().map((e) => e.identityKey).toList(),
+          [
+            'RSQL::datos#P2',
+            'SQL::01_script',
+            'RSQL::datos#P1',
+            'PROC::pr_fin',
+            'RSQL::datos#P3',
+          ],
+        );
+
+        // Roundtrip index.txt serializa #P1/#P2/#P3 y lo vuelve a parsear
+        final indexTxt = orderedTicket.toIndexTxt();
+        expect(
+          indexTxt,
+          contains(
+            'ORDEN:RSQL|datos.yaml#P2,SQL|01_script,RSQL|datos.yaml#P1,PROC|PR_FIN,RSQL|datos.yaml#P3',
+          ),
+        );
+        final parsed = DeployTicket.parseIndexTxt(indexTxt);
+        expect(parsed.ordenEjecucion.map((e) => e.splitPart).toList(), [
+          2,
+          null,
+          1,
+          null,
+          3,
+        ]);
+        expect(parsed.ordenEjecucion.first.nombre, 'datos.yaml');
+
+        // Retrocompatibilidad: orden antiguo sin splitPart se expande en esa posición
+        final legacyTicket = ticket.copyWith(
+          ordenEjecucion: const [
+            DeployTicketOrderItem(
+              categoria: 'PROC',
+              nombre: 'PR_FIN',
+              nuOrden: 1,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'RSQL',
+              nombre: 'datos.yaml',
+              nuOrden: 2,
+            ),
+            DeployTicketOrderItem(
+              categoria: 'SQL',
+              nombre: '01_script.sql',
+              nuOrden: 3,
+            ),
+          ],
+        );
+        expect(
+          legacyTicket
+              .resolvedExecutionOrder()
+              .map((e) => e.identityKey)
+              .toList(),
+          [
+            'PROC::pr_fin',
+            'RSQL::datos#P1',
+            'RSQL::datos#P2',
+            'RSQL::datos#P3',
+            'SQL::01_script',
+          ],
+        );
+      },
+    );
   });
 }

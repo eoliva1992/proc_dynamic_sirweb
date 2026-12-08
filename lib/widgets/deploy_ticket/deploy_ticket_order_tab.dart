@@ -143,21 +143,21 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
     ];
   }
 
-  static DeployTicketScript? _takeRsqlScript(
-    List<DeployTicketScript> pool,
+  static DeployTicketScript? _findRsqlScript(
+    List<DeployTicketScript> scripts,
     String nombre,
   ) {
     final targetNorm = DeployTicketOrderItem.normalizeNameForIdentity(
       'RSQL',
       nombre,
     );
-    final idx = pool.indexWhere(
-      (s) =>
-          DeployTicketOrderItem.normalizeNameForIdentity('RSQL', s.nombre) ==
-          targetNorm,
-    );
-    if (idx == -1) return null;
-    return pool.removeAt(idx);
+    for (final s in scripts) {
+      if (DeployTicketOrderItem.normalizeNameForIdentity('RSQL', s.nombre) ==
+          targetNorm) {
+        return s;
+      }
+    }
+    return null;
   }
 
   static ReverseSqlConfig _parseRsqlConfig(String yamlContent) {
@@ -171,86 +171,94 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
 
   List<
     ({
-      int startOrder,
-      int endOrder,
-      int splitCount,
-      int fileCount,
-      List<List<ReverseSqlTableConfig>> groups,
+      int nuOrden,
+      int? splitPart,
+      int totalParts,
+      bool isSplitTable,
+      List<ReverseSqlTableConfig> groupTables,
     })
   >
   _computeRowMetas() {
-    final rsqlPool = List<DeployTicketScript>.from(
-      widget.ticket?.reverseSql ?? const [],
-    );
+    final rsqlScripts =
+        widget.ticket?.reverseSql ?? const <DeployTicketScript>[];
+    final configCache = <String, ReverseSqlConfig>{};
+
+    ReverseSqlConfig getConfigFor(String nombre) {
+      final norm = DeployTicketOrderItem.normalizeNameForIdentity(
+        'RSQL',
+        nombre,
+      );
+      return configCache.putIfAbsent(norm, () {
+        final script = _findRsqlScript(rsqlScripts, nombre);
+        return _parseRsqlConfig(script?.contenido ?? '');
+      });
+    }
+
     final metas =
         <
           ({
-            int startOrder,
-            int endOrder,
-            int splitCount,
-            int fileCount,
-            List<List<ReverseSqlTableConfig>> groups,
+            int nuOrden,
+            int? splitPart,
+            int totalParts,
+            bool isSplitTable,
+            List<ReverseSqlTableConfig> groupTables,
           })
         >[];
-    var nextOrder = 1;
-    for (final item in widget.items) {
+
+    for (var i = 0; i < widget.items.length; i++) {
+      final item = widget.items[i];
       final cat = item.categoria.trim().toUpperCase();
-      if (cat == 'RSQL') {
-        final script = _takeRsqlScript(rsqlPool, item.nombre);
-        final config = _parseRsqlConfig(script?.contenido ?? '');
+      if (cat == 'RSQL' && item.splitPart != null) {
+        final config = getConfigFor(item.nombre);
         final groups = config.fileGroups;
-        final fileCount = config.generatedFileCount;
-        final splitCount = config.splitFileCount;
-        final startOrder = nextOrder;
-        final endOrder = nextOrder + fileCount - 1;
-        nextOrder += fileCount;
+        final partIdx = item.splitPart! - 1;
+        final groupTables = (partIdx >= 0 && partIdx < groups.length)
+            ? groups[partIdx]
+            : const <ReverseSqlTableConfig>[];
+        final isSplitTable =
+            groupTables.length == 1 && groupTables.first.splitFile == true;
         metas.add((
-          startOrder: startOrder,
-          endOrder: endOrder,
-          splitCount: splitCount,
-          fileCount: fileCount,
-          groups: groups,
+          nuOrden: i + 1,
+          splitPart: item.splitPart,
+          totalParts: groups.isEmpty ? 1 : groups.length,
+          isSplitTable: isSplitTable,
+          groupTables: groupTables,
         ));
       } else {
         metas.add((
-          startOrder: nextOrder,
-          endOrder: nextOrder,
-          splitCount: 0,
-          fileCount: 1,
-          groups: const [],
+          nuOrden: i + 1,
+          splitPart: null,
+          totalParts: 1,
+          isSplitTable: false,
+          groupTables: const [],
         ));
-        nextOrder += 1;
       }
     }
     return metas;
   }
 
-  String _rsqlSplitTooltip(
+  String _rsqlTooltip(
     ({
-      int startOrder,
-      int endOrder,
-      int splitCount,
-      int fileCount,
-      List<List<ReverseSqlTableConfig>> groups,
+      int nuOrden,
+      int? splitPart,
+      int totalParts,
+      bool isSplitTable,
+      List<ReverseSqlTableConfig> groupTables,
     })
     meta,
   ) {
-    if (meta.groups.isEmpty) {
-      return 'Este .yaml genera 1 archivo SQL.';
+    if (meta.splitPart == null) {
+      return 'Este .yaml genera 1 archivo SQL. El orden interno de sus tablas se edita en Scripts & Datos.';
     }
-    final lines = <String>[
-      'Contiene ${meta.splitCount} tabla(s) con split_file: true -> genera ${meta.fileCount} archivos SQL independientes:',
-    ];
-    for (var i = 0; i < meta.groups.length; i++) {
-      final group = meta.groups[i];
-      final partLabel = i == 0 ? 'P1' : 'P${i + 1}';
-      final nuOrden = meta.startOrder + i;
-      final isSplit = group.length == 1 && group.first.splitFile == true;
-      final tag = isSplit ? ' [split_file]' : ' [lote]';
-      final tablesDesc = group.map((t) => t.name.toUpperCase()).join(', ');
-      lines.add('• #$nuOrden ($partLabel$tag): $tablesDesc');
-    }
-    return lines.join('\n');
+    final partLabel = 'P${meta.splitPart}';
+    final kind = meta.isSplitTable ? 'split_file' : 'lote';
+    final tablesDesc = meta.groupTables.isEmpty
+        ? '(sin tablas detectadas)'
+        : meta.groupTables.map((t) => t.name.toUpperCase()).join(', ');
+    return 'Archivo independiente $partLabel de ${meta.totalParts} [$kind]\n'
+        'NU_ORDEN: #${meta.nuOrden}\n'
+        'Tablas: $tablesDesc\n'
+        'Puedes arrastrar esta parte de forma independiente respecto a otros scripts.';
   }
 
   List<({int nuOrden, String categoria, String fileName})> _previewEntries() {
@@ -265,7 +273,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
               : 'usuario');
     final version = t.version;
     var posicion = 1;
-    final rsqlPool = List<DeployTicketScript>.from(t.reverseSql);
+    final rsqlScripts = t.reverseSql;
 
     final entries = <({int nuOrden, String categoria, String fileName})>[];
     for (var i = 0; i < widget.items.length; i++) {
@@ -292,32 +300,44 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
           ));
           break;
         case 'RSQL':
-          final script = _takeRsqlScript(rsqlPool, name);
-          final config = _parseRsqlConfig(script?.contenido ?? '');
-          final groups = config.fileGroups;
           final base = DeployTicketExporterService.cleanReverseSqlBaseName(
             name,
           );
-          if (groups.isEmpty) {
+          if (item.splitPart != null) {
             final posStr = posicion.toString().padLeft(2, '0');
             posicion++;
+            final suffix = item.splitPart == 1 ? '' : 'P${item.splitPart}';
             entries.add((
               nuOrden: entries.length + 1,
               categoria: cat,
               fileName:
-                  '$posStr-$rawUser-${base}Reverse$fechaDdmmyyyy-$fechaYmd-V$version.sql',
+                  '$posStr-$rawUser-${base}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V$version.sql',
             ));
           } else {
-            for (var groupIdx = 0; groupIdx < groups.length; groupIdx++) {
+            final script = _findRsqlScript(rsqlScripts, name);
+            final config = _parseRsqlConfig(script?.contenido ?? '');
+            final groups = config.fileGroups;
+            if (groups.length <= 1) {
               final posStr = posicion.toString().padLeft(2, '0');
               posicion++;
-              final suffix = groupIdx == 0 ? '' : 'P${groupIdx + 1}';
               entries.add((
                 nuOrden: entries.length + 1,
                 categoria: cat,
                 fileName:
-                    '$posStr-$rawUser-${base}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V$version.sql',
+                    '$posStr-$rawUser-${base}Reverse$fechaDdmmyyyy-$fechaYmd-V$version.sql',
               ));
+            } else {
+              for (var groupIdx = 0; groupIdx < groups.length; groupIdx++) {
+                final posStr = posicion.toString().padLeft(2, '0');
+                posicion++;
+                final suffix = groupIdx == 0 ? '' : 'P${groupIdx + 1}';
+                entries.add((
+                  nuOrden: entries.length + 1,
+                  categoria: cat,
+                  fileName:
+                      '$posStr-$rawUser-${base}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V$version.sql',
+                ));
+              }
             }
           }
           break;
@@ -463,7 +483,10 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                   '',
                 )
               : item.nombre.trim();
-          return '$cat|$name';
+          final splitSuffix = (cat == 'RSQL' && item.splitPart != null)
+              ? '#P${item.splitPart}'
+              : '';
+          return '$cat|$name$splitSuffix';
         })
         .join(',');
     return 'ORDEN:$formatted';
@@ -478,7 +501,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
         ? Colors.white.withValues(alpha: 0.08)
         : Colors.black.withValues(alpha: 0.08);
     final rowMetas = _computeRowMetas();
-    final totalSqlFiles = rowMetas.isEmpty ? 0 : rowMetas.last.endOrder;
+    final hasAnySplit = rowMetas.any((m) => m.splitPart != null);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -536,8 +559,8 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                 label: Text(
                   _showPreview
                       ? 'Ocultar vista previa'
-                      : (totalSqlFiles > widget.items.length
-                            ? 'Vista previa ($totalSqlFiles SQL)'
+                      : (hasAnySplit
+                            ? 'Vista previa (${widget.items.length} SQL)'
                             : 'Vista previa'),
                   style: const TextStyle(fontSize: 11.5),
                 ),
@@ -655,17 +678,17 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                     final catUpper = item.categoria.trim().toUpperCase();
                     final catColor = _colorForCategory(catUpper);
                     final isRsql = catUpper == 'RSQL';
-                    final hasSplit =
-                        isRsql && (meta.splitCount > 0 || meta.fileCount > 1);
-                    final orderLabel = meta.endOrder > meta.startOrder
-                        ? '#${meta.startOrder}–#${meta.endOrder}'
-                        : '#${meta.startOrder}';
+                    final isSplitPart = isRsql && meta.splitPart != null;
+                    final orderLabel = '#${meta.nuOrden}';
                     final displayName =
                         isRsql &&
                             !item.nombre.toLowerCase().endsWith('.yaml') &&
                             !item.nombre.toLowerCase().endsWith('.yml')
                         ? '${item.nombre}.yaml'
                         : item.nombre;
+                    final tablesSummary = meta.groupTables
+                        .map((t) => t.name.toUpperCase())
+                        .join(', ');
 
                     return Padding(
                       key: ValueKey(stableKeys[index]),
@@ -678,7 +701,14 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                         decoration: BoxDecoration(
                           color: cardBg,
                           borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: borderColor, width: 0.9),
+                          border: Border.all(
+                            color: isSplitPart
+                                ? Colors.amber.withValues(
+                                    alpha: isDark ? 0.35 : 0.45,
+                                  )
+                                : borderColor,
+                            width: 0.9,
+                          ),
                         ),
                         child: Row(
                           children: [
@@ -707,10 +737,9 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                         ),
                                         const SizedBox(width: 6),
                                         Tooltip(
-                                          message:
-                                              meta.endOrder > meta.startOrder
-                                              ? 'Genera ${meta.fileCount} archivos SQL independientes (NU_ORDEN ${meta.startOrder} al ${meta.endOrder})'
-                                              : 'NU_ORDEN ${meta.startOrder}',
+                                          message: isSplitPart
+                                              ? 'NU_ORDEN ${meta.nuOrden} (parte P${meta.splitPart} de ${meta.totalParts})'
+                                              : 'NU_ORDEN ${meta.nuOrden}',
                                           child: Container(
                                             constraints: const BoxConstraints(
                                               minWidth: 32,
@@ -727,7 +756,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                               borderRadius:
                                                   BorderRadius.circular(5),
                                               border: Border.all(
-                                                color: hasSplit
+                                                color: isSplitPart
                                                     ? Colors.amber.withValues(
                                                         alpha: 0.55,
                                                       )
@@ -743,7 +772,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                               style: TextStyle(
                                                 fontSize: 11,
                                                 fontWeight: FontWeight.w700,
-                                                color: hasSplit
+                                                color: isSplitPart
                                                     ? (isDark
                                                           ? Colors
                                                                 .amberAccent
@@ -808,9 +837,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                               if (isRsql) ...[
                                                 const SizedBox(width: 8),
                                                 Tooltip(
-                                                  message: _rsqlSplitTooltip(
-                                                    meta,
-                                                  ),
+                                                  message: _rsqlTooltip(meta),
                                                   child: Container(
                                                     padding:
                                                         const EdgeInsets.symmetric(
@@ -819,7 +846,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                         ),
                                                     decoration: BoxDecoration(
                                                       color:
-                                                          (hasSplit
+                                                          (isSplitPart
                                                                   ? Colors.amber
                                                                   : Colors.teal)
                                                               .withValues(
@@ -833,7 +860,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                           ),
                                                       border: Border.all(
                                                         color:
-                                                            (hasSplit
+                                                            (isSplitPart
                                                                     ? Colors
                                                                           .amber
                                                                     : Colors
@@ -848,7 +875,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                       mainAxisSize:
                                                           MainAxisSize.min,
                                                       children: [
-                                                        if (hasSplit) ...[
+                                                        if (isSplitPart) ...[
                                                           Icon(
                                                             Icons
                                                                 .call_split_rounded,
@@ -866,14 +893,14 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                           ),
                                                         ],
                                                         Text(
-                                                          hasSplit
-                                                              ? 'split_file: ${meta.splitCount} · ${meta.fileCount} archivos SQL'
+                                                          isSplitPart
+                                                              ? 'P${meta.splitPart} · ${meta.isSplitTable ? 'split_file' : 'lote'}'
                                                               : '.yaml cambia orden internamente',
                                                           style: TextStyle(
                                                             fontSize: 10,
                                                             fontWeight:
                                                                 FontWeight.w600,
-                                                            color: hasSplit
+                                                            color: isSplitPart
                                                                 ? (isDark
                                                                       ? Colors
                                                                             .amberAccent
@@ -894,6 +921,23 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                     ),
                                                   ),
                                                 ),
+                                                if (isSplitPart &&
+                                                    tablesSummary
+                                                        .isNotEmpty) ...[
+                                                  const SizedBox(width: 8),
+                                                  Flexible(
+                                                    child: Text(
+                                                      tablesSummary,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        color:
+                                                            cs.onSurfaceVariant,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
                                               ],
                                             ],
                                           ),

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/deploy_ticket.dart';
 import '../models/reverse_sql_config.dart';
 import '../models/sql_execution.dart';
+import '../utils/ambiente_diff_resolver.dart';
 import 'backup_service.dart';
 import 'deploy_script_config_service.dart';
 import 'excel_exporter_service.dart';
@@ -20,13 +21,86 @@ class ExportedDeployFile {
   final String
   categoria; // RN, PROC, FUN, TRG, OBJ, PCK, SQL, RSQL, BLK, EXCEL, SCRIPT_AUDITORIA
   final int byteSize;
+  final String? objectName;
+  final String? objectType;
+  final String? sourceAmbiente;
+  final String? targetAmbiente;
+  final String? diffSourceText;
 
   const ExportedDeployFile({
     required this.nombreArchivo,
     required this.rutaCompleta,
     required this.categoria,
     required this.byteSize,
+    this.objectName,
+    this.objectType,
+    this.sourceAmbiente,
+    this.targetAmbiente,
+    this.diffSourceText,
   });
+
+  /// Indica si este archivo representa un objeto de base de datos comparable
+  /// contra el ambiente destino del ticket (`RN`, `OBJ`, `TRG`, `FUN`, `PROC`, `PCK`).
+  bool get supportsTargetDiff {
+    const supported = {'RN', 'OBJ', 'TRG', 'FUN', 'PROC', 'PCK'};
+    return supported.contains(categoria.toUpperCase()) &&
+        (objectName?.trim().isNotEmpty ?? false) &&
+        (targetAmbiente?.trim().isNotEmpty ?? false);
+  }
+}
+
+/// Versión base obtenida desde el ambiente destino para comparar cambios estilo Git.
+class DeployFileDiffBaseline {
+  final String origText;
+  final String modText;
+  final String origLabel;
+  final String modLabel;
+  final bool isNewInTarget;
+  final String? effectiveTargetAmbiente;
+  final bool usedReplicaFallback;
+  final String? infoNote;
+
+  const DeployFileDiffBaseline({
+    required this.origText,
+    required this.modText,
+    required this.origLabel,
+    required this.modLabel,
+    this.isNewInTarget = false,
+    this.effectiveTargetAmbiente,
+    this.usedReplicaFallback = false,
+    this.infoNote,
+  });
+}
+
+/// Resultado de una exportación generada en un directorio temporal del sistema.
+///
+/// Incluye un método [cleanup] idempotente para eliminar la carpeta temporal y
+/// todos sus archivos una vez que han sido subidos o si el usuario cancela.
+class TempDeployExportResult {
+  final Directory tempDirectory;
+  final List<ExportedDeployFile> files;
+  bool _cleanedUp = false;
+
+  TempDeployExportResult({required this.tempDirectory, required this.files});
+
+  bool get isCleanedUp => _cleanedUp;
+
+  /// Elimina recursivamente el directorio temporal y su contenido.
+  /// Es seguro invocarlo múltiples veces.
+  Future<void> cleanup() async {
+    if (_cleanedUp) return;
+    _cleanedUp = true;
+    try {
+      if (await tempDirectory.exists()) {
+        await tempDirectory.delete(recursive: true);
+      }
+    } catch (e) {
+      debugPrint(
+        'DeployTicketExporterService: no se pudo eliminar temporal '
+        '${tempDirectory.path}: $e',
+      );
+    }
+  }
 }
 
 /// Progreso reportado durante la exportación de artefactos.
@@ -204,6 +278,191 @@ class DeployTicketExporterService {
     return text[0].toUpperCase() + text.substring(1).toLowerCase();
   }
 
+  /// Genera todos los artefactos del [ticket] dentro de un directorio temporal
+  /// único del sistema (`sirweb_pase_azdo_*`).
+  ///
+  /// El consumidor debe llamar a [TempDeployExportResult.cleanup] una vez que
+  /// los archivos ya no sean necesarios (por ejemplo, tras subirlos a Azure
+  /// DevOps o al cancelar la ventana). Si ocurre un error durante la
+  /// generación, el directorio temporal se elimina automáticamente antes de
+  /// relanzar la excepción.
+  Future<TempDeployExportResult> exportarTicketATemporal({
+    required DeployTicket ticket,
+    void Function(DeployExportProgress progress)? onProgress,
+  }) async {
+    final tempDir = await Directory.systemTemp.createTemp('sirweb_pase_azdo_');
+    try {
+      final files = await exportarTicket(
+        ticket: ticket,
+        targetDirectoryPath: tempDir.path,
+        onProgress: onProgress,
+      );
+      return TempDeployExportResult(tempDirectory: tempDir, files: files);
+    } catch (_) {
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Consulta bajo demanda la versión actual del objeto de BD en el ambiente
+  /// destino del pase (`file.targetAmbiente`) para mostrar un diff estilo Git
+  /// contra el código generado del pase.
+  ///
+  /// Cuando el ambiente destino apunta a Producción (`Prod`/`PROD`), consulta
+  /// automáticamente `Replica` (actualizada desde Producción dos veces al día)
+  /// para evitar restricciones de permisos de lectura sobre paquetes y objetos.
+  Future<DeployFileDiffBaseline> obtenerBaselineDestinoParaDiff(
+    ExportedDeployFile file,
+  ) async {
+    final targetAmbiente = (file.targetAmbiente ?? '').trim();
+    final sourceAmbiente = (file.sourceAmbiente ?? 'Origen').trim();
+    final objectName = (file.objectName ?? '').trim();
+    final cat = file.categoria.trim().toUpperCase();
+
+    if (targetAmbiente.isEmpty || objectName.isEmpty) {
+      throw Exception(
+        'Este archivo no tiene metadatos de objeto o ambiente destino para comparar.',
+      );
+    }
+
+    final usedReplica = AmbienteDiffResolver.isProdAmbiente(targetAmbiente);
+    final queryAmbiente = AmbienteDiffResolver.resolveReadAmbienteForDiff(
+      targetAmbiente,
+    );
+
+    String modText = file.diffSourceText ?? '';
+    if (modText.isEmpty) {
+      final diskFile = File(file.rutaCompleta);
+      if (await diskFile.exists()) {
+        modText = await diskFile.readAsString(encoding: utf8);
+      }
+    }
+
+    String origText = '';
+    bool isNewInTarget = false;
+
+    if (cat == 'RN') {
+      try {
+        final procDest = await sirwebService.obtenerProcedimiento(
+          objectName,
+          ambiente: queryAmbiente,
+        );
+        origText = procDest.deTexto;
+      } catch (e) {
+        if (_looksLikeObjectNotFound(e)) {
+          origText = '';
+          isNewInTarget = true;
+        } else {
+          rethrow;
+        }
+      }
+    } else if (cat == 'PCK') {
+      try {
+        final result = await schemaService.getObjectSource(
+          objectName,
+          'PACKAGE',
+          ambiente: queryAmbiente,
+        );
+        final spec = _sanitizarDdl(result.spec);
+        final rawBody = result.body?.trim();
+        final body = rawBody != null && rawBody.isNotEmpty
+            ? _sanitizarDdl(rawBody)
+            : '';
+        if (spec.isEmpty && body.isEmpty) {
+          isNewInTarget = true;
+        } else {
+          final buffer = StringBuffer();
+          if (spec.isNotEmpty) {
+            buffer.writeln(spec);
+            if (!spec.endsWith('/')) buffer.writeln('/');
+          }
+          if (body.isNotEmpty) {
+            buffer.writeln();
+            buffer.writeln(body);
+            if (!body.endsWith('/')) buffer.writeln('/');
+          }
+          origText = _sanitizarDdl(buffer.toString());
+        }
+      } catch (e) {
+        if (_looksLikeObjectNotFound(e)) {
+          origText = '';
+          isNewInTarget = true;
+        } else {
+          rethrow;
+        }
+      }
+    } else {
+      final objectType =
+          (file.objectType ??
+                  switch (cat) {
+                    'OBJ' => 'TYPE',
+                    'TRG' => 'TRIGGER',
+                    'FUN' => 'FUNCTION',
+                    'PROC' => 'PROCEDURE',
+                    _ => cat,
+                  })
+              .toUpperCase();
+      try {
+        final result = await schemaService.getObjectSource(
+          objectName,
+          objectType,
+          ambiente: queryAmbiente,
+        );
+        final spec = _sanitizarDdl(result.spec);
+        final rawBody = result.body?.trim();
+        final body = rawBody != null && rawBody.isNotEmpty
+            ? _sanitizarDdl(rawBody)
+            : '';
+        if (spec.isEmpty && body.isEmpty) {
+          isNewInTarget = true;
+        } else if (body.isNotEmpty) {
+          origText = _sanitizarDdl('$spec\n/\n\n$body\n/\n');
+        } else {
+          origText = _sanitizarDdl(spec.endsWith('/') ? spec : '$spec\n/\n');
+        }
+      } catch (e) {
+        if (_looksLikeObjectNotFound(e)) {
+          origText = '';
+          isNewInTarget = true;
+        } else {
+          rethrow;
+        }
+      }
+    }
+
+    return DeployFileDiffBaseline(
+      origText: origText,
+      modText: modText,
+      origLabel: AmbienteDiffResolver.formatDiffColumnLabel(targetAmbiente),
+      modLabel: '$sourceAmbiente (pase)',
+      isNewInTarget: isNewInTarget,
+      effectiveTargetAmbiente: queryAmbiente,
+      usedReplicaFallback: usedReplica,
+      infoNote: AmbienteDiffResolver.replicaFallbackInfoNote(targetAmbiente),
+    );
+  }
+
+  bool _looksLikeObjectNotFound(Object error) {
+    final msg = error
+        .toString()
+        .toLowerCase()
+        .replaceAll('ó', 'o')
+        .replaceAll('í', 'i')
+        .replaceAll('á', 'a')
+        .replaceAll('é', 'e')
+        .replaceAll('ú', 'u');
+    return msg.contains('no se encontro codigo fuente') ||
+        msg.contains('no se encontro el objeto') ||
+        msg.contains('no se encontro procedimiento') ||
+        msg.contains('no existe') ||
+        msg.contains('not found') ||
+        msg.contains('404');
+  }
+
   /// Ejecuta la exportación integral de artefactos de un ticket en la carpeta destino seleccionada.
   Future<List<ExportedDeployFile>> exportarTicket({
     required DeployTicket ticket,
@@ -298,6 +557,9 @@ class DeployTicketExporterService {
       required String fileName,
       required String content,
       required String categoria,
+      String? objectName,
+      String? objectType,
+      String? diffSourceText,
     }) async {
       final filePath = '${targetDir.path}${Platform.pathSeparator}$fileName';
       final file = File(filePath);
@@ -315,6 +577,11 @@ class DeployTicketExporterService {
           rutaCompleta: filePath,
           categoria: categoria,
           byteSize: bytes.toInt(),
+          objectName: objectName,
+          objectType: objectType,
+          sourceAmbiente: dbOrigen,
+          targetAmbiente: dbDestino,
+          diffSourceText: diffSourceText,
         ),
       );
 
@@ -338,6 +605,7 @@ class DeployTicketExporterService {
     final sqlPool = List<DeployTicketScript>.from(ticket.sql);
     final rsqlPool = List<DeployTicketScript>.from(ticket.reverseSql);
     final blkPool = List<DeployTicketScript>.from(ticket.bloqueLogico);
+    final rsqlConfigCache = <String, ReverseSqlConfig>{};
 
     DeployTicketScript? takeScript(
       List<DeployTicketScript> pool,
@@ -360,6 +628,34 @@ class DeployTicketExporterService {
       return pool.removeAt(idx);
     }
 
+    DeployTicketScript? findRsqlScript(String nombre) {
+      final targetNorm = DeployTicketOrderItem.normalizeNameForIdentity(
+        'RSQL',
+        nombre,
+      );
+      for (final s in ticket.reverseSql) {
+        if (DeployTicketOrderItem.normalizeNameForIdentity('RSQL', s.nombre) ==
+            targetNorm) {
+          return s;
+        }
+      }
+      return null;
+    }
+
+    ReverseSqlConfig getRsqlConfig(DeployTicketScript r) {
+      final norm = DeployTicketOrderItem.normalizeNameForIdentity(
+        'RSQL',
+        r.nombre,
+      );
+      return rsqlConfigCache.putIfAbsent(norm, () {
+        try {
+          return ReverseSqlConfig.parseYaml(r.contenido);
+        } catch (_) {
+          return const ReverseSqlConfig();
+        }
+      });
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Exportación en orden general unificado (RN, SQL, RSQL, OBJ, TRG, FUN, PROC, PCK, BLK)
     // ─────────────────────────────────────────────────────────────────────────
@@ -372,11 +668,13 @@ class DeployTicketExporterService {
         case 'RN':
           report('Consultando regla de negocio $itemName...');
           String scriptMerge;
+          String? rnSourceText;
           try {
             final proc = await sirwebService.obtenerProcedimiento(
               itemName,
               ambiente: dbOrigen,
             );
+            rnSourceText = proc.deTexto;
             scriptMerge = BackupService.buildDynamicScript(
               proc,
               dbOrigen,
@@ -397,6 +695,9 @@ class DeployTicketExporterService {
             fileName: fileName,
             content: scriptMerge,
             categoria: 'RN',
+            objectName: itemName,
+            objectType: 'RN',
+            diffSourceText: rnSourceText,
           );
           break;
 
@@ -418,22 +719,54 @@ class DeployTicketExporterService {
           break;
 
         case 'RSQL':
-          final r =
-              takeScript(rsqlPool, 'RSQL', itemName) ??
-              DeployTicketScript(nombre: itemName);
-          report('Extrayendo RSQL ${r.nombre} desde BD $dbOrigen...');
+          final r = orderItem.splitPart != null
+              ? (findRsqlScript(itemName) ??
+                    DeployTicketScript(nombre: itemName))
+              : (takeScript(rsqlPool, 'RSQL', itemName) ??
+                    DeployTicketScript(nombre: itemName));
           final cleanBaseName = cleanReverseSqlBaseName(r.nombre);
-
-          ReverseSqlConfig rsqlConfig;
-          try {
-            rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
-          } catch (_) {
-            rsqlConfig = const ReverseSqlConfig();
-          }
-
+          final rsqlConfig = getRsqlConfig(r);
           final tableGroups = rsqlConfig.fileGroups;
 
-          if (tableGroups.isEmpty) {
+          if (orderItem.splitPart != null) {
+            final partIdx = orderItem.splitPart! - 1;
+            final group = (partIdx >= 0 && partIdx < tableGroups.length)
+                ? tableGroups[partIdx]
+                : const <ReverseSqlTableConfig>[];
+            final suffix = orderItem.splitPart == 1
+                ? ''
+                : 'P${orderItem.splitPart}';
+            report(
+              'Extrayendo RSQL ${r.nombre} (P${orderItem.splitPart}) desde BD $dbOrigen...',
+            );
+            final posStr = posicion.toString().padLeft(2, '0');
+            final fileName =
+                '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
+            posicion++;
+
+            String rsqlContent;
+            try {
+              rsqlContent = await _generarRsqlDesdeYaml(
+                yamlContent: r.contenido,
+                ambiente: dbOrigen,
+                owner: 'SIR',
+                usuario: usuarioMayus,
+                tables: group.isEmpty ? null : group,
+              );
+            } catch (e) {
+              final groupDesc = group.map((t) => t.name).join(', ');
+              debugPrint('Error extrayendo RSQL para ($groupDesc): $e');
+              rsqlContent =
+                  '-- Error al extraer datos de ($groupDesc) desde $dbOrigen: $e\n';
+            }
+
+            await registrarScript(
+              fileName: fileName,
+              content: rsqlContent,
+              categoria: 'RSQL',
+            );
+          } else if (tableGroups.isEmpty) {
+            report('Extrayendo RSQL ${r.nombre} desde BD $dbOrigen...');
             final posStr = posicion.toString().padLeft(2, '0');
             final fileName =
                 '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy-$fechaYmd-V${ticket.version}.sql';
@@ -461,6 +794,7 @@ class DeployTicketExporterService {
               categoria: 'RSQL',
             );
           } else {
+            report('Extrayendo RSQL ${r.nombre} desde BD $dbOrigen...');
             var groupIndex = 1;
             for (final group in tableGroups) {
               final posStr = posicion.toString().padLeft(2, '0');
@@ -509,6 +843,9 @@ class DeployTicketExporterService {
             fileName: '$owner.$objName.sql',
             content: source,
             categoria: 'OBJ',
+            objectName: objName,
+            objectType: 'TYPE',
+            diffSourceText: _sanitizarDdl(source),
           );
           break;
 
@@ -530,6 +867,9 @@ class DeployTicketExporterService {
             fileName: '$owner.$trgName.sql',
             content: source,
             categoria: 'TRG',
+            objectName: trgName,
+            objectType: 'TRIGGER',
+            diffSourceText: _sanitizarDdl(source),
           );
           break;
 
@@ -551,6 +891,9 @@ class DeployTicketExporterService {
             fileName: '$owner.$funName.sql',
             content: source,
             categoria: 'FUN',
+            objectName: funName,
+            objectType: 'FUNCTION',
+            diffSourceText: _sanitizarDdl(source),
           );
           break;
 
@@ -578,6 +921,9 @@ class DeployTicketExporterService {
             fileName: '$owner.$procName.sql',
             content: '$source$grantSynonym',
             categoria: 'PROC',
+            objectName: procName,
+            objectType: 'PROCEDURE',
+            diffSourceText: _sanitizarDdl(source),
           );
           break;
 
@@ -589,6 +935,9 @@ class DeployTicketExporterService {
             fileName: '$pckName.sql',
             content: packageSource,
             categoria: 'PCK',
+            objectName: pckName,
+            objectType: 'PACKAGE',
+            diffSourceText: _sanitizarDdl(packageSource),
           );
           break;
 
@@ -756,6 +1105,7 @@ class DeployTicketExporterService {
     final sqlPool = List<DeployTicketScript>.from(ticket.sql);
     final rsqlPool = List<DeployTicketScript>.from(ticket.reverseSql);
     final blkPool = List<DeployTicketScript>.from(ticket.bloqueLogico);
+    final rsqlConfigCache = <String, ReverseSqlConfig>{};
 
     DeployTicketScript? takeScript(
       List<DeployTicketScript> pool,
@@ -776,6 +1126,34 @@ class DeployTicketExporterService {
       );
       if (idx == -1) return null;
       return pool.removeAt(idx);
+    }
+
+    DeployTicketScript? findRsqlScript(String nombre) {
+      final targetNorm = DeployTicketOrderItem.normalizeNameForIdentity(
+        'RSQL',
+        nombre,
+      );
+      for (final s in ticket.reverseSql) {
+        if (DeployTicketOrderItem.normalizeNameForIdentity('RSQL', s.nombre) ==
+            targetNorm) {
+          return s;
+        }
+      }
+      return null;
+    }
+
+    ReverseSqlConfig getRsqlConfig(DeployTicketScript r) {
+      final norm = DeployTicketOrderItem.normalizeNameForIdentity(
+        'RSQL',
+        r.nombre,
+      );
+      return rsqlConfigCache.putIfAbsent(norm, () {
+        try {
+          return ReverseSqlConfig.parseYaml(r.contenido);
+        } catch (_) {
+          return const ReverseSqlConfig();
+        }
+      });
     }
 
     for (final orderItem in executionOrder) {
@@ -882,23 +1260,54 @@ class DeployTicketExporterService {
           break;
 
         case 'RSQL':
-          final r =
-              takeScript(rsqlPool, 'RSQL', itemName) ??
-              DeployTicketScript(nombre: itemName);
+          final r = orderItem.splitPart != null
+              ? (findRsqlScript(itemName) ??
+                    DeployTicketScript(nombre: itemName))
+              : (takeScript(rsqlPool, 'RSQL', itemName) ??
+                    DeployTicketScript(nombre: itemName));
           final rName = r.nombre.trim();
           final cleanBaseName = cleanReverseSqlBaseName(rName);
-          report('Generando Reverse SQL para $rName...');
-
-          ReverseSqlConfig rsqlConfig;
-          try {
-            rsqlConfig = ReverseSqlConfig.parseYaml(r.contenido);
-          } catch (_) {
-            rsqlConfig = const ReverseSqlConfig();
-          }
-
+          final rsqlConfig = getRsqlConfig(r);
           final tableGroups = rsqlConfig.fileGroups;
 
-          if (tableGroups.isEmpty) {
+          if (orderItem.splitPart != null) {
+            final partIdx = orderItem.splitPart! - 1;
+            final group = (partIdx >= 0 && partIdx < tableGroups.length)
+                ? tableGroups[partIdx]
+                : const <ReverseSqlTableConfig>[];
+            final suffix = orderItem.splitPart == 1
+                ? ''
+                : 'P${orderItem.splitPart}';
+            report(
+              'Generando Reverse SQL para $rName (P${orderItem.splitPart})...',
+            );
+
+            String dmlGenerado;
+            try {
+              dmlGenerado = await _generarRsqlDesdeYaml(
+                yamlContent: r.contenido,
+                ambiente: dbOrigen,
+                owner: 'SIR',
+                usuario: usuarioMayus,
+                tables: group.isEmpty ? null : group,
+              );
+            } catch (e) {
+              final groupDesc = group.map((t) => t.name).join(', ');
+              dmlGenerado =
+                  '-- Error al generar DML de RSQL $rName ($groupDesc): $e\n';
+            }
+
+            final posStr = posicion.toString().padLeft(2, '0');
+            final fileName =
+                '$posStr-$usuario-${cleanBaseName}Reverse$fechaDdmmyyyy$suffix-$fechaYmd-V${ticket.version}.sql';
+            await registrarScript(
+              fileName: fileName,
+              content: dmlGenerado,
+              categoria: 'RSQL',
+            );
+            posicion++;
+          } else if (tableGroups.isEmpty) {
+            report('Generando Reverse SQL para $rName...');
             String dmlGenerado;
             try {
               dmlGenerado = await _generarRsqlDesdeYaml(
@@ -921,6 +1330,7 @@ class DeployTicketExporterService {
             );
             posicion++;
           } else {
+            report('Generando Reverse SQL para $rName...');
             var groupIndex = 1;
             for (final group in tableGroups) {
               String dmlGenerado;

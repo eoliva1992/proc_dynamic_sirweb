@@ -1118,8 +1118,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                           child: FilledButton.icon(
                                             style: FilledButton.styleFrom(
                                               backgroundColor:
-                                                  Colors.amber.shade700,
-                                              foregroundColor: Colors.black,
+                                                  Colors.amber.shade800,
+                                              foregroundColor: Colors.white,
                                               visualDensity:
                                                   VisualDensity.compact,
                                               shape: RoundedRectangleBorder(
@@ -1204,8 +1204,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                       ),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(
-                          backgroundColor: Colors.amber.shade700,
-                          foregroundColor: Colors.black,
+                          backgroundColor: Colors.amber.shade800,
+                          foregroundColor: Colors.white,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
                           ),
@@ -1217,7 +1217,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                                 height: 16,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  color: Colors.black,
+                                  color: Colors.white,
                                 ),
                               )
                             : const Icon(Icons.bolt_rounded, size: 18),
@@ -1246,8 +1246,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                       ),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(
-                          backgroundColor: Colors.greenAccent.shade700,
-                          foregroundColor: Colors.black,
+                          backgroundColor: Colors.green.shade700,
+                          foregroundColor: Colors.white,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
                           ),

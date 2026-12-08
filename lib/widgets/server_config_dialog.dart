@@ -398,6 +398,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
 
     final isProd = _selectedAmbiente.toLowerCase() == 'prod';
     if (isProd) {
+      final isDark = Theme.of(context).brightness == Brightness.dark;
       final confirmed = await showFloatingDialog<bool>(
         context,
         (ctx, close) => AlertDialog(
@@ -405,7 +406,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
             children: [
               Icon(
                 Icons.warning_amber_rounded,
-                color: Colors.red.shade700,
+                color: isDark ? Colors.red.shade300 : Colors.red.shade700,
                 size: 28,
               ),
               const SizedBox(width: 8),
@@ -424,6 +425,7 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
             FilledButton(
               style: FilledButton.styleFrom(
                 backgroundColor: Colors.red.shade700,
+                foregroundColor: Colors.white,
               ),
               onPressed: () => close(true),
               child: const Text('Confirmar Cambio en PROD'),
@@ -2069,8 +2071,14 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
                     if (isOverride) ...[
                       OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.orange.shade800,
-                          side: BorderSide(color: Colors.orange.shade600),
+                          foregroundColor: isDark
+                              ? Colors.orange.shade300
+                              : Colors.orange.shade800,
+                          side: BorderSide(
+                            color: isDark
+                                ? Colors.orange.shade400
+                                : Colors.orange.shade600,
+                          ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 16,
                             vertical: 12,

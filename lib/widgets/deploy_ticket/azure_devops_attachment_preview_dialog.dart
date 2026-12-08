@@ -1,16 +1,39 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/azure_devops_models.dart';
 import '../../services/azure_devops_service.dart';
 import '../app_toast.dart';
 import '../floating_window.dart';
+import '../native_diff_viewer.dart';
 import 'devops_markdown_view.dart';
+
+/// Datos de comparación estilo Git para previsualizar cambios de un archivo
+/// del pase frente a su versión actual en el ambiente destino.
+class LocalFileDiffData {
+  final String origText;
+  final String modText;
+  final String origLabel;
+  final String modLabel;
+  final bool isNewInTarget;
+  final String? infoNote;
+
+  const LocalFileDiffData({
+    required this.origText,
+    required this.modText,
+    required this.origLabel,
+    required this.modLabel,
+    this.isNewInTarget = false,
+    this.infoNote,
+  });
+}
 
 /// Abre un visor modal flotante para previsualizar un archivo adjunto de un
 /// Work Item de Azure DevOps (imágenes con zoom/pan, archivos de texto/código/
@@ -24,6 +47,37 @@ Future<void> showAzureDevOpsAttachmentPreviewDialog(
     context,
     (ctx, close) => _AzureDevOpsAttachmentPreviewDialog(
       attachment: attachment,
+      onClose: () => close(),
+    ),
+    barrierDismissible: true,
+  );
+}
+
+/// Abre el visor modal flotante para previsualizar rápidamente un archivo local
+/// en disco (por ejemplo, un script generado en temporal antes de subirlo a
+/// Azure DevOps).
+///
+/// Cuando [diffLoader] se proporciona, habilita el modo de comparación estilo
+/// Git (lado a lado por defecto, con opción de cambiar a unificado y al
+/// archivo completo).
+Future<void> showLocalFilePreviewDialog(
+  BuildContext context, {
+  required String filePath,
+  required String fileName,
+  int? byteSize,
+  String? subtitle,
+  Future<LocalFileDiffData> Function()? diffLoader,
+  String? diffLabel,
+}) {
+  return showFloatingDialog<void>(
+    context,
+    (ctx, close) => _AzureDevOpsAttachmentPreviewDialog(
+      localFilePath: filePath,
+      localFileName: fileName,
+      localFileSize: byteSize,
+      localSubtitle: subtitle,
+      diffLoader: diffLoader,
+      diffLabel: diffLabel,
       onClose: () => close(),
     ),
     barrierDismissible: true,
@@ -82,13 +136,36 @@ _AttachmentPreviewKind _classifyAttachment(String fileName) {
 }
 
 class _AzureDevOpsAttachmentPreviewDialog extends StatefulWidget {
-  final AzureDevOpsAttachmentSummary attachment;
+  final AzureDevOpsAttachmentSummary? attachment;
+  final String? localFilePath;
+  final String? localFileName;
+  final int? localFileSize;
+  final String? localSubtitle;
+  final Future<LocalFileDiffData> Function()? diffLoader;
+  final String? diffLabel;
   final VoidCallback onClose;
 
   const _AzureDevOpsAttachmentPreviewDialog({
-    required this.attachment,
+    this.attachment,
+    this.localFilePath,
+    this.localFileName,
+    this.localFileSize,
+    this.localSubtitle,
+    this.diffLoader,
+    this.diffLabel,
     required this.onClose,
-  });
+  }) : assert(attachment != null || localFilePath != null);
+
+  String get displayFileName =>
+      attachment?.fileName ?? localFileName ?? 'archivo';
+
+  int? get initialByteSize => attachment?.size ?? localFileSize;
+
+  String? get displaySubtitle => attachment?.comment ?? localSubtitle;
+
+  bool get isLocalFile => localFilePath != null;
+
+  bool get hasDiffSupport => diffLoader != null;
 
   @override
   State<_AzureDevOpsAttachmentPreviewDialog> createState() =>
@@ -97,7 +174,13 @@ class _AzureDevOpsAttachmentPreviewDialog extends StatefulWidget {
 
 class _AzureDevOpsAttachmentPreviewDialogState
     extends State<_AzureDevOpsAttachmentPreviewDialog> {
+  static const String _prefKeyDiffSideBySide =
+      'deploy_ticket_diff_side_by_side';
+  static const String _prefKeyDiffShowAllLines =
+      'deploy_ticket_diff_show_all_lines';
+
   final TransformationController _transformCtrl = TransformationController();
+  late final NativeDiffController _diffController;
 
   bool _loading = true;
   bool _maximized = false;
@@ -107,19 +190,97 @@ class _AzureDevOpsAttachmentPreviewDialogState
   Uint8List? _bytes;
   String? _decodedText;
 
+  // Estado de vista de cambios estilo Git
+  late bool _showDiffMode;
+  bool _diffLoading = false;
+  String? _diffError;
+  LocalFileDiffData? _diffData;
+  bool _diffSideBySide = true; // Lado a lado por defecto
+  bool _diffShowAllLines = false;
+  int _addedLines = 0;
+  int _removedLines = 0;
+
   _AttachmentPreviewKind get _kind =>
-      _classifyAttachment(widget.attachment.fileName);
+      _classifyAttachment(widget.displayFileName);
 
   @override
   void initState() {
     super.initState();
+    _diffController = NativeDiffController();
+    _diffController.addListener(_onDiffControllerChanged);
+    _showDiffMode = widget.hasDiffSupport;
     _loadBytes();
+    if (widget.hasDiffSupport) {
+      unawaited(_loadDiffPreferences());
+      _loadDiff();
+    }
+  }
+
+  Future<void> _loadDiffPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedSideBySide = prefs.getBool(_prefKeyDiffSideBySide);
+      final savedShowAll = prefs.getBool(_prefKeyDiffShowAllLines);
+      if (!mounted) return;
+      if (savedSideBySide != null || savedShowAll != null) {
+        setState(() {
+          if (savedSideBySide != null) _diffSideBySide = savedSideBySide;
+          if (savedShowAll != null) _diffShowAllLines = savedShowAll;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveDiffPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefKeyDiffSideBySide, _diffSideBySide);
+      await prefs.setBool(_prefKeyDiffShowAllLines, _diffShowAllLines);
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _diffController.removeListener(_onDiffControllerChanged);
+    _diffController.dispose();
     _transformCtrl.dispose();
     super.dispose();
+  }
+
+  void _onDiffControllerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadDiff() async {
+    final loader = widget.diffLoader;
+    if (loader == null) return;
+    setState(() {
+      _diffLoading = true;
+      _diffError = null;
+    });
+    try {
+      final data = await loader();
+      if (!mounted) return;
+      final hunks = computeHunks(data.origText, data.modText);
+      var added = 0;
+      var removed = 0;
+      for (final h in hunks) {
+        removed += (h.origEnd - h.origStart);
+        added += (h.modEnd - h.modStart);
+      }
+      setState(() {
+        _diffData = data;
+        _addedLines = added;
+        _removedLines = removed;
+        _diffLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _diffLoading = false;
+        _diffError = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
   }
 
   Future<void> _loadBytes() async {
@@ -128,10 +289,22 @@ class _AzureDevOpsAttachmentPreviewDialogState
       _error = null;
     });
     try {
-      final bytes = await AzureDevOpsService.instance.downloadAttachment(
-        widget.attachment.id,
-        fileName: widget.attachment.fileName,
-      );
+      final Uint8List bytes;
+      if (widget.isLocalFile) {
+        final file = File(widget.localFilePath!);
+        if (!file.existsSync()) {
+          throw Exception(
+            'El archivo temporal ya no está disponible en disco.',
+          );
+        }
+        bytes = file.readAsBytesSync();
+      } else {
+        final att = widget.attachment!;
+        bytes = await AzureDevOpsService.instance.downloadAttachment(
+          att.id,
+          fileName: att.fileName,
+        );
+      }
       if (!mounted) return;
       String? decoded;
       if (_kind == _AttachmentPreviewKind.text ||
@@ -161,12 +334,12 @@ class _AzureDevOpsAttachmentPreviewDialogState
     if (bytes == null) return;
     try {
       final targetPath = await FilePicker.saveFile(
-        dialogTitle: 'Guardar adjunto',
-        fileName: widget.attachment.fileName,
+        dialogTitle: widget.isLocalFile ? 'Guardar copia' : 'Guardar adjunto',
+        fileName: widget.displayFileName,
       );
       if (targetPath == null || targetPath.trim().isEmpty) return;
       await File(targetPath).writeAsBytes(bytes, flush: true);
-      AppToast.success('Adjunto guardado en $targetPath');
+      AppToast.success('Archivo guardado en $targetPath');
     } catch (e) {
       AppToast.error(e.toString().replaceFirst('Exception: ', ''));
     }
@@ -177,26 +350,35 @@ class _AzureDevOpsAttachmentPreviewDialogState
     if (bytes == null) return;
     setState(() => _openingExternal = true);
     try {
-      final safeName = widget.attachment.fileName.replaceAll(
-        RegExp(r'[<>:"/\\|?*]'),
-        '_',
-      );
-      final dir = Directory(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}sirweb_devops_preview',
-      );
-      if (!await dir.exists()) {
-        await dir.create(recursive: true);
+      String targetPath;
+      if (widget.isLocalFile && await File(widget.localFilePath!).exists()) {
+        targetPath = widget.localFilePath!;
+      } else {
+        final safeName = widget.displayFileName.replaceAll(
+          RegExp(r'[<>:"/\\|?*]'),
+          '_',
+        );
+        final dir = Directory(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}sirweb_devops_preview',
+        );
+        if (!await dir.exists()) {
+          await dir.create(recursive: true);
+        }
+        final prefix =
+            widget.attachment?.id ??
+            DateTime.now().millisecondsSinceEpoch.toString();
+        final tempFile = File(
+          '${dir.path}${Platform.pathSeparator}${prefix}_$safeName',
+        );
+        await tempFile.writeAsBytes(bytes, flush: true);
+        targetPath = tempFile.path;
       }
-      final tempFile = File(
-        '${dir.path}${Platform.pathSeparator}${widget.attachment.id}_$safeName',
-      );
-      await tempFile.writeAsBytes(bytes, flush: true);
 
       if (Platform.isWindows) {
-        await Process.run('cmd', ['/c', 'start', '', tempFile.path]);
+        await Process.run('cmd', ['/c', 'start', '', targetPath]);
       } else {
         await launchUrl(
-          Uri.file(tempFile.path),
+          Uri.file(targetPath),
           mode: LaunchMode.externalApplication,
         );
       }
@@ -231,8 +413,8 @@ class _AzureDevOpsAttachmentPreviewDialogState
 
     final sizeLabel = _bytes != null
         ? _formatBytes(_bytes!.length)
-        : (widget.attachment.size != null
-              ? _formatBytes(widget.attachment.size!)
+        : (widget.initialByteSize != null
+              ? _formatBytes(widget.initialByteSize!)
               : '');
 
     return Dialog(
@@ -285,7 +467,7 @@ class _AzureDevOpsAttachmentPreviewDialogState
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          widget.attachment.fileName,
+                          widget.displayFileName,
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
@@ -294,12 +476,12 @@ class _AzureDevOpsAttachmentPreviewDialogState
                           overflow: TextOverflow.ellipsis,
                         ),
                         if (sizeLabel.isNotEmpty ||
-                            (widget.attachment.comment?.isNotEmpty == true))
+                            (widget.displaySubtitle?.isNotEmpty == true))
                           Text(
                             [
                               if (sizeLabel.isNotEmpty) sizeLabel,
-                              if (widget.attachment.comment?.isNotEmpty == true)
-                                widget.attachment.comment!,
+                              if (widget.displaySubtitle?.isNotEmpty == true)
+                                widget.displaySubtitle!,
                             ].join(' · '),
                             style: TextStyle(
                               fontSize: 11,
@@ -310,7 +492,53 @@ class _AzureDevOpsAttachmentPreviewDialogState
                       ],
                     ),
                   ),
-                  if (_kind == _AttachmentPreviewKind.markdown &&
+                  if (widget.hasDiffSupport) ...[
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: SegmentedButton<bool>(
+                        showSelectedIcon: false,
+                        style: ButtonStyle(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          padding: WidgetStateProperty.all(
+                            const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                        ),
+                        segments: [
+                          ButtonSegment(
+                            value: true,
+                            icon: const Icon(
+                              Icons.difference_outlined,
+                              size: 14,
+                            ),
+                            label: Text(
+                              widget.diffLabel != null &&
+                                      widget.diffLabel!.trim().isNotEmpty
+                                  ? 'Cambios (${widget.diffLabel})'
+                                  : 'Cambios',
+                              style: const TextStyle(fontSize: 11),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const ButtonSegment(
+                            value: false,
+                            icon: Icon(Icons.description_outlined, size: 14),
+                            label: Text(
+                              'Archivo',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                          ),
+                        ],
+                        selected: {_showDiffMode},
+                        onSelectionChanged: (sel) =>
+                            setState(() => _showDiffMode = sel.first),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  if (!_showDiffMode &&
+                      _kind == _AttachmentPreviewKind.markdown &&
                       _decodedText != null) ...[
                     SegmentedButton<bool>(
                       showSelectedIcon: false,
@@ -396,10 +624,411 @@ class _AzureDevOpsAttachmentPreviewDialogState
             ),
 
             // Contenido del visor
-            Expanded(child: _buildBody(cs, isDark)),
+            Expanded(
+              child: widget.hasDiffSupport && _showDiffMode
+                  ? _buildDiffBody(cs, isDark)
+                  : _buildBody(cs, isDark),
+            ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildDiffBody(ColorScheme cs, bool isDark) {
+    if (_diffLoading) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(strokeWidth: 2.5),
+            const SizedBox(height: 12),
+            Text(
+              widget.diffLabel != null
+                  ? 'Consultando cambios (${widget.diffLabel})...'
+                  : 'Consultando versión destino para comparar...',
+              style: const TextStyle(fontSize: 12.5),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_diffError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.error_outline_rounded, size: 36, color: cs.error),
+                const SizedBox(height: 10),
+                Text(
+                  'No se pudo comparar con el ambiente destino',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: cs.error,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _diffError!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _loadDiff,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('Reintentar'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => setState(() => _showDiffMode = false),
+                      icon: const Icon(Icons.description_outlined, size: 16),
+                      label: const Text('Ver archivo'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final diff = _diffData;
+    if (diff == null) {
+      return const Center(child: Text('Sin datos de comparación.'));
+    }
+
+    final hasChanges = _addedLines > 0 || _removedLines > 0;
+    final totalHunks = _diffController.totalHunks;
+    final currentHunk = _diffController.currentHunk;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Sub-barra de controles estilo Git diff
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: isDark
+                ? const Color(0xFF202228)
+                : cs.surfaceContainerLow.withValues(alpha: 0.8),
+            border: Border(
+              bottom: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: 0.45),
+              ),
+            ),
+          ),
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              // Badges de estado y resumen +/- líneas
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (diff.infoNote != null && diff.infoNote!.trim().isNotEmpty)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.purple.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: Colors.purple.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.copy_all_outlined,
+                            size: 13,
+                            color: isDark
+                                ? Colors.purpleAccent.shade100
+                                : Colors.purple.shade700,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            diff.infoNote!,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: isDark
+                                  ? Colors.purpleAccent.shade100
+                                  : Colors.purple.shade800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (diff.isNewInTarget)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.green.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: Colors.green.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.fiber_new_rounded,
+                            size: 14,
+                            color: isDark
+                                ? Colors.greenAccent
+                                : Colors.green.shade800,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Objeto nuevo en ${diff.origLabel.split(' ').first}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: isDark
+                                  ? Colors.greenAccent
+                                  : Colors.green.shade800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else if (!hasChanges)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.secondaryContainer.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        'Sin diferencias respecto a ${diff.origLabel}',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                  if (hasChanges) ...[
+                    Text(
+                      '+$_addedLines',
+                      style: TextStyle(
+                        fontFamily: 'Consolas',
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: isDark
+                            ? Colors.greenAccent.shade400
+                            : Colors.green.shade700,
+                      ),
+                    ),
+                    Text(
+                      '-$_removedLines',
+                      style: TextStyle(
+                        fontFamily: 'Consolas',
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: isDark
+                            ? Colors.redAccent.shade200
+                            : Colors.red.shade700,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+
+              // Controles de navegación y modo de diff
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (totalHunks > 0) ...[
+                    Text(
+                      '${currentHunk + 1}/$totalHunks',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Cambio anterior',
+                      iconSize: 16,
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 26,
+                        minHeight: 26,
+                      ),
+                      onPressed: () => _diffController.previousChange(),
+                      icon: const Icon(Icons.keyboard_arrow_up_rounded),
+                    ),
+                    IconButton(
+                      tooltip: 'Siguiente cambio',
+                      iconSize: 16,
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 26,
+                        minHeight: 26,
+                      ),
+                      onPressed: () => _diffController.nextChange(),
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                    ),
+                  ],
+                  FilterChip(
+                    label: Text(
+                      _diffShowAllLines ? 'Todo' : 'Solo cambios',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    selected: _diffShowAllLines,
+                    showCheckmark: false,
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onSelected: (_) {
+                      setState(() => _diffShowAllLines = !_diffShowAllLines);
+                      unawaited(_saveDiffPreferences());
+                    },
+                  ),
+                  SegmentedButton<bool>(
+                    showSelectedIcon: false,
+                    style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    segments: const [
+                      ButtonSegment(
+                        value: true,
+                        label: Text(
+                          'Lado a lado',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      ButtonSegment(
+                        value: false,
+                        label: Text(
+                          'Unificado',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
+                    selected: {_diffSideBySide},
+                    onSelectionChanged: (sel) {
+                      setState(() => _diffSideBySide = sel.first);
+                      unawaited(_saveDiffPreferences());
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+
+        // Encabezado de columnas cuando está en modo Lado a lado
+        if (_diffSideBySide)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? const Color(0xFF1A1C22)
+                  : cs.surfaceContainerHighest.withValues(alpha: 0.45),
+              border: Border(
+                bottom: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.4),
+                ),
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.storage_rounded,
+                        size: 13,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          diff.origLabel,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.rocket_launch_outlined,
+                        size: 13,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          diff.modLabel,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: cs.primary,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        // Visor de diferencias nativo (estilo Git)
+        Expanded(
+          child: NativeDiffViewer(
+            origText: diff.origText,
+            modText: diff.modText,
+            sideBySide: _diffSideBySide,
+            showAllLines:
+                _diffShowAllLines || diff.isNewInTarget || !hasChanges,
+            controller: _diffController,
+          ),
+        ),
+      ],
     );
   }
 
@@ -523,7 +1152,7 @@ class _AzureDevOpsAttachmentPreviewDialogState
             Icon(Icons.insert_drive_file_outlined, size: 42, color: cs.primary),
             const SizedBox(height: 10),
             Text(
-              widget.attachment.fileName,
+              widget.displayFileName,
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 13.5,

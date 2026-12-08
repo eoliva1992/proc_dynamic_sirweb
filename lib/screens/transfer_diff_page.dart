@@ -12,6 +12,7 @@ import '../widgets/app_toast.dart';
 import '../widgets/constellation_background.dart';
 import '../widgets/floating_window.dart';
 import '../widgets/native_diff_viewer.dart';
+import '../widgets/_editor_theme_palette.dart';
 
 /// Abre una ventana flotante con el diff de transferencia entre dos ambientes.
 ///
@@ -644,7 +645,10 @@ class _TransferDiffWindowState extends State<TransferDiffWindow> {
             child: const Text('Cancelar'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: tgtColor),
+            style: FilledButton.styleFrom(
+              backgroundColor: tgtColor,
+              foregroundColor: AppPalette.contrastOn(tgtColor),
+            ),
             onPressed: () => close(true),
             child: Text('Transferir a ${widget.targetAmbiente}'),
           ),
@@ -1066,6 +1070,7 @@ class _TransferDiffWindowState extends State<TransferDiffWindow> {
                     FilledButton.icon(
                       style: FilledButton.styleFrom(
                         backgroundColor: tgtColor,
+                        foregroundColor: AppPalette.contrastOn(tgtColor),
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,

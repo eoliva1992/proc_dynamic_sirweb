@@ -156,13 +156,62 @@ class ProcDynamicApp extends StatelessWidget {
   // AppPalette declarada junto al tema en `_editor_themes.dart`.
 
   static ThemeData _fromPalette(AppPalette p, {required bool isDark}) {
+    final primaryContainer = isDark
+        ? Color.lerp(p.surfaceContainerHigh, p.primary, 0.30)!
+        : Color.lerp(p.surface, p.primary, 0.16)!;
+    final onPrimaryContainer = AppPalette.ensureMinContrast(
+      p.onSurface,
+      against: [primaryContainer],
+      toward: AppPalette.contrastOn(primaryContainer),
+      minRatio: 4.5,
+    );
+    final secondaryContainer = isDark
+        ? Color.lerp(p.surfaceContainerHigh, p.primary, 0.24)!
+        : Color.lerp(p.surface, p.primary, 0.14)!;
+    final onSecondaryContainer = AppPalette.ensureMinContrast(
+      p.onSurface,
+      against: [secondaryContainer],
+      toward: AppPalette.contrastOn(secondaryContainer),
+      minRatio: 4.5,
+    );
+    final tertiaryContainer = isDark
+        ? Color.lerp(p.surfaceContainerHigh, p.tertiary, 0.24)!
+        : Color.lerp(p.surface, p.tertiary, 0.14)!;
+    final onTertiaryContainer = AppPalette.ensureMinContrast(
+      p.onSurface,
+      against: [tertiaryContainer],
+      toward: AppPalette.contrastOn(tertiaryContainer),
+      minRatio: 4.5,
+    );
+    final errorColor = isDark
+        ? const Color(0xFFF28B82)
+        : const Color(0xFFC62828);
+    final onErrorColor = AppPalette.contrastOn(errorColor);
+    final errorContainer = isDark
+        ? const Color(0xFF5C1919)
+        : const Color(0xFFFFDAD6);
+    final onErrorContainer = isDark
+        ? const Color(0xFFFFDAD6)
+        : const Color(0xFF410002);
+
     final cs = isDark
         ? ColorScheme.dark(
             primary: p.primary,
             onPrimary: p.onPrimary,
+            primaryContainer: primaryContainer,
+            onPrimaryContainer: onPrimaryContainer,
             secondary: p.secondary,
-            onSecondary: p.onPrimary,
+            onSecondary: AppPalette.contrastOn(p.secondary),
+            secondaryContainer: secondaryContainer,
+            onSecondaryContainer: onSecondaryContainer,
             tertiary: p.tertiary,
+            onTertiary: AppPalette.contrastOn(p.tertiary),
+            tertiaryContainer: tertiaryContainer,
+            onTertiaryContainer: onTertiaryContainer,
+            error: errorColor,
+            onError: onErrorColor,
+            errorContainer: errorContainer,
+            onErrorContainer: onErrorContainer,
             surface: p.surface,
             surfaceContainer: p.surfaceContainer,
             surfaceContainerLow: p.surfaceContainerLow,
@@ -176,9 +225,20 @@ class ProcDynamicApp extends StatelessWidget {
         : ColorScheme.light(
             primary: p.primary,
             onPrimary: p.onPrimary,
+            primaryContainer: primaryContainer,
+            onPrimaryContainer: onPrimaryContainer,
             secondary: p.secondary,
-            onSecondary: p.onPrimary,
+            onSecondary: AppPalette.contrastOn(p.secondary),
+            secondaryContainer: secondaryContainer,
+            onSecondaryContainer: onSecondaryContainer,
             tertiary: p.tertiary,
+            onTertiary: AppPalette.contrastOn(p.tertiary),
+            tertiaryContainer: tertiaryContainer,
+            onTertiaryContainer: onTertiaryContainer,
+            error: errorColor,
+            onError: onErrorColor,
+            errorContainer: errorContainer,
+            onErrorContainer: onErrorContainer,
             surface: p.surface,
             surfaceContainer: p.surfaceContainer,
             surfaceContainerLow: p.surfaceContainerLow,
@@ -191,6 +251,12 @@ class ProcDynamicApp extends StatelessWidget {
           );
 
     final base = isDark ? ThemeData.dark() : ThemeData.light();
+    final readableTextButtonFg = AppPalette.ensureMinContrast(
+      cs.primary,
+      against: [cs.surface, p.scaffoldBg],
+      toward: cs.onSurface,
+      minRatio: 4.5,
+    );
 
     return base.copyWith(
       colorScheme: cs,
@@ -208,6 +274,76 @@ class ProcDynamicApp extends StatelessWidget {
         ),
       ),
       cardTheme: CardThemeData(color: cs.surface, elevation: isDark ? 0 : 1),
+      dialogTheme: DialogThemeData(
+        backgroundColor: cs.surface,
+        titleTextStyle: TextStyle(
+          color: cs.onSurface,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+        ),
+        contentTextStyle: TextStyle(color: cs.onSurface, fontSize: 13),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: ButtonStyle(
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return cs.onSurface.withValues(alpha: 0.42);
+            }
+            return null;
+          }),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return cs.onSurface.withValues(alpha: 0.12);
+            }
+            return null;
+          }),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: cs.onSurface,
+          side: BorderSide(color: cs.outline),
+          disabledForegroundColor: cs.onSurface.withValues(alpha: 0.42),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: readableTextButtonFg,
+          disabledForegroundColor: cs.onSurface.withValues(alpha: 0.42),
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          backgroundColor: cs.surfaceContainerHigh,
+          foregroundColor: cs.onSurface,
+          disabledForegroundColor: cs.onSurface.withValues(alpha: 0.42),
+          disabledBackgroundColor: cs.onSurface.withValues(alpha: 0.12),
+        ),
+      ),
+      chipTheme: base.chipTheme.copyWith(
+        backgroundColor: isDark
+            ? cs.surfaceContainerHigh
+            : cs.surfaceContainerHighest,
+        selectedColor: cs.secondaryContainer,
+        labelStyle: TextStyle(color: cs.onSurface, fontSize: 12),
+        secondaryLabelStyle: TextStyle(
+          color: cs.onSecondaryContainer,
+          fontSize: 12,
+        ),
+        checkmarkColor: cs.onSecondaryContainer,
+        side: BorderSide(color: cs.outlineVariant),
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: isDark ? cs.surfaceContainerHighest : const Color(0xFF2B2D30),
+          borderRadius: BorderRadius.circular(6),
+          border: isDark ? Border.all(color: cs.outline) : null,
+        ),
+        textStyle: TextStyle(
+          color: isDark ? cs.onSurface : Colors.white,
+          fontSize: 11.5,
+        ),
+      ),
       dividerColor: cs.outlineVariant,
       progressIndicatorTheme: ProgressIndicatorThemeData(color: p.primary),
       inputDecorationTheme: InputDecorationTheme(

@@ -32,6 +32,11 @@ class AzureDevOpsService {
   final Map<String, List<AzureDevOpsWorkItemStateOption>> _statesByTypesCache =
       {};
 
+  /// Caché en memoria de los tipos de Work Item configurados en Azure DevOps,
+  /// segmentada por `(project, incluirDeshabilitados)`.
+  final Map<String, List<AzureDevOpsWorkItemTypeOption>>
+  _workItemTypesByProjectCache = {};
+
   /// Permite inyectar un cliente HTTP en pruebas unitarias.
   static void setHttpClientForTesting(http.Client? client) {
     _overrideClient = client;
@@ -42,6 +47,7 @@ class AzureDevOpsService {
     _metadataByTypeCache.clear();
     _inFlightTypePrefetches.clear();
     _statesByTypesCache.clear();
+    _workItemTypesByProjectCache.clear();
   }
 
   static String _normalizeWorkItemTypeKey(String? workItemType) =>
@@ -162,7 +168,12 @@ class AzureDevOpsService {
           decoded?['error']?.toString() ??
           decoded?['message']?.toString() ??
           'Error HTTP ${response.statusCode}: ${response.body}';
-      final isAuth = AzureDevOpsApiException.looksLikeAuthError(msg);
+      final isNotFound = AzureDevOpsApiException.looksLikeNotFound(
+        msg,
+        statusCode: response.statusCode,
+      );
+      final isAuth =
+          !isNotFound && AzureDevOpsApiException.looksLikeAuthError(msg);
       final isRev = AzureDevOpsApiException.looksLikeRevisionConflict(msg);
       if (isAuth && markAuthOnFailure) {
         AzureDevOpsAuthService.instance.markAuthExpired(msg);
@@ -171,6 +182,7 @@ class AzureDevOpsService {
         msg,
         isAuthError: isAuth,
         isRevisionConflict: isRev,
+        isNotFound: isNotFound,
         statusCode: response.statusCode,
       );
     }
@@ -188,7 +200,12 @@ class AzureDevOpsService {
           decoded['error']?.toString() ??
           decoded['message']?.toString() ??
           'Operación de Azure DevOps rechazada.';
-      final isAuth = AzureDevOpsApiException.looksLikeAuthError(errMsg);
+      final isNotFound = AzureDevOpsApiException.looksLikeNotFound(
+        errMsg,
+        statusCode: response.statusCode,
+      );
+      final isAuth =
+          !isNotFound && AzureDevOpsApiException.looksLikeAuthError(errMsg);
       final isRev = AzureDevOpsApiException.looksLikeRevisionConflict(errMsg);
       if (isAuth && markAuthOnFailure) {
         AzureDevOpsAuthService.instance.markAuthExpired(errMsg);
@@ -197,6 +214,7 @@ class AzureDevOpsService {
         errMsg,
         isAuthError: isAuth,
         isRevisionConflict: isRev,
+        isNotFound: isNotFound,
         statusCode: response.statusCode,
       );
     }
@@ -331,6 +349,7 @@ class AzureDevOpsService {
 
   /// `GET /tools/azure-devops/workitems-pase`
   Future<List<AzureDevOpsWorkItemSummary>> getWorkItemsPase({
+    String? project,
     String? estados,
     String? excluirEstados,
     String? workItemTypes,
@@ -344,6 +363,9 @@ class AzureDevOpsService {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final params = <String, String>{'top': top.toString()};
+      if (project != null && project.trim().isNotEmpty) {
+        params['project'] = project.trim();
+      }
       if (estados != null && estados.trim().isNotEmpty) {
         params['estados'] = estados.trim();
       }
@@ -640,6 +662,43 @@ class AzureDevOpsService {
     }, contexto: 'actualizar Work Item #$workItemId');
   }
 
+  // ── 3.9b. Crear un nuevo Work Item (POST) ────────────────────────────────
+
+  /// `POST /tools/azure-devops/workitems`
+  ///
+  /// Crea un nuevo Work Item en Azure DevOps y retorna su
+  /// [AzureDevOpsWorkItemSummary].
+  Future<AzureDevOpsWorkItemSummary> crearWorkItem(
+    AzureDevOpsCreateWorkItemRequest request,
+  ) async {
+    if (request.workItemType.trim().isEmpty) {
+      throw ArgumentError('Debe especificar workItemType.');
+    }
+    if (request.title.trim().isEmpty) {
+      throw ArgumentError('Debe especificar el título del Work Item.');
+    }
+
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/workitems');
+      final body = request.toJson(
+        resolvedUsuarioEjecuta: resolveUsuarioEjecuta(request.usuarioEjecuta),
+      );
+      final headers = await _buildHeaders(includeJsonContentType: true);
+      final response = await _client.post(
+        uri,
+        headers: headers,
+        body: jsonEncode(body),
+      );
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsWorkItemSummary.fromJson(map);
+    }, contexto: 'crear Work Item en Azure DevOps');
+  }
+
   // ── 3.10. Metadatos del tipo de Work Item (estados y campos válidos) ─────
 
   /// `GET /tools/azure-devops/workitems/{workItemId}/metadata`
@@ -665,23 +724,104 @@ class AzureDevOpsService {
     }, contexto: 'obtener metadatos Work Item #$workItemId');
   }
 
-  /// `GET /tools/azure-devops/workitem-states?workItemTypes=...`
+  /// `GET /tools/azure-devops/projects`
+  ///
+  /// Lista los proyectos de Azure DevOps accesibles para el usuario actual.
+  /// No utiliza caché global porque el listado depende de los permisos del
+  /// usuario autenticado.
+  Future<List<AzureDevOpsProjectOption>> getProjects({
+    String stateFilter = 'wellFormed',
+    int top = 200,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final clampedTop = top.clamp(1, 500);
+      final params = <String, String>{'top': clampedTop.toString()};
+      final cleanState = stateFilter.trim();
+      if (cleanState.isNotEmpty) {
+        params['stateFilter'] = cleanState;
+      }
+
+      final uri = Uri.parse('$base/projects').replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final projects = <AzureDevOpsProjectOption>[];
+      final seen = <String>{};
+      if (data is List) {
+        for (final item in data) {
+          AzureDevOpsProjectOption? opt;
+          if (item is Map) {
+            opt = AzureDevOpsProjectOption.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+          } else if (item is String && item.trim().isNotEmpty) {
+            opt = AzureDevOpsProjectOption(name: item.trim());
+          }
+          if (opt != null &&
+              opt.name.trim().isNotEmpty &&
+              seen.add(opt.name.trim().toLowerCase())) {
+            projects.add(opt);
+          }
+        }
+      }
+      projects.sort(
+        (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+      );
+      return projects;
+    }, contexto: 'obtener proyectos de Azure DevOps');
+  }
+
+  /// Deriva la lista única de estados a partir de los tipos de Work Item
+  /// retornados por `GET /tools/azure-devops/workitem-types`, filtrando
+  /// opcionalmente por [selectedWorkItemTypes] (separados por coma o lista).
+  static List<AzureDevOpsWorkItemStateOption> extractStatesFromWorkItemTypes(
+    Iterable<AzureDevOpsWorkItemTypeOption> types, {
+    Iterable<String>? selectedWorkItemTypes,
+  }) {
+    final filterSet = (selectedWorkItemTypes ?? const <String>[])
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final states = <AzureDevOpsWorkItemStateOption>[];
+    final seen = <String>{};
+    for (final typeOpt in types) {
+      if (filterSet.isNotEmpty &&
+          !filterSet.contains(typeOpt.name.trim().toLowerCase())) {
+        continue;
+      }
+      for (final st in typeOpt.states) {
+        final key = st.name.trim().toLowerCase();
+        if (key.isNotEmpty && seen.add(key)) {
+          states.add(st);
+        }
+      }
+    }
+    return states;
+  }
+
+  /// `GET /tools/azure-devops/workitem-states?workItemTypes=...&project=...`
   ///
   /// Devuelve la lista real de estados configurados en Azure DevOps para uno o
-  /// más tipos de Work Item, usando caché en memoria por combinación de tipos.
+  /// más tipos de Work Item del [project] indicado (default `SirWeb` en el
+  /// servidor), usando caché en memoria segmentada por `(project, types)`.
   Future<List<AzureDevOpsWorkItemStateOption>> getWorkItemStates({
     String? workItemTypes,
+    String? project,
     bool forceRefresh = false,
   }) async {
+    final cleanProject = project?.trim() ?? '';
     final normalizedTypes = (workItemTypes ?? '')
         .split(',')
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
-    final cacheKey =
+    final typesKey =
         (normalizedTypes.map((e) => e.toLowerCase()).toList()..sort()).join(
           '|',
         );
+    final cacheKey = '${cleanProject.toLowerCase()}::$typesKey';
 
     if (!forceRefresh && _statesByTypesCache.containsKey(cacheKey)) {
       return _statesByTypesCache[cacheKey]!;
@@ -690,6 +830,9 @@ class AzureDevOpsService {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final params = <String, String>{};
+      if (cleanProject.isNotEmpty) {
+        params['project'] = cleanProject;
+      }
       if (normalizedTypes.isNotEmpty) {
         params['workItemTypes'] = normalizedTypes.join(',');
       }
@@ -716,6 +859,65 @@ class AzureDevOpsService {
       _statesByTypesCache[cacheKey] = states;
       return states;
     }, contexto: 'obtener estados de Work Items en Azure DevOps');
+  }
+
+  /// `GET /tools/azure-devops/workitem-types`
+  ///
+  /// Devuelve el catálogo de tipos de Work Item (y sus estados válidos)
+  /// disponibles en Azure DevOps para el [project] indicado (por defecto
+  /// `SirWeb` en el servidor), usando caché en memoria segmentada por
+  /// `(project, incluirDeshabilitados)`. Acepta tanto objetos completos como
+  /// strings simples en `data`.
+  Future<List<AzureDevOpsWorkItemTypeOption>> getWorkItemTypes({
+    String? project,
+    bool incluirDeshabilitados = false,
+    bool forceRefresh = false,
+  }) async {
+    final cleanProject = project?.trim() ?? '';
+    final cacheKey = '${cleanProject.toLowerCase()}|$incluirDeshabilitados';
+    if (!forceRefresh && _workItemTypesByProjectCache.containsKey(cacheKey)) {
+      return _workItemTypesByProjectCache[cacheKey]!;
+    }
+
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final queryParams = <String, String>{};
+      if (cleanProject.isNotEmpty) {
+        queryParams['project'] = cleanProject;
+      }
+      if (incluirDeshabilitados) {
+        queryParams['incluirDeshabilitados'] = 'true';
+      }
+      final uri = Uri.parse(
+        '$base/workitem-types',
+      ).replace(queryParameters: queryParams.isEmpty ? null : queryParams);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final types = <AzureDevOpsWorkItemTypeOption>[];
+      final seen = <String>{};
+      if (data is List) {
+        for (final item in data) {
+          AzureDevOpsWorkItemTypeOption? opt;
+          if (item is Map) {
+            opt = AzureDevOpsWorkItemTypeOption.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+          } else if (item is String && item.trim().isNotEmpty) {
+            opt = AzureDevOpsWorkItemTypeOption(name: item.trim());
+          }
+          if (opt != null &&
+              opt.name.trim().isNotEmpty &&
+              (incluirDeshabilitados || !opt.isDisabled) &&
+              seen.add(opt.name.trim().toLowerCase())) {
+            types.add(opt);
+          }
+        }
+      }
+      _workItemTypesByProjectCache[cacheKey] = types;
+      return types;
+    }, contexto: 'obtener tipos de Work Items en Azure DevOps');
   }
   // ── 3.11. Adjuntar archivo a un Work Item ────────────────────────────────
 

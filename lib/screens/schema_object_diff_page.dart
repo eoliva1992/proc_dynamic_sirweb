@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/app_log.dart';
 import '../services/backup_service.dart';
 import '../services/schema_service.dart';
+import '../utils/ambiente_diff_resolver.dart';
+import '../widgets/_editor_theme_palette.dart';
 import '../widgets/ambiente_selector.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/constellation_background.dart';
@@ -130,11 +133,14 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   }
 
   Future<String?> _fetchObjectStatus(String ambiente) async {
+    final readAmbiente = AmbienteDiffResolver.resolveReadAmbienteForDiff(
+      ambiente,
+    );
     try {
       final info = await SchemaService.instance.getObjectInfo(
         widget.objectName,
         widget.objectType,
-        ambiente: ambiente,
+        ambiente: readAmbiente,
       );
       for (final property in info) {
         if (property.name.toUpperCase() == 'STATUS') {
@@ -200,6 +206,9 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   _compilationErrors = [];
 
   // ── Vista ──────────────────────────────────────────────────────────────────
+  static const String _prefKeySideBySide = 'schema_object_diff_side_by_side';
+  static const String _prefKeyShowAllLines =
+      'schema_object_diff_show_all_lines';
   bool _sideBySide = true;
   bool _showAllLines = true; // por defecto muestra el código completo
 
@@ -310,7 +319,31 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       (a) => a != _sourceAmbiente,
     );
     _diffCtrl.visibleOrigLine.addListener(_onVisibleLineChanged);
+    unawaited(_loadDiffViewPreferences());
     _loadObjectStatuses();
+  }
+
+  Future<void> _loadDiffViewPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedSideBySide = prefs.getBool(_prefKeySideBySide);
+      final savedShowAll = prefs.getBool(_prefKeyShowAllLines);
+      if (!mounted) return;
+      if (savedSideBySide != null || savedShowAll != null) {
+        setState(() {
+          if (savedSideBySide != null) _sideBySide = savedSideBySide;
+          if (savedShowAll != null) _showAllLines = savedShowAll;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveDiffViewPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefKeySideBySide, _sideBySide);
+      await prefs.setBool(_prefKeyShowAllLines, _showAllLines);
+    } catch (_) {}
   }
 
   @override
@@ -515,12 +548,18 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   }
 
   /// Trae el fuente de un ambiente. Devuelve `null` si el objeto no existe allí.
+  ///
+  /// Cuando [ambiente] apunta a Producción, lee desde `Replica` (actualizada
+  /// dos veces al día desde Producción) para evitar restricciones de permisos.
   Future<({String spec, String? body})?> _fetchSource(String ambiente) async {
+    final readAmbiente = AmbienteDiffResolver.resolveReadAmbienteForDiff(
+      ambiente,
+    );
     try {
       return await SchemaService.instance.getObjectSource(
         widget.objectName,
         widget.objectType,
-        ambiente: ambiente,
+        ambiente: readAmbiente,
       );
     } catch (e) {
       if (_isMissingObjectError(e)) return null;
@@ -620,11 +659,14 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   /// Owner del objeto en [ambiente] (`INTEGRACION`, `SIR`, …). Vacío si no se
   /// puede resolver: en ese caso el DDL se emite sin calificar el esquema.
   Future<String> _resolveOwner(String ambiente) async {
+    final readAmbiente = AmbienteDiffResolver.resolveReadAmbienteForDiff(
+      ambiente,
+    );
     try {
       final info = await SchemaService.instance.getObjectInfo(
         widget.objectName,
         widget.objectType,
-        ambiente: ambiente,
+        ambiente: readAmbiente,
       );
       for (final e in info) {
         if (e.name.toUpperCase() == 'OWNER') return e.value.toUpperCase();
@@ -825,10 +867,14 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       }
     }
 
+    final readOrigen = AmbienteDiffResolver.resolveReadAmbienteForDiff(
+      origenAmbiente,
+    );
+
     if (_transferGrants) {
       final privs = await SchemaService.instance.getObjectPrivileges(
         widget.objectName,
-        ambiente: origenAmbiente,
+        ambiente: readOrigen,
       );
       for (final p in privs) {
         if (p.privilege.isEmpty || p.grantee.isEmpty) continue;
@@ -844,7 +890,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     if (_transferSynonyms) {
       final syns = await SchemaService.instance.getSynonyms(
         widget.objectName,
-        ambiente: origenAmbiente,
+        ambiente: readOrigen,
       );
       for (final s in syns) {
         if (s.synonymName.isEmpty) continue;
@@ -1926,9 +1972,55 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
         child: Column(
           children: [
             _buildToolbar(isDark, cs, srcColor, tgtColor),
+            if (AmbienteDiffResolver.isProdAmbiente(_sourceAmbiente) ||
+                AmbienteDiffResolver.isProdAmbiente(_targetAmbiente))
+              _buildReplicaFallbackBanner(isDark),
             Expanded(child: _buildContent(isDark, cs)),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildReplicaFallbackBanner(bool isDark) {
+    final prodSide = AmbienteDiffResolver.isProdAmbiente(_sourceAmbiente)
+        ? _sourceAmbiente
+        : _targetAmbiente;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.purple.withValues(alpha: isDark ? 0.16 : 0.08),
+        border: Border(
+          bottom: BorderSide(color: Colors.purple.withValues(alpha: 0.3)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.copy_all_outlined,
+            size: 14,
+            color: isDark
+                ? Colors.purpleAccent.shade100
+                : Colors.purple.shade700,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              'Lectura para $prodSide redirigida automáticamente a '
+              '${AmbienteDiffResolver.replicaAmbiente} '
+              '(actualizada 2 veces al día desde Producción).',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
+                color: isDark
+                    ? Colors.purpleAccent.shade100
+                    : Colors.purple.shade900,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2413,7 +2505,10 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                       : 'Mostrar código completo',
                   child: InkWell(
                     borderRadius: BorderRadius.circular(4),
-                    onTap: () => setState(() => _showAllLines = !_showAllLines),
+                    onTap: () {
+                      setState(() => _showAllLines = !_showAllLines);
+                      unawaited(_saveDiffViewPreferences());
+                    },
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
@@ -2453,10 +2548,13 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                 Tooltip(
                   message: _sideBySide
                       ? 'Vista unificada'
-                      : 'Vista lado a lado',
+                      : 'Vista dividida (lado a lado)',
                   child: InkWell(
                     borderRadius: BorderRadius.circular(4),
-                    onTap: () => setState(() => _sideBySide = !_sideBySide),
+                    onTap: () {
+                      setState(() => _sideBySide = !_sideBySide);
+                      unawaited(_saveDiffViewPreferences());
+                    },
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
@@ -2683,6 +2781,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
                         backgroundColor: srcColor,
+                        foregroundColor: AppPalette.contrastOn(srcColor),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 6,
@@ -2697,12 +2796,12 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                           ? null
                           : () => _compile(isSource: true),
                       icon: _compiling
-                          ? const SizedBox(
+                          ? SizedBox(
                               width: 12,
                               height: 12,
                               child: CircularProgressIndicator(
                                 strokeWidth: 1.5,
-                                color: Colors.white,
+                                color: AppPalette.contrastOn(srcColor),
                               ),
                             )
                           : const Icon(Icons.build_outlined, size: 16),
@@ -2720,6 +2819,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
                         backgroundColor: tgtColor,
+                        foregroundColor: AppPalette.contrastOn(tgtColor),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 6,

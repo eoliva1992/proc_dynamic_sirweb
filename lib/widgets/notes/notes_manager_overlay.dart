@@ -538,7 +538,10 @@ class NotesBrowserDialogState extends State<NotesBrowserDialog> {
             child: const Text('Cancelar'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+            ),
             onPressed: () => close(true),
             child: const Text('Eliminar'),
           ),

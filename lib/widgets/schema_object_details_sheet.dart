@@ -18,6 +18,7 @@ import 'source_float_window.dart';
 import 'table_metadata/table_constraints_view.dart';
 import 'table_metadata/table_indexes_view.dart';
 import 'table_metadata/table_triggers_view.dart';
+import '_editor_theme_palette.dart';
 
 Future<void> showObjectDetails(
   BuildContext context, {
@@ -1279,7 +1280,10 @@ class _ObjectBackupDialogState extends State<_ObjectBackupDialog> {
           onPressed: canSave ? _save : null,
           icon: const Icon(Icons.save_outlined, size: 16),
           label: const Text('Guardar .sql'),
-          style: FilledButton.styleFrom(backgroundColor: color),
+          style: FilledButton.styleFrom(
+            backgroundColor: color,
+            foregroundColor: AppPalette.contrastOn(color),
+          ),
         ),
       ],
     );

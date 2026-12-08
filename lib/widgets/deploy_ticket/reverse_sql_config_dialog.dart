@@ -16,7 +16,7 @@ import 'reverse_sql_yaml_editor.dart';
 enum _ConfigMode { visual, yaml }
 
 /// Ventana flotante / modal para editar o visualizar archivos YAML de Reverse SQL (RSQL).
-/// Permite alternar entre Formulario Visual Estructurado y Editor YAML con sincronización bidireccional.
+/// Permite alternar entre Formulario Visual Estructurado y Editor YAML corn sincronización bidireccional.
 /// Soporta arrastre, minimizado en dock de tarjetas, maximizado (F11) y cierre rápido (Esc).
 class ReverseSqlConfigDialog extends StatefulWidget {
   /// Contenido inicial YAML si ya existe, o null para usar plantilla inicial.

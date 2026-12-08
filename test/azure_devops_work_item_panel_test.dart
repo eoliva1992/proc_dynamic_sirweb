@@ -642,4 +642,122 @@ void main() {
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
   );
+
+  testWidgets(
+    'AzureDevOpsWorkItemPanel renderiza campos guiados por metadata (System Info, Repro Steps y oculta Criterios si el tipo no los define)',
+    (tester) async {
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems/501' &&
+              req.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 501,
+                    'rev': 3,
+                    'workItemType': 'Mesa de Ayuda',
+                    'title': 'Incidencia en facturación',
+                    'state': 'En Curso',
+                    'assignedTo': 'Elvis Oliva',
+                    'tags': const [],
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                  'description': '<p>Error al emitir factura</p>',
+                  'extraFields': const {},
+                  'relations': const [],
+                  'comments': const [],
+                  'attachments': const [],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/501/metadata') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Mesa de Ayuda',
+                  'project': 'SirWeb',
+                  'states': [
+                    {'name': 'En Curso', 'color': '007acc'},
+                    {'name': 'Cerrado', 'color': '107c10'},
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'System.Description',
+                      'name': 'Descripción',
+                      'type': 'html',
+                    },
+                    {
+                      'referenceName': 'Microsoft.VSTS.TCM.SystemInfo',
+                      'name': 'System Info',
+                      'type': 'html',
+                    },
+                    {
+                      'referenceName': 'Microsoft.VSTS.TCM.ReproSteps',
+                      'name': 'Pasos para reproducir',
+                      'type': 'html',
+                    },
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/501/pipelines') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': const [], 'releases': const []},
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AzureDevOpsWorkItemPanel(workItemId: 501)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Debe mostrar System Info y Repro Steps aunque vengan vacíos desde Azure DevOps
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is DevOpsMarkdownEditor &&
+              w.referenceName == 'Microsoft.VSTS.TCM.SystemInfo',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is DevOpsMarkdownEditor &&
+              w.referenceName == 'Microsoft.VSTS.TCM.ReproSteps',
+        ),
+        findsOneWidget,
+      );
+      // Criterios de Aceptación NO debe renderizarse porque Mesa de Ayuda no lo define en metadata
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is DevOpsMarkdownEditor &&
+              w.referenceName == 'Microsoft.VSTS.Common.AcceptanceCriteria',
+        ),
+        findsNothing,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
 }

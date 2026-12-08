@@ -1511,8 +1511,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                         child: FilledButton.icon(
                                           style: FilledButton.styleFrom(
                                             backgroundColor:
-                                                Colors.amber.shade700,
-                                            foregroundColor: Colors.black,
+                                                Colors.amber.shade800,
+                                            foregroundColor: Colors.white,
                                             visualDensity:
                                                 VisualDensity.compact,
                                             shape: RoundedRectangleBorder(
@@ -1591,8 +1591,8 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                     ),
                     FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: Colors.greenAccent.shade700,
-                        foregroundColor: Colors.black,
+                        backgroundColor: Colors.green.shade700,
+                        foregroundColor: Colors.white,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
@@ -1606,7 +1606,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                               height: 16,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: Colors.black,
+                                color: Colors.white,
                               ),
                             )
                           : const Icon(Icons.cloud_upload_rounded, size: 18),
@@ -1852,7 +1852,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
     final ordered = <_ArtifactItem>[];
     for (final orderItem in widget.ticket.resolvedExecutionOrder()) {
-      final bucket = bucketsByKey[orderItem.identityKey];
+      final bucket = bucketsByKey[orderItem.baseIdentityKey];
       if (bucket != null && bucket.isNotEmpty) {
         final matched = bucket.removeAt(0);
         ordered.add(matched.copyWithOrder(ordered.length + 1));
