@@ -779,10 +779,7 @@ class NotificationService {
 
       for (final g in groupsToDelete) {
         final uri = Uri.parse('$baseUrl$apiBasePath').replace(
-          queryParameters: {
-            'grupo': g,
-            'soloLeidas': soloLeidas.toString(),
-          },
+          queryParameters: {'grupo': g, 'soloLeidas': soloLeidas.toString()},
         );
 
         final response = await _httpClient.delete(uri).timeout(requestTimeout);
@@ -800,7 +797,8 @@ class NotificationService {
           }
         } else {
           final err =
-              parsed.error ?? 'No se pudieron eliminar las notificaciones ($g).';
+              parsed.error ??
+              'No se pudieron eliminar las notificaciones ($g).';
           errors.add(err);
           AppLog.instance.warning(
             'Error al eliminar notificaciones ($g, soloLeidas=$soloLeidas): $err',
@@ -895,7 +893,8 @@ class NotificationService {
     if (idsByGroup.isEmpty) {
       return const NotificationBulkDeleteResult(
         success: false,
-        error: 'No se pudo determinar el grupo de las notificaciones seleccionadas.',
+        error:
+            'No se pudo determinar el grupo de las notificaciones seleccionadas.',
       );
     }
 
@@ -916,10 +915,7 @@ class NotificationService {
             .post(
               uri,
               headers: const {'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'grupo': targetGroup,
-                'ids': batchIds,
-              }),
+              body: jsonEncode({'grupo': targetGroup, 'ids': batchIds}),
             )
             .timeout(requestTimeout);
 
@@ -959,7 +955,9 @@ class NotificationService {
           success: false,
           error: errors.join(' | '),
           cantidad: totalEliminadas,
-          solicitadas: totalSolicitadas > 0 ? totalSolicitadas : cleanIds.length,
+          solicitadas: totalSolicitadas > 0
+              ? totalSolicitadas
+              : cleanIds.length,
         );
       }
 
@@ -1002,10 +1000,7 @@ class NotificationService {
       }
     } catch (_) {}
 
-    return NotificationBulkDeleteResult(
-      success: false,
-      error: fallbackError,
-    );
+    return NotificationBulkDeleteResult(success: false, error: fallbackError);
   }
 
   /// Limpia todo el historial de notificaciones en memoria.

@@ -274,10 +274,16 @@ void main() {
         expect(result.success, isTrue);
         expect(result.cantidad, equals(1));
         expect(result.message, equals('1 notificación(es) eliminada(s).'));
-        expect(service.notifications.value.map((n) => n.id), equals(['unread-1']));
+        expect(
+          service.notifications.value.map((n) => n.id),
+          equals(['unread-1']),
+        );
         expect(service.unreadCount.value, equals(1));
         expect(requests.length, equals(1));
-        expect(requests.first.url.queryParameters['soloLeidas'], equals('true'));
+        expect(
+          requests.first.url.queryParameters['soloLeidas'],
+          equals('true'),
+        );
       },
     );
 
@@ -360,8 +366,14 @@ void main() {
         expect(
           bodies,
           containsAll([
-            {'grupo': 'EOLIVA', 'ids': ['id-1']},
-            {'grupo': NotificationService.devOpsPasesGroup, 'ids': ['id-2']},
+            {
+              'grupo': 'EOLIVA',
+              'ids': ['id-1'],
+            },
+            {
+              'grupo': NotificationService.devOpsPasesGroup,
+              'ids': ['id-2'],
+            },
           ]),
         );
       },
