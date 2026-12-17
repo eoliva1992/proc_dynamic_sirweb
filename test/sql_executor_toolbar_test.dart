@@ -49,6 +49,36 @@ void main() {
   );
 
   testWidgets(
+    'HeroExecuteBtn actualiza cronómetro con ValueNotifier y limpia recursos al desmontar',
+    (tester) async {
+      final startedAt = DateTime.now().subtract(const Duration(seconds: 2));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HeroExecuteBtn(
+              running: true,
+              runStartedAt: startedAt,
+              onPressed: () {},
+              onCancel: () {},
+              tooltip: 'Ejecutar',
+            ),
+          ),
+        ),
+      );
+
+      expect(find.textContaining('Detener ('), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.textContaining('Detener (2.'), findsOneWidget);
+
+      // Desmontar en medio del ticker no debe lanzar excepciones.
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump(const Duration(milliseconds: 250));
+    },
+  );
+
+  testWidgets(
     'SqlExecutorToolbar muestra selector de timeout y permite cambiar el valor',
     (tester) async {
       int? selectedTimeout;

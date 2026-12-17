@@ -3,6 +3,7 @@
 library;
 
 import '../models/sql_execution.dart';
+import '../utils/sql_plus_line_wrapper.dart';
 
 /// Tipos de dato que se tratan como numéricos (sin comillas) al generar SQL.
 bool _isNumericType(String dataType) {
@@ -27,25 +28,7 @@ String _sqlLiteral(dynamic value, String dataType) {
   if (_isDateType(dataType)) return _dateLiteral(value, dataType);
 
   final isClob = dataType.toUpperCase().contains('CLOB');
-  final str = value.toString();
-
-  // Fragmentación de cadenas largas o tipo CLOB para evitar ORA-01704
-  const chunkSize = 3000;
-  if (str.length > chunkSize) {
-    final parts = <String>[];
-    for (var i = 0; i < str.length; i += chunkSize) {
-      final end = (i + chunkSize < str.length) ? i + chunkSize : str.length;
-      final chunk = str.substring(i, end).replaceAll("'", "''");
-      parts.add("TO_CLOB('$chunk')");
-    }
-    return parts.join(' || ');
-  }
-
-  final escaped = str.replaceAll("'", "''");
-  if (isClob) {
-    return "TO_CLOB('$escaped')";
-  }
-  return "'$escaped'";
+  return formatSqlStringOrClobWrapped(value.toString(), isClob: isClob);
 }
 
 /// Normaliza el valor a `YYYY-MM-DD HH24:MI:SS[.FF6]` o `DD/MM/YYYY HH24:MI:SS`
@@ -116,15 +99,30 @@ String generateInsert(
   SqlQueryResult result,
   List<int> rowIndexes,
 ) {
-  final cols = result.columns.map((c) => c.name).join(', ');
+  final insertPrefix = 'INSERT INTO $table (';
+  final cols = joinSqlItemsWrapped(
+    result.columns.map((c) => c.name),
+    firstLinePrefixLength: insertPrefix.length,
+  );
+  final header = '$insertPrefix$cols)';
+  final headerLastLen = sqlLastLineLength(header);
+  final valuesOnNewLine =
+      header.contains('\n') ||
+      headerLastLen + ' VALUES ('.length >= kSqlPlusSafeMaxLineLength;
+  final valuesPrefix = valuesOnNewLine ? '\nVALUES (' : ' VALUES (';
   final buf = StringBuffer();
   for (final idx in rowIndexes) {
     final row = result.rows[idx];
-    final values = [
-      for (var i = 0; i < result.columns.length; i++)
-        _sqlLiteral(row[i], result.columns[i].dataType),
-    ].join(', ');
-    buf.writeln('INSERT INTO $table ($cols) VALUES ($values);');
+    final values = joinSqlItemsWrapped(
+      [
+        for (var i = 0; i < result.columns.length; i++)
+          _sqlLiteral(row[i], result.columns[i].dataType),
+      ],
+      firstLinePrefixLength: valuesOnNewLine
+          ? 'VALUES ('.length
+          : headerLastLen + ' VALUES ('.length,
+    );
+    buf.writeln('$header$valuesPrefix$values);');
   }
   return buf.toString().trimRight();
 }
@@ -154,9 +152,29 @@ String generateUpdate(
       }
     }
     if (whereParts.isEmpty) continue;
+    final updatePrefix = 'UPDATE $table SET ';
+    final setStr = joinSqlItemsWrapped(
+      setParts,
+      firstLinePrefixLength: updatePrefix.length,
+    );
+    final setSection = '$updatePrefix$setStr';
+    final setLastLen = sqlLastLineLength(setSection);
+    final singleLineWhere = whereParts.join(' AND ');
+    final whereOnNewLine =
+        setSection.contains('\n') ||
+        setLastLen + ' WHERE '.length + singleLineWhere.length + 1 >
+            kSqlPlusSafeMaxLineLength;
+    final whereStr = joinSqlItemsWrapped(
+      whereParts,
+      separator: ' AND ',
+      firstLinePrefixLength: whereOnNewLine
+          ? 'WHERE '.length
+          : setLastLen + ' WHERE '.length,
+    );
     buf.writeln(
-      'UPDATE $table SET ${setParts.join(', ')} '
-      'WHERE ${whereParts.join(' AND ')};',
+      whereOnNewLine
+          ? '$setSection\nWHERE $whereStr;'
+          : '$setSection WHERE $whereStr;',
     );
   }
   return buf.toString().trimRight();
@@ -188,19 +206,52 @@ String generateMerge(
       }
     }
     if (onParts.isEmpty) continue;
-    final cols = result.columns.map((c) => c.name).join(', ');
-    final sourceCols = result.columns.map((c) => 's.${c.name}').join(', ');
+    final insertPrefix = 'WHEN NOT MATCHED THEN INSERT (';
+    final cols = joinSqlItemsWrapped(
+      result.columns.map((c) => c.name),
+      firstLinePrefixLength: insertPrefix.length,
+    );
+    final insertHeader = '$insertPrefix$cols)';
+    final insertLastLen = sqlLastLineLength(insertHeader);
+    final valuesOnNewLine =
+        insertHeader.contains('\n') ||
+        insertLastLen + ' VALUES ('.length >= kSqlPlusSafeMaxLineLength;
+    final valuesPrefix = valuesOnNewLine ? '\n  VALUES (' : ' VALUES (';
+    final sourceCols = joinSqlItemsWrapped(
+      result.columns.map((c) => 's.${c.name}'),
+      firstLinePrefixLength: valuesOnNewLine
+          ? '  VALUES ('.length
+          : insertLastLen + ' VALUES ('.length,
+    );
+
+    final selectStr = joinSqlItemsWrapped(
+      selectParts,
+      firstLinePrefixLength: 'USING (SELECT '.length,
+    );
+    final usingLine = 'USING (SELECT $selectStr';
+    final usingSuffix =
+        sqlLastLineLength(usingLine) + ' FROM DUAL) s'.length >
+            kSqlPlusSafeMaxLineLength
+        ? '\n  FROM DUAL) s'
+        : ' FROM DUAL) s';
+
+    final onStr = joinSqlItemsWrapped(
+      onParts,
+      separator: ' AND ',
+      firstLinePrefixLength: 'ON ('.length,
+    );
+
     // Si todas las columnas son clave no hay nada para el UPDATE SET: ese
     // WHEN MATCHED se omite (si no, queda "UPDATE SET ;", SQL inválido).
     final whenMatched = updateParts.isEmpty
         ? ''
-        : 'WHEN MATCHED THEN UPDATE SET ${updateParts.join(', ')}\n';
+        : 'WHEN MATCHED THEN UPDATE SET ${joinSqlItemsWrapped(updateParts, firstLinePrefixLength: 'WHEN MATCHED THEN UPDATE SET '.length)}\n';
     buf.writeln(
       'MERGE INTO $table t\n'
-      'USING (SELECT ${selectParts.join(', ')} FROM DUAL) s\n'
-      'ON (${onParts.join(' AND ')})\n'
+      '$usingLine$usingSuffix\n'
+      'ON ($onStr)\n'
       '$whenMatched'
-      'WHEN NOT MATCHED THEN INSERT ($cols) VALUES ($sourceCols);',
+      '$insertHeader$valuesPrefix$sourceCols);',
     );
   }
   return buf.toString().trimRight();

@@ -176,6 +176,11 @@ class _EjecutarProcedimientoModalState
   List<_CampoEjecucion> get _camposEspecificosConfig =>
       _kCamposPorConfiguracion[widget.inConfiguracion ?? ''] ?? const [];
 
+  final GlobalKey _tourParamsKey = GlobalKey();
+  final GlobalKey _tourRunBtnKey = GlobalKey();
+  final GlobalKey _tourResultKey = GlobalKey();
+  VoidCallback? _startWindowTour;
+
   @override
   void initState() {
     super.initState();
@@ -839,145 +844,156 @@ class _EjecutarProcedimientoModalState
       top = ((size.height - h) / 2 + _position.dy).clamp(0.0, size.height - h);
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximize,
-        const SingleActivator(LogicalKeyboardKey.escape): _cerrar,
-        const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
-            unawaited(_ejecutar()),
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.executeDynamicProc,
+      welcomeStep: TourCatalog.welcomeExecuteDynamic,
+      keysProvider: () => [_tourParamsKey, _tourRunBtnKey, _tourResultKey],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximize,
+            const SingleActivator(LogicalKeyboardKey.escape): _cerrar,
+            const SingleActivator(
+              LogicalKeyboardKey.enter,
+              control: true,
+            ): () =>
+                unawaited(_ejecutar()),
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 12),
                         ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: widget.cdProcedimiento,
-                          icon: Icons.play_circle_outline_rounded,
-                          accentColor: _accent,
-                          badge: _ambiente,
-                          onRestore: _toggleMinimize,
-                          onClose: _cerrar,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: w,
-                            height: h,
-                            child: Column(
-                              children: [
-                                _buildHeader(isDark),
-                                if (!_minimized)
-                                  Expanded(child: _buildBody(isDark, w)),
-                              ],
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.18,
                             ),
+                            blurRadius: _minimized ? 16 : 40,
+                            offset: Offset(0, _minimized ? 4 : 16),
                           ),
-                        ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: widget.cdProcedimiento,
+                              icon: Icons.play_circle_outline_rounded,
+                              accentColor: _accent,
+                              badge: _ambiente,
+                              onRestore: _toggleMinimize,
+                              onClose: _cerrar,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: w,
+                                height: h,
+                                child: Column(
+                                  children: [
+                                    _buildHeader(isDark),
+                                    if (!_minimized)
+                                      Expanded(child: _buildBody(isDark, w)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
                 ),
-              ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 44,
+                    width: 10,
+                    height: h - 54,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalW = (_modalW! + d.delta.dx).clamp(
+                            560.0,
+                            size.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: w - 32,
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalH = (_modalH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalW = (_modalW! + d.delta.dx).clamp(
+                            560.0,
+                            size.width - 40,
+                          );
+                          _modalH = (_modalH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(painter: _GripPainter(gripColor)),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 44,
-                width: 10,
-                height: h - 54,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalW = (_modalW! + d.delta.dx).clamp(
-                        560.0,
-                        size.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: w - 32,
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalH = (_modalH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalW = (_modalW! + d.delta.dx).clamp(
-                        560.0,
-                        size.width - 40,
-                      );
-                      _modalH = (_modalH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: _GripPainter(gripColor)),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -1103,6 +1119,12 @@ class _EjecutarProcedimientoModalState
                   ),
                 ),
               if (!_minimized)
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de ejecución de procedimiento',
+                  style: TourHelpButtonStyle.headerAdaptive,
+                ),
+              if (!_minimized)
                 IconButton(
                   icon: const Icon(Icons.save_alt_rounded, size: 17),
                   tooltip: 'Exportar toda la ejecución (JSON)',
@@ -1184,8 +1206,18 @@ class _EjecutarProcedimientoModalState
     // ilegibles: se apila el formulario arriba del resultado.
     final compacto = width < 760;
 
-    final params = _buildParametros(isDark, borderColor);
-    final resultado = _buildResultado(isDark, borderColor);
+    final params = GuidedShowcase(
+      showcaseKey: _tourParamsKey,
+      step: TourCatalog.execDynContext,
+      targetPadding: EdgeInsets.zero,
+      child: _buildParametros(isDark, borderColor),
+    );
+    final resultado = GuidedShowcase(
+      showcaseKey: _tourResultKey,
+      step: TourCatalog.execDynRun,
+      targetPadding: EdgeInsets.zero,
+      child: _buildResultado(isDark, borderColor),
+    );
 
     if (compacto) {
       return Column(
@@ -1385,21 +1417,25 @@ class _EjecutarProcedimientoModalState
                           ),
                         ],
                       )
-                    : FilledButton.icon(
-                        onPressed: () => unawaited(_ejecutar()),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: _accent,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(6),
+                    : GuidedShowcase(
+                        showcaseKey: _tourRunBtnKey,
+                        step: TourCatalog.execDynRun,
+                        child: FilledButton.icon(
+                          onPressed: () => unawaited(_ejecutar()),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: _accent,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(6),
+                            ),
                           ),
-                        ),
-                        icon: const Icon(Icons.play_arrow_rounded, size: 17),
-                        label: const Text(
-                          'Ejecutar (Ctrl+Enter)',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
+                          icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                          label: const Text(
+                            'Ejecutar (Ctrl+Enter)',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),

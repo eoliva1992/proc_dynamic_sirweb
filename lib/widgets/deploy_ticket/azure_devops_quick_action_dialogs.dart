@@ -11,6 +11,7 @@ import '../floating_window.dart'
         FloatingWindowSlots,
         MinimizedWindowCard,
         WindowGripPainter,
+        showFloatingDialog,
         showFloatingWindowResult;
 import 'azure_devops_auth_dialog.dart';
 import 'devops_markdown_editor.dart';
@@ -669,25 +670,22 @@ Future<String?> _uploadQuickInlineImage({
   required int workItemId,
   required String fileName,
   required Uint8List bytes,
-  int? expectedRev,
-  VoidCallback? onUploaded,
+  String? project,
 }) async {
   try {
-    final att = await AzureDevOpsService.instance.uploadAttachment(
-      workItemId,
+    final att = await AzureDevOpsService.instance.uploadInlineAttachment(
       fileName: fileName,
       bytes: bytes,
-      expectedRev: expectedRev,
-      notificarInvolucrados: false,
+      project: project,
+      workItemId: workItemId,
     );
-    onUploaded?.call();
     if (att.url.trim().isEmpty) {
       AppToast.warning(
-        'La imagen "$fileName" se adjuntó pero Azure DevOps no devolvió su URL.',
+        'La imagen "$fileName" se subió pero Azure DevOps no devolvió su URL.',
       );
       return null;
     }
-    AppToast.success('Imagen "$fileName" adjuntada e insertada.');
+    AppToast.success('Imagen "$fileName" subida e insertada.');
     return att.url;
   } on AzureDevOpsApiException catch (e) {
     if (e.isAuthError && context.mounted) {
@@ -701,8 +699,7 @@ Future<String?> _uploadQuickInlineImage({
           workItemId: workItemId,
           fileName: fileName,
           bytes: bytes,
-          expectedRev: expectedRev,
-          onUploaded: onUploaded,
+          project: project,
         );
       }
       return null;
@@ -1477,7 +1474,7 @@ class _AzureDevOpsStateChangeDialogState
                     workItemId: widget.workItemId,
                     fileName: fileName,
                     bytes: bytes,
-                    expectedRev: _detail?.summary.rev,
+                    project: _detail?.summary.project,
                   ),
                   onChanged: () => setState(() {}),
                 ),
@@ -1741,7 +1738,7 @@ class _AzureDevOpsStateChangeDialogState
                             workItemId: widget.workItemId,
                             fileName: fileName,
                             bytes: bytes,
-                            expectedRev: _detail?.summary.rev,
+                            project: _detail?.summary.project,
                           ),
                       onChanged: () => setState(() {}),
                     ),
@@ -1898,7 +1895,13 @@ class _AzureDevOpsCertificationDialogState
 
     setState(() => _submitting = true);
     try {
-      final valueToSend = _origWasHtml
+      final saveAsHtml = shouldSaveDevOpsFieldAsHtml(
+        fieldType: certField.type,
+        originalWasHtml: _origWasHtml,
+        currentMarkdown: currentText,
+        hasAllowedValues: certField.allowedValues.isNotEmpty,
+      );
+      final valueToSend = saveAsHtml
           ? markdownToDevOpsHtml(currentText)
           : currentText;
       final updated = await AzureDevOpsService.instance.actualizarWorkItem(
@@ -2116,7 +2119,7 @@ class _AzureDevOpsCertificationDialogState
                     workItemId: widget.workItemId,
                     fileName: fileName,
                     bytes: bytes,
-                    expectedRev: _detail?.summary.rev,
+                    project: _detail?.summary.project,
                   ),
                   onChanged: () => setState(() {}),
                   footer: certField.allowedValues.isEmpty
@@ -2163,7 +2166,7 @@ class _AzureDevOpsCertificationDialogState
                             workItemId: widget.workItemId,
                             fileName: fileName,
                             bytes: bytes,
-                            expectedRev: _detail?.summary.rev,
+                            project: _detail?.summary.project,
                           ),
                       onChanged: () => setState(() {}),
                     ),
@@ -2326,6 +2329,7 @@ class _AzureDevOpsCommentsDialogState
 
   bool _loading = true;
   bool _submitting = false;
+  int? _deletingCommentId;
   bool _notificar = true;
   bool _editorExpanded = false;
   bool _didMutate = false;
@@ -2412,7 +2416,7 @@ class _AzureDevOpsCommentsDialogState
     setState(() => _submitting = true);
     try {
       final htmlComment = markdownToDevOpsHtml(text);
-      await AzureDevOpsService.instance.agregarComentario(
+      final created = await AzureDevOpsService.instance.agregarComentario(
         widget.workItemId,
         comentario: htmlComment,
         ticketDespliegueId: widget.ticketDespliegueId,
@@ -2426,8 +2430,12 @@ class _AzureDevOpsCommentsDialogState
       AppToast.success(
         'Comentario agregado al Work Item #${widget.workItemId}',
       );
-      await _loadData(scrollToEnd: true);
-      if (!mounted) return;
+      final current = _detail;
+      if (current != null) {
+        setState(() {
+          _detail = current.copyWith(comments: [...current.comments, created]);
+        });
+      }
       _scrollToBottom(animated: true);
     } on AzureDevOpsApiException catch (e) {
       if (!mounted) return;
@@ -2448,6 +2456,100 @@ class _AzureDevOpsCommentsDialogState
       AppToast.error(e.toString().replaceFirst('Exception: ', ''));
     } finally {
       if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _deleteComment(AzureDevOpsComment comment) async {
+    final commentId = comment.id;
+    if (commentId <= 0 || _deletingCommentId != null) return;
+
+    final own = _isOwnComment(comment);
+    final author =
+        comment.createdBy ?? comment.createdByEmail ?? 'otro usuario';
+    final confirmed = await showFloatingDialog<bool>(
+      context,
+      (ctx, close) => AlertDialog(
+        title: const Text('Eliminar comentario'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '¿Seguro que deseas eliminar este comentario del Work Item? '
+              'Esta acción no se puede deshacer.',
+            ),
+            if (!own) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Este comentario pertenece a otro usuario ($author).',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(ctx).colorScheme.error,
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => close(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => close(true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _deletingCommentId = commentId);
+    try {
+      await AzureDevOpsService.instance.eliminarComentario(
+        widget.workItemId,
+        commentId,
+        ticketDespliegueId: widget.ticketDespliegueId,
+        notificarInvolucrados: _notificar,
+      );
+      if (!mounted) return;
+      _didMutate = true;
+      widget.onMutated?.call();
+      final current = _detail;
+      if (current != null) {
+        setState(() {
+          _detail = current.copyWith(
+            comments: current.comments
+                .where((item) => item.id != commentId)
+                .toList(),
+          );
+        });
+      }
+      AppToast.success('Comentario eliminado');
+    } on AzureDevOpsApiException catch (e) {
+      if (!mounted) return;
+      if (e.isAuthError) {
+        final renewed = await AzureDevOpsAuthDialog.show(
+          context,
+          renewalReason: e.message,
+        );
+        if (renewed == true && mounted) {
+          setState(() => _deletingCommentId = null);
+          await _deleteComment(comment);
+          return;
+        }
+      }
+      AppToast.error(e.message);
+    } catch (e) {
+      if (!mounted) return;
+      AppToast.error(e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _deletingCommentId = null);
     }
   }
 
@@ -2726,6 +2828,39 @@ class _AzureDevOpsCommentsDialogState
                                   );
                                 },
                               ),
+                              if (c.id > 0)
+                                _deletingCommentId == c.id
+                                    ? const Padding(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                        ),
+                                        child: SizedBox(
+                                          width: 13,
+                                          height: 13,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 1.8,
+                                          ),
+                                        ),
+                                      )
+                                    : IconButton(
+                                        tooltip: 'Eliminar comentario',
+                                        visualDensity: VisualDensity.compact,
+                                        constraints: const BoxConstraints(
+                                          minWidth: 24,
+                                          minHeight: 24,
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 14,
+                                          color: cs.error.withValues(
+                                            alpha: 0.85,
+                                          ),
+                                        ),
+                                        onPressed: _deletingCommentId != null
+                                            ? null
+                                            : () => _deleteComment(c),
+                                      ),
                             ],
                           ),
                         ),
@@ -2871,7 +3006,7 @@ class _AzureDevOpsCommentsDialogState
           workItemId: widget.workItemId,
           fileName: fileName,
           bytes: bytes,
-          expectedRev: _detail?.summary.rev,
+          project: _detail?.summary.project,
         ),
         onChanged: () => setState(() {}),
         footer: footerRow,
@@ -2932,7 +3067,26 @@ class _AzureDevOpsCommentsDialogState
         ),
       ],
       child: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.5,
+                      color: cs.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Cargando comentarios...',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            )
           : _error != null
           ? Center(
               child: Padding(

@@ -19,6 +19,7 @@ class DeployTicketOrderTab extends StatefulWidget {
   final VoidCallback onResetDefaultOrder;
   final bool isDark;
   final DeployTicket? ticket;
+  final ValueChanged<DeployTicketOrderItem>? onOpenItem;
 
   const DeployTicketOrderTab({
     super.key,
@@ -27,6 +28,7 @@ class DeployTicketOrderTab extends StatefulWidget {
     required this.onResetDefaultOrder,
     required this.isDark,
     this.ticket,
+    this.onOpenItem,
   });
 
   @override
@@ -135,11 +137,28 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
     widget.onChanged(_renumber(next));
   }
 
+  void _toggleExcluded(int index, bool included) {
+    if (index < 0 || index >= widget.items.length) return;
+    final next = List<DeployTicketOrderItem>.from(widget.items);
+    next[index] = next[index].copyWith(excluido: !included);
+    widget.onChanged(_renumber(next));
+  }
+
+  void _setAllExcluded(bool excluded) {
+    if (widget.items.isEmpty) return;
+    final next = widget.items
+        .map((item) => item.copyWith(excluido: excluded))
+        .toList();
+    widget.onChanged(_renumber(next));
+  }
+
   static List<DeployTicketOrderItem> _renumber(
     List<DeployTicketOrderItem> list,
   ) {
+    var nextActiveOrder = 1;
     return [
-      for (var i = 0; i < list.length; i++) list[i].copyWith(nuOrden: i + 1),
+      for (final item in list)
+        item.copyWith(nuOrden: item.excluido ? 0 : nextActiveOrder++),
     ];
   }
 
@@ -205,8 +224,10 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
           })
         >[];
 
+    var nextActiveOrder = 1;
     for (var i = 0; i < widget.items.length; i++) {
       final item = widget.items[i];
+      final effectiveOrder = item.excluido ? 0 : nextActiveOrder++;
       final cat = item.categoria.trim().toUpperCase();
       if (cat == 'RSQL' && item.splitPart != null) {
         final config = getConfigFor(item.nombre);
@@ -218,7 +239,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
         final isSplitTable =
             groupTables.length == 1 && groupTables.first.splitFile == true;
         metas.add((
-          nuOrden: i + 1,
+          nuOrden: effectiveOrder,
           splitPart: item.splitPart,
           totalParts: groups.isEmpty ? 1 : groups.length,
           isSplitTable: isSplitTable,
@@ -226,7 +247,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
         ));
       } else {
         metas.add((
-          nuOrden: i + 1,
+          nuOrden: effectiveOrder,
           splitPart: null,
           totalParts: 1,
           isSplitTable: false,
@@ -278,6 +299,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
     final entries = <({int nuOrden, String categoria, String fileName})>[];
     for (var i = 0; i < widget.items.length; i++) {
       final item = widget.items[i];
+      if (item.excluido) continue;
       final cat = item.categoria.trim().toUpperCase();
       final name = item.nombre.trim();
       switch (cat) {
@@ -486,7 +508,8 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
           final splitSuffix = (cat == 'RSQL' && item.splitPart != null)
               ? '#P${item.splitPart}'
               : '';
-          return '$cat|$name$splitSuffix';
+          final excludedPrefix = item.excluido ? '!' : '';
+          return '$excludedPrefix$cat|$name$splitSuffix';
         })
         .join(',');
     return 'ORDEN:$formatted';
@@ -502,6 +525,8 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
         : Colors.black.withValues(alpha: 0.08);
     final rowMetas = _computeRowMetas();
     final hasAnySplit = rowMetas.any((m) => m.splitPart != null);
+    final activeCount = widget.items.where((e) => !e.excluido).length;
+    final excludedCount = widget.items.length - activeCount;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -521,16 +546,62 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Orden General de Ejecución (NU_ORDEN)',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: cs.onSurface,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'Orden General de Ejecución (NU_ORDEN)',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: cs.onSurface,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (widget.items.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: excludedCount > 0
+                                  ? Colors.orange.withValues(
+                                      alpha: isDark ? 0.2 : 0.12,
+                                    )
+                                  : cs.primary.withValues(
+                                      alpha: isDark ? 0.22 : 0.12,
+                                    ),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: excludedCount > 0
+                                    ? Colors.orange.withValues(alpha: 0.45)
+                                    : cs.primary.withValues(alpha: 0.35),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              excludedCount > 0
+                                  ? '$activeCount activos · $excludedCount excluidos'
+                                  : '$activeCount activos',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: excludedCount > 0
+                                    ? (isDark
+                                          ? Colors.orange.shade200
+                                          : Colors.orange.shade900)
+                                    : cs.primary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                     Text(
-                      'Arrastra los scripts para definir en qué secuencia se ejecutarán en el pase y cómo saldrán numerados en el .xlsx.',
+                      'Arrastra los scripts para definir su secuencia y desmarca los que desees excluir del pase, .xlsx y preselección de Push.',
                       style: TextStyle(
                         fontSize: 11.2,
                         color: cs.onSurfaceVariant,
@@ -540,6 +611,37 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                 ),
               ),
               const SizedBox(width: 8),
+              if (widget.items.isNotEmpty) ...[
+                Tooltip(
+                  message: excludedCount > 0
+                      ? 'Incluir todos los scripts en el pase'
+                      : 'Excluir todos los scripts del pase',
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('order_tab_toggle_all_excluded_btn'),
+                    onPressed: () => _setAllExcluded(excludedCount == 0),
+                    icon: Icon(
+                      excludedCount > 0
+                          ? Icons.done_all_rounded
+                          : Icons.remove_done_rounded,
+                      size: 15,
+                    ),
+                    label: Text(
+                      excludedCount > 0 ? 'Incluir todos' : 'Excluir todos',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
               OutlinedButton.icon(
                 onPressed: widget.items.isEmpty
                     ? null
@@ -560,7 +662,7 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                   _showPreview
                       ? 'Ocultar vista previa'
                       : (hasAnySplit
-                            ? 'Vista previa (${widget.items.length} SQL)'
+                            ? 'Vista previa ($activeCount SQL)'
                             : 'Vista previa'),
                   style: const TextStyle(fontSize: 11.5),
                 ),
@@ -675,11 +777,14 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                   itemBuilder: (context, index) {
                     final item = widget.items[index];
                     final meta = rowMetas[index];
+                    final isExcluded = item.excluido;
                     final catUpper = item.categoria.trim().toUpperCase();
                     final catColor = _colorForCategory(catUpper);
                     final isRsql = catUpper == 'RSQL';
                     final isSplitPart = isRsql && meta.splitPart != null;
-                    final orderLabel = '#${meta.nuOrden}';
+                    final orderLabel = isExcluded
+                        ? 'Excluido'
+                        : '#${meta.nuOrden}';
                     final displayName =
                         isRsql &&
                             !item.nombre.toLowerCase().endsWith('.yaml') &&
@@ -699,19 +804,48 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                           vertical: 8,
                         ),
                         decoration: BoxDecoration(
-                          color: cardBg,
+                          color: isExcluded
+                              ? (isDark
+                                    ? const Color(0xFF181A20)
+                                    : Colors.grey.shade100)
+                              : cardBg,
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(
-                            color: isSplitPart
-                                ? Colors.amber.withValues(
-                                    alpha: isDark ? 0.35 : 0.45,
+                            color: isExcluded
+                                ? Colors.orange.withValues(
+                                    alpha: isDark ? 0.28 : 0.35,
                                   )
-                                : borderColor,
+                                : (isSplitPart
+                                      ? Colors.amber.withValues(
+                                          alpha: isDark ? 0.35 : 0.45,
+                                        )
+                                      : borderColor),
                             width: 0.9,
                           ),
                         ),
                         child: Row(
                           children: [
+                            Tooltip(
+                              message: isExcluded
+                                  ? 'Script excluido del pase (clic para incluir)'
+                                  : 'Script incluido en el pase (clic para excluir)',
+                              child: SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: Checkbox(
+                                  key: ValueKey(
+                                    'order_item_checkbox_${item.identityKey}',
+                                  ),
+                                  value: !isExcluded,
+                                  visualDensity: VisualDensity.compact,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  onChanged: (val) =>
+                                      _toggleExcluded(index, val ?? true),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
                             Expanded(
                               child: ReorderableDragStartListener(
                                 index: index,
@@ -737,12 +871,14 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                         ),
                                         const SizedBox(width: 6),
                                         Tooltip(
-                                          message: isSplitPart
-                                              ? 'NU_ORDEN ${meta.nuOrden} (parte P${meta.splitPart} de ${meta.totalParts})'
-                                              : 'NU_ORDEN ${meta.nuOrden}',
+                                          message: isExcluded
+                                              ? 'Excluido: no se exporta ni consume NU_ORDEN'
+                                              : (isSplitPart
+                                                    ? 'NU_ORDEN ${meta.nuOrden} (parte P${meta.splitPart} de ${meta.totalParts})'
+                                                    : 'NU_ORDEN ${meta.nuOrden}'),
                                           child: Container(
-                                            constraints: const BoxConstraints(
-                                              minWidth: 32,
+                                            constraints: BoxConstraints(
+                                              minWidth: isExcluded ? 58 : 32,
                                             ),
                                             alignment: Alignment.center,
                                             padding: const EdgeInsets.symmetric(
@@ -750,37 +886,58 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                               vertical: 3,
                                             ),
                                             decoration: BoxDecoration(
-                                              color: isDark
-                                                  ? const Color(0xFF16181D)
-                                                  : Colors.grey.shade200,
+                                              color: isExcluded
+                                                  ? Colors.orange.withValues(
+                                                      alpha: isDark
+                                                          ? 0.18
+                                                          : 0.12,
+                                                    )
+                                                  : (isDark
+                                                        ? const Color(
+                                                            0xFF16181D,
+                                                          )
+                                                        : Colors.grey.shade200),
                                               borderRadius:
                                                   BorderRadius.circular(5),
                                               border: Border.all(
-                                                color: isSplitPart
-                                                    ? Colors.amber.withValues(
-                                                        alpha: 0.55,
+                                                color: isExcluded
+                                                    ? Colors.orange.withValues(
+                                                        alpha: 0.5,
                                                       )
-                                                    : (isDark
-                                                          ? Colors.white12
-                                                          : Colors
-                                                                .grey
-                                                                .shade300),
+                                                    : (isSplitPart
+                                                          ? Colors.amber
+                                                                .withValues(
+                                                                  alpha: 0.55,
+                                                                )
+                                                          : (isDark
+                                                                ? Colors.white12
+                                                                : Colors
+                                                                      .grey
+                                                                      .shade300)),
                                               ),
                                             ),
                                             child: Text(
                                               orderLabel,
                                               style: TextStyle(
-                                                fontSize: 11,
+                                                fontSize: isExcluded ? 10 : 11,
                                                 fontWeight: FontWeight.w700,
-                                                color: isSplitPart
+                                                color: isExcluded
                                                     ? (isDark
                                                           ? Colors
-                                                                .amberAccent
-                                                                .shade100
+                                                                .orange
+                                                                .shade200
                                                           : Colors
-                                                                .amber
+                                                                .orange
                                                                 .shade900)
-                                                    : cs.onSurface,
+                                                    : (isSplitPart
+                                                          ? (isDark
+                                                                ? Colors
+                                                                      .amberAccent
+                                                                      .shade100
+                                                                : Colors
+                                                                      .amber
+                                                                      .shade900)
+                                                          : cs.onSurface),
                                               ),
                                             ),
                                           ),
@@ -788,32 +945,36 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                         const SizedBox(width: 10),
                                         Tooltip(
                                           message: _labelForCategory(catUpper),
-                                          child: Container(
-                                            width: 52,
-                                            alignment: Alignment.center,
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 6,
-                                              vertical: 3,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: catColor.withValues(
-                                                alpha: 0.14,
-                                              ),
-                                              borderRadius:
-                                                  BorderRadius.circular(5),
-                                              border: Border.all(
+                                          child: Opacity(
+                                            opacity: isExcluded ? 0.5 : 1.0,
+                                            child: Container(
+                                              width: 52,
+                                              alignment: Alignment.center,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                    vertical: 3,
+                                                  ),
+                                              decoration: BoxDecoration(
                                                 color: catColor.withValues(
-                                                  alpha: 0.35,
+                                                  alpha: 0.14,
                                                 ),
-                                                width: 0.7,
+                                                borderRadius:
+                                                    BorderRadius.circular(5),
+                                                border: Border.all(
+                                                  color: catColor.withValues(
+                                                    alpha: 0.35,
+                                                  ),
+                                                  width: 0.7,
+                                                ),
                                               ),
-                                            ),
-                                            child: Text(
-                                              catUpper,
-                                              style: TextStyle(
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w700,
-                                                color: catColor,
+                                              child: Text(
+                                                catUpper,
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: catColor,
+                                                ),
                                               ),
                                             ),
                                           ),
@@ -830,7 +991,16 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                                   style: TextStyle(
                                                     fontSize: 12.5,
                                                     fontWeight: FontWeight.w600,
-                                                    color: cs.onSurface,
+                                                    color: isExcluded
+                                                        ? cs.onSurfaceVariant
+                                                              .withValues(
+                                                                alpha: 0.65,
+                                                              )
+                                                        : cs.onSurface,
+                                                    decoration: isExcluded
+                                                        ? TextDecoration
+                                                              .lineThrough
+                                                        : null,
                                                   ),
                                                 ),
                                               ),
@@ -948,6 +1118,17 @@ class _DeployTicketOrderTabState extends State<DeployTicketOrderTab> {
                                 ),
                               ),
                             ),
+                            if (widget.onOpenItem != null)
+                              IconButton(
+                                icon: Icon(
+                                  Icons.open_in_new_rounded,
+                                  size: 15,
+                                  color: catColor,
+                                ),
+                                tooltip: 'Abrir "$displayName"',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => widget.onOpenItem!(item),
+                              ),
                             IconButton(
                               icon: const Icon(
                                 Icons.arrow_upward_rounded,

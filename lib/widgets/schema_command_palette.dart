@@ -6,8 +6,12 @@ import 'package:flutter/services.dart';
 import '../models/schema_source_search.dart';
 import '../services/schema_recents_service.dart';
 import '../services/schema_service.dart';
+import '../services/tour_service.dart';
 import 'code_editor_panel.dart' show showEjecutarLlamadaWindow;
 import 'constellation_background.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'schema_object_details_sheet.dart';
 import 'source_float_window.dart' show openSourceWindow;
 
@@ -422,62 +426,85 @@ class _SchemaCommandPaletteState extends State<_SchemaCommandPalette> {
     );
   }
 
+  final GlobalKey _tourSearchKey = GlobalKey();
+  final GlobalKey _tourResultsKey = GlobalKey();
+  VoidCallback? _startTourCallback;
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final items = _results;
 
-    return Center(
-      child: Material(
-        color: Colors.transparent,
-        child: Focus(
-          onKeyEvent: (node, event) {
-            if (_handleKeyEvent(event)) {
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: Container(
-            width: 620,
-            constraints: const BoxConstraints(maxHeight: 500),
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-              borderRadius: BorderRadius.circular(12),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.55 : 0.18),
-                  blurRadius: 48,
-                  offset: const Offset(0, 16),
+    return TourHost(
+      scope: TourScope.schemaCommandPalette,
+      welcomeStep: TourCatalog.welcomeSchemaPalette,
+      keysProvider: () => [_tourSearchKey, _tourResultsKey],
+      builder: (showcaseCtx, startTour) {
+        _startTourCallback = startTour;
+        return Center(
+          child: Material(
+            color: Colors.transparent,
+            child: Focus(
+              onKeyEvent: (node, event) {
+                if (_handleKeyEvent(event)) {
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: Container(
+                width: 620,
+                constraints: const BoxConstraints(maxHeight: 500),
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: isDark ? 0.55 : 0.18,
+                      ),
+                      blurRadius: 48,
+                      offset: const Offset(0, 16),
+                    ),
+                  ],
+                  border: Border.all(
+                    color: isDark
+                        ? const Color(0xFF3A3A3A)
+                        : const Color(0xFFDDE2EA),
+                  ),
                 ),
-              ],
-              border: Border.all(
-                color: isDark
-                    ? const Color(0xFF3A3A3A)
-                    : const Color(0xFFDDE2EA),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GuidedShowcase(
+                      showcaseKey: _tourSearchKey,
+                      step: TourCatalog.paletteInput,
+                      targetPadding: EdgeInsets.zero,
+                      child: _buildSearchField(isDark),
+                    ),
+                    Divider(
+                      height: 1,
+                      color: isDark
+                          ? const Color(0xFF3A3A3A)
+                          : const Color(0xFFE8E8E8),
+                    ),
+                    GuidedShowcase(
+                      showcaseKey: _tourResultsKey,
+                      step: TourCatalog.paletteResults,
+                      targetPadding: EdgeInsets.zero,
+                      child: items.isEmpty && _query.isEmpty
+                          ? _buildEmptyState(isDark)
+                          : items.isEmpty
+                          ? _buildNoResults(isDark)
+                          : _buildList(items, isDark),
+                    ),
+                    _buildFooter(isDark),
+                  ],
+                ),
               ),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _buildSearchField(isDark),
-                Divider(
-                  height: 1,
-                  color: isDark
-                      ? const Color(0xFF3A3A3A)
-                      : const Color(0xFFE8E8E8),
-                ),
-                if (items.isEmpty && _query.isEmpty)
-                  _buildEmptyState(isDark)
-                else if (items.isEmpty)
-                  _buildNoResults(isDark)
-                else
-                  _buildList(items, isDark),
-                _buildFooter(isDark),
-              ],
-            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -485,56 +512,70 @@ class _SchemaCommandPaletteState extends State<_SchemaCommandPalette> {
     return ConstellationHeader(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
       borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
-      child: TextField(
-        controller: _ctrl,
-        focusNode: _searchFocusNode,
-        autofocus: true,
-        style: TextStyle(
-          fontSize: 14,
-          fontFamily: 'Consolas',
-          color: isDark ? const Color(0xFFD4D4D4) : Colors.black87,
-        ),
-        decoration: InputDecoration(
-          hintText: 'Buscar tablas, vistas, procedimientos...',
-          hintStyle: TextStyle(
-            fontSize: 13,
-            color: isDark ? Colors.white38 : Colors.black38,
-            fontFamily: 'Consolas',
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _ctrl,
+              focusNode: _searchFocusNode,
+              autofocus: true,
+              style: TextStyle(
+                fontSize: 14,
+                fontFamily: 'Consolas',
+                color: isDark ? const Color(0xFFD4D4D4) : Colors.black87,
+              ),
+              decoration: InputDecoration(
+                hintText: 'Buscar tablas, vistas, procedimientos...',
+                hintStyle: TextStyle(
+                  fontSize: 13,
+                  color: isDark ? Colors.white38 : Colors.black38,
+                  fontFamily: 'Consolas',
+                ),
+                prefixIcon: Icon(
+                  Icons.search_rounded,
+                  size: 20,
+                  color: isDark ? Colors.white38 : Colors.black38,
+                ),
+                suffixIcon: _query.isNotEmpty
+                    ? IconButton(
+                        icon: Icon(
+                          Icons.clear,
+                          size: 16,
+                          color: isDark ? Colors.white38 : Colors.black38,
+                        ),
+                        onPressed: () {
+                          _ctrl.clear();
+                          setState(() => _query = '');
+                        },
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
+                      )
+                    : null,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide.none,
+                ),
+                filled: true,
+                fillColor: isDark
+                    ? const Color(0xFF2D2D2D)
+                    : const Color(0xFFF5F7FA),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+              ),
+            ),
           ),
-          prefixIcon: Icon(
-            Icons.search_rounded,
-            size: 20,
-            color: isDark ? Colors.white38 : Colors.black38,
+          const SizedBox(width: 6),
+          TourHelpButton(
+            onPressed: () => _startTourCallback?.call(),
+            tooltip: 'Ver guía de la paleta de objetos',
+            style: TourHelpButtonStyle.headerAdaptive,
           ),
-          suffixIcon: _query.isNotEmpty
-              ? IconButton(
-                  icon: Icon(
-                    Icons.clear,
-                    size: 16,
-                    color: isDark ? Colors.white38 : Colors.black38,
-                  ),
-                  onPressed: () {
-                    _ctrl.clear();
-                    setState(() => _query = '');
-                  },
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                )
-              : null,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide.none,
-          ),
-          filled: true,
-          fillColor: isDark ? const Color(0xFF2D2D2D) : const Color(0xFFF5F7FA),
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 10,
-          ),
-        ),
+        ],
       ),
     );
   }

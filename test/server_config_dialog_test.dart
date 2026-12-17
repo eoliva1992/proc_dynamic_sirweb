@@ -28,6 +28,10 @@ void main() {
   testWidgets(
     'Pestaña de Historial de Auditoría muestra buscador interactivo y selector de ambiente',
     (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: ServerConfigDialog())),
       );
@@ -42,6 +46,27 @@ void main() {
       expect(find.text('Buscar por usuario, ambiente o ID...'), findsOneWidget);
       expect(find.text('Ambiente:'), findsOneWidget);
       expect(find.byIcon(Icons.refresh_rounded), findsWidgets);
+
+      // Abrir el MenuAnchor de ambiente y seleccionar QA
+      final envBtn = find.byKey(
+        const ValueKey('server_config_history_ambiente_btn'),
+      );
+      expect(envBtn, findsOneWidget);
+      await tester.ensureVisible(envBtn);
+      await tester.pump();
+      await tester.tap(envBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('QA'), findsWidgets);
+      await tester.tap(find.text('QA').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(
+        find.descendant(of: envBtn, matching: find.text('QA')),
+        findsOneWidget,
+      );
     },
   );
 

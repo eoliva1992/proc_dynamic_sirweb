@@ -386,9 +386,35 @@ class _GitAuthRecoveryDialogState extends State<GitAuthRecoveryDialog> {
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
                   child: _loading
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 140,
-                          child: Center(child: CircularProgressIndicator()),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.5,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.primary,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  'Verificando credenciales Git...',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         )
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,

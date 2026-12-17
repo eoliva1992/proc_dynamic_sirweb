@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../models/app_notification.dart';
 import '../../services/notification_service.dart';
+import '../app_toast.dart';
 
 /// Popover / Menú desplegable para ver y gestionar la campana de notificaciones.
 class NotificationsMenuButton extends StatefulWidget {
@@ -170,7 +171,9 @@ class _NotificationsMenuButtonState extends State<NotificationsMenuButton> {
   }
 }
 
-class _NotificationsListContent extends StatelessWidget {
+enum _BulkDeleteAction { readOnly, all }
+
+class _NotificationsListContent extends StatefulWidget {
   final bool isDark;
   final Color primary;
 
@@ -180,15 +183,199 @@ class _NotificationsListContent extends StatelessWidget {
   });
 
   @override
+  State<_NotificationsListContent> createState() =>
+      _NotificationsListContentState();
+}
+
+class _NotificationsListContentState extends State<_NotificationsListContent> {
+  bool _selectionMode = false;
+  final Set<String> _selectedIds = <String>{};
+  bool _isDeleting = false;
+
+  void _enterSelectionMode() {
+    if (_isDeleting) return;
+    setState(() {
+      _selectionMode = true;
+      _selectedIds.clear();
+    });
+  }
+
+  void _exitSelectionMode() {
+    if (_isDeleting) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelected(String id) {
+    if (_isDeleting) return;
+    setState(() {
+      if (!_selectedIds.remove(id)) {
+        _selectedIds.add(id);
+      }
+    });
+  }
+
+  void _toggleSelectAll(List<AppNotification> items) {
+    if (_isDeleting) return;
+    final allIds = items.map((e) => e.id).toSet();
+    final allSelected =
+        allIds.isNotEmpty && allIds.every(_selectedIds.contains);
+    setState(() {
+      if (allSelected) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(allIds);
+      }
+    });
+  }
+
+  Future<bool> _confirmDeletion({
+    required String title,
+    required String content,
+    required String confirmLabel,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      useRootNavigator: true,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(title, style: const TextStyle(fontSize: 15)),
+          content: Text(content, style: const TextStyle(fontSize: 13)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.redAccent,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      },
+    );
+    return confirmed == true;
+  }
+
+  Future<void> _handleBulkDelete({
+    required bool soloLeidas,
+    required List<AppNotification> items,
+  }) async {
+    if (_isDeleting) return;
+    final affectedCount = soloLeidas
+        ? items.where((n) => n.read || n.readAt != null).length
+        : items.length;
+    if (affectedCount == 0) return;
+
+    final confirmed = await _confirmDeletion(
+      title: soloLeidas
+          ? 'Eliminar notificaciones leídas'
+          : 'Eliminar todas las notificaciones',
+      content: soloLeidas
+          ? 'Se eliminarán permanentemente $affectedCount notificación(es) leída(s). Esta acción no se puede deshacer.'
+          : 'Se eliminarán permanentemente todas las notificaciones ($affectedCount). Esta acción no se puede deshacer.',
+      confirmLabel: soloLeidas ? 'Eliminar leídas' : 'Eliminar todas',
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() => _isDeleting = true);
+    try {
+      final result = await NotificationService.instance
+          .eliminarTodasNotificaciones(soloLeidas: soloLeidas);
+      if (!mounted) return;
+
+      if (result.success) {
+        setState(() {
+          _selectionMode = false;
+          _selectedIds.clear();
+        });
+        AppToast.success(
+          result.message.isNotEmpty
+              ? result.message
+              : '${result.cantidad} notificación(es) eliminada(s).',
+        );
+      } else {
+        AppToast.error(
+          result.error ?? 'No se pudieron eliminar las notificaciones.',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isDeleting = false);
+      }
+    }
+  }
+
+  Future<void> _handleDeleteSelected(List<String> validSelectedIds) async {
+    if (_isDeleting || validSelectedIds.isEmpty) return;
+
+    final confirmed = await _confirmDeletion(
+      title: 'Eliminar notificaciones seleccionadas',
+      content:
+          'Se eliminarán permanentemente ${validSelectedIds.length} notificación(es) seleccionada(s). Esta acción no se puede deshacer.',
+      confirmLabel: 'Eliminar (${validSelectedIds.length})',
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() => _isDeleting = true);
+    try {
+      final result = await NotificationService.instance
+          .eliminarNotificacionesPorIds(ids: validSelectedIds);
+      if (!mounted) return;
+
+      if (result.success) {
+        setState(() {
+          _selectionMode = false;
+          _selectedIds.clear();
+        });
+        AppToast.success(
+          result.message.isNotEmpty
+              ? result.message
+              : '${result.cantidad} notificación(es) eliminada(s).',
+        );
+      } else {
+        AppToast.error(
+          result.error ??
+              'No se pudieron eliminar las notificaciones seleccionadas.',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isDeleting = false);
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final isDark = widget.isDark;
+    final primary = widget.primary;
+
     return ValueListenableBuilder<List<AppNotification>>(
       valueListenable: NotificationService.instance.notifications,
       builder: (context, items, _) {
+        final itemIds = items.map((e) => e.id).toSet();
+        final validSelectedIds = _selectedIds
+            .where(itemIds.contains)
+            .toList(growable: false);
+        final hasReadItems = items.any((n) => n.read || n.readAt != null);
+        final allSelected =
+            items.isNotEmpty && validSelectedIds.length == items.length;
+        final isSelectionActive = _selectionMode && items.isNotEmpty;
+
         return Column(
           children: [
             // Cabecera
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 border: Border(
                   bottom: BorderSide(
@@ -199,64 +386,248 @@ class _NotificationsListContent extends StatelessWidget {
               child: Row(
                 children: [
                   const Icon(Icons.notifications_rounded, size: 16),
-                  const SizedBox(width: 8),
-                  const Text(
-                    'Notificaciones',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                  ),
-                  const Spacer(),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: NotificationService.instance.isLoading,
-                    builder: (context, loading, _) {
-                      if (loading) {
-                        return const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 6),
-                          child: SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                        );
-                      }
-                      return IconButton(
-                        tooltip: 'Recargar del servidor',
-                        iconSize: 15,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(),
-                        onPressed: () => NotificationService.instance
-                            .fetchAllRelevantNotifications(),
-                        icon: const Icon(Icons.refresh_rounded),
-                      );
-                    },
-                  ),
                   const SizedBox(width: 6),
-                  if (items.isNotEmpty) ...[
+                  const Expanded(
+                    child: Text(
+                      'Notificaciones',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_isDeleting)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6),
+                      child: SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  else
+                    ValueListenableBuilder<bool>(
+                      valueListenable: NotificationService.instance.isLoading,
+                      builder: (context, loading, _) {
+                        if (loading) {
+                          return const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 6),
+                            child: SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          );
+                        }
+                        return IconButton(
+                          tooltip: 'Recargar del servidor',
+                          iconSize: 15,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 24,
+                            minHeight: 24,
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => NotificationService.instance
+                              .fetchAllRelevantNotifications(),
+                          icon: const Icon(Icons.refresh_rounded),
+                        );
+                      },
+                    ),
+                  if (items.isNotEmpty && !isSelectionActive) ...[
+                    const SizedBox(width: 4),
                     TextButton(
                       style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         minimumSize: Size.zero,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      onPressed: () =>
-                          NotificationService.instance.markAllAsRead(),
+                      onPressed: _isDeleting
+                          ? null
+                          : () => NotificationService.instance.markAllAsRead(),
                       child: const Text(
                         'Marcar leídas',
                         style: TextStyle(fontSize: 11),
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 2),
                     IconButton(
-                      tooltip: 'Limpiar lista local',
-                      iconSize: 14,
+                      tooltip: 'Seleccionar notificaciones',
+                      iconSize: 15,
                       padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(),
-                      onPressed: () => NotificationService.instance.clearAll(),
+                      constraints: const BoxConstraints(
+                        minWidth: 24,
+                        minHeight: 24,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _isDeleting ? null : _enterSelectionMode,
+                      icon: const Icon(Icons.checklist_rounded),
+                    ),
+                    const SizedBox(width: 2),
+                    PopupMenuButton<_BulkDeleteAction>(
+                      enabled: !_isDeleting,
+                      tooltip: 'Eliminar notificaciones',
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(24, 24),
+                        fixedSize: const Size(24, 24),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      iconSize: 15,
                       icon: const Icon(Icons.delete_sweep_outlined),
+                      onSelected: (action) {
+                        switch (action) {
+                          case _BulkDeleteAction.readOnly:
+                            _handleBulkDelete(soloLeidas: true, items: items);
+                            break;
+                          case _BulkDeleteAction.all:
+                            _handleBulkDelete(soloLeidas: false, items: items);
+                            break;
+                        }
+                      },
+                      itemBuilder: (context) => [
+                        PopupMenuItem<_BulkDeleteAction>(
+                          value: _BulkDeleteAction.readOnly,
+                          enabled: hasReadItems,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.mark_email_read_outlined,
+                                size: 15,
+                                color: hasReadItems ? null : Colors.grey,
+                              ),
+                              const SizedBox(width: 8),
+                              const Flexible(
+                                child: Text(
+                                  'Eliminar solo leídas',
+                                  style: TextStyle(fontSize: 12),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuItem<_BulkDeleteAction>(
+                          value: _BulkDeleteAction.all,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.delete_forever_outlined,
+                                size: 15,
+                                color: Colors.redAccent,
+                              ),
+                              SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  'Eliminar todas',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.redAccent,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ],
               ),
             ),
+            // Barra de selección múltiple
+            if (isSelectionActive)
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: primary.withValues(alpha: isDark ? 0.14 : 0.08),
+                  border: Border(
+                    bottom: BorderSide(
+                      color: isDark ? Colors.white10 : Colors.black12,
+                    ),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: Checkbox(
+                        value: allSelected,
+                        tristate: false,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        onChanged: _isDeleting
+                            ? null
+                            : (_) => _toggleSelectAll(items),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        validSelectedIds.isEmpty
+                            ? 'Seleccionar todo'
+                            : '${validSelectedIds.length} seleccionada(s)',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Flexible(
+                      child: TextButton.icon(
+                        style: TextButton.styleFrom(
+                          foregroundColor: Colors.redAccent,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: (validSelectedIds.isEmpty || _isDeleting)
+                            ? null
+                            : () => _handleDeleteSelected(validSelectedIds),
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 13,
+                        ),
+                        label: const Text(
+                          'Eliminar seleccionadas',
+                          style: TextStyle(fontSize: 10.5),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    IconButton(
+                      tooltip: 'Cancelar selección',
+                      iconSize: 15,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 22,
+                        minHeight: 22,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _isDeleting ? null : _exitSelectionMode,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+              ),
             // Contenido / Lista
             Expanded(
               child: items.isEmpty
@@ -281,6 +652,7 @@ class _NotificationsListContent extends StatelessWidget {
                       ),
                     )
                   : ListView.separated(
+                      primary: false,
                       padding: const EdgeInsets.symmetric(vertical: 4),
                       itemCount: items.length,
                       separatorBuilder: (_, _) => Divider(
@@ -289,7 +661,13 @@ class _NotificationsListContent extends StatelessWidget {
                       ),
                       itemBuilder: (context, index) {
                         final notif = items[index];
-                        return _buildNotificationTile(context, notif);
+                        final isSelected = _selectedIds.contains(notif.id);
+                        return _buildNotificationTile(
+                          context,
+                          notif,
+                          selectionMode: isSelectionActive,
+                          isSelected: isSelected,
+                        );
                       },
                     ),
             ),
@@ -299,7 +677,14 @@ class _NotificationsListContent extends StatelessWidget {
     );
   }
 
-  Widget _buildNotificationTile(BuildContext context, AppNotification notif) {
+  Widget _buildNotificationTile(
+    BuildContext context,
+    AppNotification notif, {
+    required bool selectionMode,
+    required bool isSelected,
+  }) {
+    final isDark = widget.isDark;
+    final primary = widget.primary;
     final noteId = notif.data?['noteId']?.toString();
     final workItemId = NotificationService.extractWorkItemId(notif);
     final ticketId = NotificationService.extractTicketId(notif);
@@ -325,6 +710,10 @@ class _NotificationsListContent extends StatelessWidget {
 
     return InkWell(
       onTap: () {
+        if (selectionMode) {
+          _toggleSelected(notif.id);
+          return;
+        }
         NotificationService.instance.markAsRead(notif.id, grupo: notif.group);
         if (isAuthConfig) {
           NotificationService.instance.onAuthRenewalRequested?.call(notif);
@@ -340,14 +729,33 @@ class _NotificationsListContent extends StatelessWidget {
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        color: notif.read
-            ? Colors.transparent
-            : (isDark
-                  ? Colors.blue.withValues(alpha: 0.08)
-                  : Colors.blue.withValues(alpha: 0.05)),
+        color: isSelected
+            ? primary.withValues(alpha: isDark ? 0.18 : 0.10)
+            : (notif.read
+                  ? Colors.transparent
+                  : (isDark
+                        ? Colors.blue.withValues(alpha: 0.08)
+                        : Colors.blue.withValues(alpha: 0.05))),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (selectionMode) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: 1, right: 8),
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: Checkbox(
+                    value: isSelected,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                    onChanged: _isDeleting
+                        ? null
+                        : (_) => _toggleSelected(notif.id),
+                  ),
+                ),
+              ),
+            ],
             Icon(iconData, size: 16, color: iconColor),
             const SizedBox(width: 10),
             Expanded(
@@ -419,19 +827,26 @@ class _NotificationsListContent extends StatelessWidget {
                 ],
               ),
             ),
-            const SizedBox(width: 4),
-            // Botón eliminar notificación
-            IconButton(
-              icon: const Icon(Icons.close_rounded, size: 14),
-              color: isDark ? Colors.white30 : Colors.black26,
-              hoverColor: Colors.red.withValues(alpha: 0.1),
-              tooltip: 'Eliminar notificación',
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
-              onPressed: () {
-                NotificationService.instance.deleteNotification(notif.id);
-              },
-            ),
+            if (!selectionMode) ...[
+              const SizedBox(width: 4),
+              // Botón eliminar notificación
+              IconButton(
+                icon: const Icon(Icons.close_rounded, size: 14),
+                color: isDark ? Colors.white30 : Colors.black26,
+                hoverColor: Colors.red.withValues(alpha: 0.1),
+                tooltip: 'Eliminar notificación',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
+                onPressed: _isDeleting
+                    ? null
+                    : () {
+                        NotificationService.instance.deleteNotification(
+                          notif.id,
+                          grupo: notif.group,
+                        );
+                      },
+              ),
+            ],
           ],
         ),
       ),

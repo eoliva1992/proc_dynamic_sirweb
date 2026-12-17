@@ -15,10 +15,14 @@ import '../services/bulk_backup_selection_service.dart';
 import '../services/bulk_backup_service.dart';
 import '../services/schema_service.dart';
 import '../services/sirweb_service.dart';
+import '../services/tour_service.dart';
 import '../widgets/ambiente_selector.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/constellation_background.dart';
 import '../widgets/floating_window.dart';
+import '../widgets/guided_tour/tour_catalog.dart';
+import '../widgets/guided_tour/tour_host.dart';
+import '../widgets/guided_tour/tour_tooltip_card.dart';
 import '../widgets/object_source_page.dart';
 
 /// Abre el módulo de transferencia por lote como ventana flotante.
@@ -93,9 +97,19 @@ class _BatchTransferPageState extends State<BatchTransferPage>
   bool _minimized = false;
   int? _slot;
   Duration _anim = Duration.zero;
+  Timer? _searchDebounce;
+  String _searchQuery = '';
+  SchemaMetadata? _cachedSchemaMeta;
+  List<BulkBackupItem>? _cachedSchemaItems;
+  List<Procedimiento>? _cachedDynamicRef;
+  List<BulkBackupItem>? _cachedDynamicItems;
 
   late final AnimationController _syncIconController;
   late final AnimationController _shimmerController;
+  final GlobalKey _tourStepsKey = GlobalKey();
+  final GlobalKey _tourBodyKey = GlobalKey();
+  final GlobalKey _tourActionBtnKey = GlobalKey();
+  VoidCallback? _startWindowTour;
 
   @override
   void initState() {
@@ -113,11 +127,30 @@ class _BatchTransferPageState extends State<BatchTransferPage>
     _metadata = SchemaService.instance.getMetadata(ambiente: _sourceAmbiente);
     procedimientosProvider.setAmbiente(_sourceAmbiente);
     unawaited(_loadDynamicProcedures());
-    _searchController.addListener(() => setState(() {}));
+    _searchController.addListener(_onSearchChanged);
+  }
+
+  void _onSearchChanged() {
+    final next = _searchController.text.trim().toUpperCase();
+    if (next == _searchQuery) return;
+    _searchDebounce?.cancel();
+    if (next.isEmpty) {
+      setState(() => _searchQuery = '');
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+      if (!mounted) return;
+      final latest = _searchController.text.trim().toUpperCase();
+      if (latest != _searchQuery) {
+        setState(() => _searchQuery = latest);
+      }
+    });
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.removeListener(_onSearchChanged);
     _syncIconController.dispose();
     _shimmerController.dispose();
     _searchController.dispose();
@@ -166,38 +199,53 @@ class _BatchTransferPageState extends State<BatchTransferPage>
   }
 
   // Las tablas no admiten CREATE OR REPLACE en Oracle: quedan fuera de este módulo.
-  List<BulkBackupItem> _schemaItems(SchemaMetadata metadata) => [
-    ...metadata.views.map(
-      (name) => BulkBackupItem(
-        name: name.trim(),
-        type: 'VIEW',
-        owner: (metadata.viewOwners[name] ?? metadata.owner).trim(),
-        source: BulkBackupSource.schema,
-      ),
-    ),
-    ...metadata.objects.map(
-      (object) => BulkBackupItem(
-        name: object.name.trim(),
-        type: object.type.trim(),
-        owner: (object.owner.isEmpty ? metadata.owner : object.owner).trim(),
-        source: BulkBackupSource.schema,
-      ),
-    ),
-  ];
-
-  List<BulkBackupItem> _dynamicItems() => _dynamicProcedures
-      .map(
-        (procedure) => BulkBackupItem(
-          name: procedure.cdProcedimiento.trim(),
-          type: 'PROCEDURE_DYNAMIC',
-          source: BulkBackupSource.dynamicProcedure,
-          procedimiento: procedure,
+  List<BulkBackupItem> _schemaItems(SchemaMetadata metadata) {
+    if (identical(_cachedSchemaMeta, metadata) && _cachedSchemaItems != null) {
+      return _cachedSchemaItems!;
+    }
+    _cachedSchemaMeta = metadata;
+    _cachedSchemaItems = [
+      ...metadata.views.map(
+        (name) => BulkBackupItem(
+          name: name.trim(),
+          type: 'VIEW',
+          owner: (metadata.viewOwners[name] ?? metadata.owner).trim(),
+          source: BulkBackupSource.schema,
         ),
-      )
-      .toList();
+      ),
+      ...metadata.objects.map(
+        (object) => BulkBackupItem(
+          name: object.name.trim(),
+          type: object.type.trim(),
+          owner: (object.owner.isEmpty ? metadata.owner : object.owner).trim(),
+          source: BulkBackupSource.schema,
+        ),
+      ),
+    ];
+    return _cachedSchemaItems!;
+  }
+
+  List<BulkBackupItem> _dynamicItems() {
+    if (identical(_cachedDynamicRef, _dynamicProcedures) &&
+        _cachedDynamicItems != null) {
+      return _cachedDynamicItems!;
+    }
+    _cachedDynamicRef = _dynamicProcedures;
+    _cachedDynamicItems = _dynamicProcedures
+        .map(
+          (procedure) => BulkBackupItem(
+            name: procedure.cdProcedimiento.trim(),
+            type: 'PROCEDURE_DYNAMIC',
+            source: BulkBackupSource.dynamicProcedure,
+            procedimiento: procedure,
+          ),
+        )
+        .toList();
+    return _cachedDynamicItems!;
+  }
 
   List<BulkBackupItem> _visibleItems(SchemaMetadata metadata) {
-    final query = _searchController.text.trim().toUpperCase();
+    final query = _searchQuery;
     final all = [..._schemaItems(metadata), ..._dynamicItems()];
     return all
         .where(
@@ -718,161 +766,184 @@ class _BatchTransferPageState extends State<BatchTransferPage>
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): _close,
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.batchTransfer,
+      welcomeStep: TourCatalog.welcomeBatchTransfer,
+      keysProvider: () => [_tourStepsKey, _tourBodyKey, _tourActionBtnKey],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): _close,
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 12),
                         ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Transferencia por Lotes',
-                          icon: Icons.drive_file_move_outlined,
-                          accentColor: cs.primary,
-                          badge: 'BATCH',
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Column(
-                                    children: [
-                                      const SizedBox(height: _kHeaderH),
-                                      _buildStepBreadcrumbs(
-                                        context,
-                                        isDark,
-                                        cs,
-                                      ),
-                                      Expanded(
-                                        child: _buildBody(context, isDark, cs),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  width: w,
-                                  child: _buildHeader(context, isDark, cs),
-                                ),
-                              ],
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.18,
                             ),
+                            blurRadius: _minimized ? 16 : 40,
+                            offset: Offset(0, _minimized ? 4 : 16),
                           ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: 'Transferencia por Lotes',
+                              icon: Icons.drive_file_move_outlined,
+                              accentColor: cs.primary,
+                              badge: 'BATCH',
+                              onRestore: _toggleMinimized,
+                              onClose: _close,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(
+                                      child: Column(
+                                        children: [
+                                          const SizedBox(height: _kHeaderH),
+                                          GuidedShowcase(
+                                            showcaseKey: _tourStepsKey,
+                                            step: TourCatalog.batchSource,
+                                            child: _buildStepBreadcrumbs(
+                                              context,
+                                              isDark,
+                                              cs,
+                                            ),
+                                          ),
+                                          Expanded(
+                                            child: GuidedShowcase(
+                                              showcaseKey: _tourBodyKey,
+                                              step: TourCatalog.batchList,
+                                              targetPadding: EdgeInsets.zero,
+                                              child: _buildBody(
+                                                context,
+                                                isDark,
+                                                cs,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 0,
+                                      top: 0,
+                                      width: w,
+                                      child: _buildHeader(context, isDark, cs),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 44,
+                    width: 10,
+                    height: (h - 54).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            520.0,
+                            size.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            520.0,
+                            size.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(gripColor),
                         ),
-                ),
-              ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 44,
-                width: 10,
-                height: (h - 54).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        520.0,
-                        size.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        520.0,
-                        size.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: WindowGripPainter(gripColor)),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -964,6 +1035,12 @@ class _BatchTransferPageState extends State<BatchTransferPage>
                   ),
                 ),
               ),
+              if (!_minimized)
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de transferencia por lotes',
+                  style: TourHelpButtonStyle.headerAdaptive,
+                ),
               if (!_running)
                 WindowButton.titleBar(
                   icon: _minimized
@@ -2826,27 +2903,34 @@ class _BatchTransferPageState extends State<BatchTransferPage>
                           ),
                         ],
                 ),
-                child: ElevatedButton.icon(
-                  onPressed: _targetAmbientes.isEmpty
-                      ? null
-                      : () => _start(withBackup: true),
-                  icon: const Icon(Icons.shield_outlined, size: 16),
-                  label: const Text(
-                    'Respaldar y transferir',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _targetAmbientes.isEmpty
+                child: GuidedShowcase(
+                  showcaseKey: _tourActionBtnKey,
+                  step: TourCatalog.batchBtnExecute,
+                  child: ElevatedButton.icon(
+                    onPressed: _targetAmbientes.isEmpty
                         ? null
-                        : Colors.transparent,
-                    foregroundColor: Colors.white,
-                    shadowColor: Colors.transparent,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 10,
+                        : () => _start(withBackup: true),
+                    icon: const Icon(Icons.shield_outlined, size: 16),
+                    label: const Text(
+                      'Respaldar y transferir',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _targetAmbientes.isEmpty
+                          ? null
+                          : Colors.transparent,
+                      foregroundColor: Colors.white,
+                      shadowColor: Colors.transparent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
                     ),
                   ),
                 ),

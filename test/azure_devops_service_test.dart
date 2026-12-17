@@ -216,6 +216,7 @@ void main() {
         );
 
         await AzureDevOpsService.instance.getPasesRegistrados(
+          project: 'App_Intermediarios',
           estados: 'Prueba,En Curso',
           excluirEstados: 'Hecho,Closed',
           workItemTypes: 'Product Backlog Item,Solicitud Mesa Ayuda',
@@ -225,6 +226,7 @@ void main() {
           pagina: 1,
         );
         await AzureDevOpsService.instance.getPasesRegistrados(
+          project: '   ',
           estados: '   ',
           excluirEstados: '',
           workItemTypes: '   ',
@@ -234,6 +236,7 @@ void main() {
           pagina: 1,
         );
 
+        expect(capturedQueries[0]['project'], 'App_Intermediarios');
         expect(capturedQueries[0]['estados'], 'Prueba,En Curso');
         expect(capturedQueries[0]['excluirEstados'], 'Hecho,Closed');
         expect(
@@ -242,6 +245,7 @@ void main() {
         );
         expect(capturedQueries[0]['fechaDesde'], '2026-11-01');
         expect(capturedQueries[0]['fechaHasta'], '2026-11-30');
+        expect(capturedQueries[1].containsKey('project'), isFalse);
         expect(capturedQueries[1].containsKey('estados'), isFalse);
         expect(capturedQueries[1].containsKey('excluirEstados'), isFalse);
         expect(capturedQueries[1].containsKey('workItemTypes'), isFalse);
@@ -945,6 +949,302 @@ void main() {
         expect(requestedUris.length, 4);
       },
     );
+
+    test(
+      'getWorkItemTypeMetadata consulta /workitem-types/metadata, cachea por (project, workItemType) y calcula helpers de Priority',
+      () async {
+        final requestedUris = <Uri>[];
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            if (req.url.path == '/tools/azure-devops/workitem-types/metadata') {
+              requestedUris.add(req.url);
+              final type = req.url.queryParameters['workItemType'] ?? '';
+              final project = req.url.queryParameters['project'] ?? 'SirWeb';
+              if (type == 'Bug') {
+                return http.Response(
+                  jsonEncode({
+                    'success': true,
+                    'data': {
+                      'workItemType': 'Bug',
+                      'project': project,
+                      'states': [
+                        {
+                          'name': 'New',
+                          'color': 'b2b2b2',
+                          'category': 'Proposed',
+                        },
+                      ],
+                      'fields': [
+                        {
+                          'referenceName': 'Microsoft.VSTS.Common.Priority',
+                          'name': 'Priority',
+                          'type': 'integer',
+                          'alwaysRequired': false,
+                          'allowedValues': ['3', '1', '1'],
+                        },
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': {
+                    'workItemType': type,
+                    'project': project,
+                    'states': [
+                      {
+                        'name': 'Open',
+                        'color': '007acc',
+                        'category': 'Proposed',
+                      },
+                    ],
+                    'fields': [
+                      {
+                        'referenceName': 'System.Title',
+                        'name': 'Title',
+                        'type': 'string',
+                        'alwaysRequired': true,
+                        'allowedValues': [],
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            return http.Response('Not found', 404);
+          }),
+        );
+
+        final bugMeta = await AzureDevOpsService.instance
+            .getWorkItemTypeMetadata(workItemType: 'Bug', project: 'SirWeb');
+        expect(requestedUris.length, 1);
+        expect(requestedUris.first.queryParameters['workItemType'], 'Bug');
+        expect(requestedUris.first.queryParameters['project'], 'SirWeb');
+        expect(bugMeta.supportsPriority, isTrue);
+        expect(bugMeta.allowedPriorityValues, [1, 3]);
+        expect(bugMeta.states.first.name, 'New');
+
+        // Segunda llamada con mismos parámetros usa caché
+        final cached = await AzureDevOpsService.instance
+            .getWorkItemTypeMetadata(workItemType: 'Bug', project: 'SirWeb');
+        expect(requestedUris.length, 1);
+        expect(cached.allowedPriorityValues, [1, 3]);
+
+        // Otro tipo sin Priority en fields
+        final impedimentMeta = await AzureDevOpsService.instance
+            .getWorkItemTypeMetadata(
+              workItemType: 'Impediment',
+              project: 'SirWeb',
+            );
+        expect(requestedUris.length, 2);
+        expect(impedimentMeta.hasFieldMetadata, isTrue);
+        expect(impedimentMeta.supportsPriority, isFalse);
+        expect(impedimentMeta.allowedPriorityValues, isEmpty);
+
+        // forceRefresh=true vuelve a consultar al servidor
+        await AzureDevOpsService.instance.getWorkItemTypeMetadata(
+          workItemType: 'Bug',
+          project: 'SirWeb',
+          forceRefresh: true,
+        );
+        expect(requestedUris.length, 3);
+
+        // Fallback cuando fields viene vacío
+        const emptyMeta = AzureDevOpsWorkItemTypeMetadata(
+          workItemType: 'Legacy',
+          project: 'SirWeb',
+        );
+        expect(emptyMeta.hasFieldMetadata, isFalse);
+        expect(emptyMeta.supportsPriority, isTrue);
+        expect(emptyMeta.allowedPriorityValues, [1, 2, 3, 4]);
+      },
+    );
+
+    test(
+      'soporta parámetro projects (lista y *) en getPasesRegistrados y getWorkItemsPase y parsea workItem.project',
+      () async {
+        final capturedUris = <Uri>[];
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            capturedUris.add(req.url);
+            if (req.url.path == '/tools/azure-devops/pases-registrados') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': {
+                    'pagina': 1,
+                    'top': 25,
+                    'tieneSiguiente': false,
+                    'tienePrevio': false,
+                    'totalVinculadosDevOps': 1,
+                    'totalSinWorkItemId': 0,
+                    'items': [
+                      {
+                        'ticketDespliegueId': 'T-1',
+                        'numeroTicket': '20260401-001',
+                        'workItemId': 12345,
+                        'estadoVinculo': 'Vinculado',
+                        'workItem': {
+                          'id': 12345,
+                          'title': 'Pase multi-proyecto',
+                          'workItemType': 'User Story',
+                          'state': 'Active',
+                          'project': 'App_Intermediarios',
+                        },
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            if (req.url.path == '/tools/azure-devops/workitems-pase') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': [
+                    {
+                      'id': 98765,
+                      'title': 'Candidato global',
+                      'workItemType': 'Product Backlog Item',
+                      'state': 'Nuevo',
+                      'project': 'SirWeb',
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response('Not found', 404);
+          }),
+        );
+
+        final pases = await AzureDevOpsService.instance.getPasesRegistrados(
+          projects: 'SirWeb,App_Intermediarios',
+        );
+        expect(
+          capturedUris.last.queryParameters['projects'],
+          'SirWeb,App_Intermediarios',
+        );
+        expect(
+          capturedUris.last.queryParameters.containsKey('project'),
+          isFalse,
+        );
+        expect(pases.items.single.workItem?.project, 'App_Intermediarios');
+
+        final candidatos = await AzureDevOpsService.instance.getWorkItemsPase(
+          projects: '*',
+        );
+        expect(capturedUris.last.queryParameters['projects'], '*');
+        expect(
+          capturedUris.last.queryParameters.containsKey('project'),
+          isFalse,
+        );
+        expect(candidatos.single.project, 'SirWeb');
+
+        // Compatibilidad hacia atrás cuando solo se envía project
+        await AzureDevOpsService.instance.getWorkItemsPase(project: 'SirWeb');
+        expect(capturedUris.last.queryParameters['project'], 'SirWeb');
+        expect(
+          capturedUris.last.queryParameters.containsKey('projects'),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'getWorkItemTypesForProjects y getWorkItemStatesForProjects combinan y deduplican metadatos de varios proyectos',
+      () async {
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            if (req.url.path == '/tools/azure-devops/workitem-types') {
+              if (project == 'App_Intermediarios') {
+                return http.Response(
+                  jsonEncode({
+                    'success': true,
+                    'data': [
+                      {
+                        'name': 'Bug',
+                        'project': 'App_Intermediarios',
+                        'states': [
+                          {'name': 'Active', 'color': '007acc'},
+                          {'name': 'Resolved', 'color': 'ff9d00'},
+                        ],
+                      },
+                      {
+                        'name': 'User Story',
+                        'project': 'App_Intermediarios',
+                        'states': [
+                          {'name': 'New', 'color': 'b2b2b2'},
+                        ],
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': [
+                    {
+                      'name': 'Bug',
+                      'project': 'SirWeb',
+                      'states': [
+                        {'name': 'Nuevo', 'color': 'b2b2b2'},
+                        {'name': 'Active', 'color': '007acc'},
+                      ],
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (req.url.path == '/tools/azure-devops/workitem-states') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': project == 'App_Intermediarios'
+                      ? [
+                          {'name': 'Active', 'color': '007acc'},
+                          {'name': 'Closed', 'color': '339933'},
+                        ]
+                      : [
+                          {'name': 'Nuevo', 'color': 'b2b2b2'},
+                          {'name': 'Active', 'color': '007acc'},
+                        ],
+                }),
+                200,
+              );
+            }
+            return http.Response('Not found', 404);
+          }),
+        );
+
+        final mergedTypes = await AzureDevOpsService.instance
+            .getWorkItemTypesForProjects(['SirWeb', 'App_Intermediarios']);
+        expect(mergedTypes.map((t) => t.name).toList(), ['Bug', 'User Story']);
+        final bugType = mergedTypes.firstWhere((t) => t.name == 'Bug');
+        expect(bugType.states.map((s) => s.name).toSet(), {
+          'Nuevo',
+          'Active',
+          'Resolved',
+        });
+
+        final mergedStates = await AzureDevOpsService.instance
+            .getWorkItemStatesForProjects(['SirWeb', 'App_Intermediarios']);
+        expect(mergedStates.map((s) => s.name).toSet(), {
+          'Nuevo',
+          'Active',
+          'Closed',
+        });
+      },
+    );
   });
 
   group('Helpers de vinculación WorkItem', () {
@@ -1090,10 +1390,12 @@ void main() {
       () async {
         String? lastMethod;
         Uri? lastUri;
+        String? lastRequestBody;
         AzureDevOpsService.setHttpClientForTesting(
           MockClient((req) async {
             lastMethod = req.method;
             lastUri = req.url;
+            lastRequestBody = req.body;
             if (req.url.path ==
                 '/tools/azure-devops/workitems/339737/adjuntos') {
               return http.Response(
@@ -1135,18 +1437,39 @@ void main() {
           bytes: Uint8List.fromList([1, 2, 3, 4]),
           comentario: 'Prueba',
           expectedRev: 5,
+          project: 'CoreSalud',
         );
         expect(lastMethod, 'POST');
+        expect(lastRequestBody, contains('name="project"'));
+        expect(lastRequestBody, contains('CoreSalud'));
         expect(uploaded.id, 'att-guid-1');
         expect(uploaded.fileName, 'captura.png');
+
+        // Sin project: no debe enviar el campo project (backend resuelve System.TeamProject)
+        await AzureDevOpsService.instance.uploadAttachment(
+          339737,
+          fileName: 'captura.png',
+          bytes: Uint8List.fromList([1, 2, 3, 4]),
+        );
+        expect(lastRequestBody, isNot(contains('name="project"')));
 
         final bytes = await AzureDevOpsService.instance.downloadAttachment(
           'att-guid-1',
           fileName: 'captura.png',
+          project: 'CoreSalud',
         );
         expect(lastMethod, 'GET');
         expect(lastUri?.queryParameters['fileName'], 'captura.png');
+        expect(lastUri?.queryParameters['project'], 'CoreSalud');
         expect(bytes, [1, 2, 3, 4]);
+
+        // Sin project: omite el query param para usar endpoint de organización
+        await AzureDevOpsService.instance.downloadAttachment(
+          'att-guid-1',
+          fileName: 'captura.png',
+        );
+        expect(lastUri?.queryParameters['fileName'], 'captura.png');
+        expect(lastUri?.queryParameters.containsKey('project'), isFalse);
 
         await AzureDevOpsService.instance.deleteAttachment(
           339737,
@@ -1155,6 +1478,185 @@ void main() {
         );
         expect(lastMethod, 'DELETE');
         expect(lastUri?.queryParameters['expectedRev'], '6');
+      },
+    );
+
+    test(
+      'uploadInlineAttachment envía POST /adjuntos/subir sin adjuntar al Work Item',
+      () async {
+        String? lastMethod;
+        Uri? lastUri;
+        String? lastRequestBody;
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            lastMethod = req.method;
+            lastUri = req.url;
+            lastRequestBody = latin1.decode(req.bodyBytes);
+            if (req.url.path == '/tools/azure-devops/adjuntos/subir') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'message': "Archivo 'captura.png' subido exitosamente.",
+                  'data': {
+                    'id': 'inline-guid-1',
+                    'fileName': 'captura.png',
+                    'url':
+                        'https://dev.azure.com/org/CoreSalud/_apis/wit/attachments/inline-guid-1',
+                    'size': 4,
+                    'comment': null,
+                    'relationIndex': -1,
+                  },
+                }),
+                200,
+              );
+            }
+            return http.Response('Not found', 404);
+          }),
+        );
+
+        final uploaded = await AzureDevOpsService.instance
+            .uploadInlineAttachment(
+              fileName: 'captura.png',
+              bytes: Uint8List.fromList([137, 80, 78, 71]),
+              project: 'CoreSalud',
+              workItemId: 339737,
+              usuarioEjecuta: 'DOMAIN\\EOLIVA',
+            );
+        expect(lastMethod, 'POST');
+        expect(lastUri?.path, '/tools/azure-devops/adjuntos/subir');
+        expect(lastRequestBody, contains('name="fileName"'));
+        expect(lastRequestBody, contains('captura.png'));
+        expect(lastRequestBody, contains('name="project"'));
+        expect(lastRequestBody, contains('CoreSalud'));
+        expect(lastRequestBody, contains('name="workItemId"'));
+        expect(lastRequestBody, contains('339737'));
+        expect(lastRequestBody, contains('name="usuarioEjecuta"'));
+        expect(lastRequestBody, contains('eoliva'));
+        expect(uploaded.id, 'inline-guid-1');
+        expect(uploaded.relationIndex, -1);
+        expect(
+          uploaded.url,
+          'https://dev.azure.com/org/CoreSalud/_apis/wit/attachments/inline-guid-1',
+        );
+      },
+    );
+
+    test(
+      'eliminarComentario envía DELETE con headers de auth, query params y acepta 200/204',
+      () async {
+        await AzureDevOpsAuthService.instance.saveCredentials(
+          mode: AzureDevOpsAuthMode.pat,
+          token: 'pat-delete-comment',
+        );
+
+        String? lastMethod;
+        Uri? lastUri;
+        Map<String, String>? lastHeaders;
+
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            lastMethod = req.method;
+            lastUri = req.url;
+            lastHeaders = req.headers;
+            if (req.url.path ==
+                '/tools/azure-devops/workitems/339737/comentarios/42') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'message': 'Comentario #42 eliminado exitosamente.',
+                }),
+                200,
+              );
+            }
+            if (req.url.path ==
+                '/tools/azure-devops/workitems/339737/comentarios/43') {
+              return http.Response('', 204);
+            }
+            return http.Response(
+              jsonEncode({'success': false, 'error': 'No encontrado'}),
+              404,
+            );
+          }),
+        );
+
+        await AzureDevOpsService.instance.eliminarComentario(
+          339737,
+          42,
+          usuarioEjecuta: 'DOMAIN\\EOLIVA',
+          ticketDespliegueId: 'tk-339737',
+          notificarInvolucrados: false,
+        );
+        expect(lastMethod, 'DELETE');
+        expect(
+          lastUri?.path,
+          '/tools/azure-devops/workitems/339737/comentarios/42',
+        );
+        expect(lastUri?.queryParameters['usuarioEjecuta'], 'eoliva');
+        expect(lastUri?.queryParameters['ticketDespliegueId'], 'tk-339737');
+        expect(lastUri?.queryParameters['notificarInvolucrados'], 'false');
+        expect(lastHeaders?['X-AzDo-Pat'], 'pat-delete-comment');
+
+        // También debe aceptar 204 No Content con cuerpo vacío y default notificarInvolucrados=true
+        await AzureDevOpsService.instance.eliminarComentario(339737, 43);
+        expect(lastMethod, 'DELETE');
+        expect(
+          lastUri?.path,
+          '/tools/azure-devops/workitems/339737/comentarios/43',
+        );
+        expect(lastUri?.queryParameters['notificarInvolucrados'], 'true');
+        expect(
+          lastUri?.queryParameters.containsKey('ticketDespliegueId'),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'eliminarComentario valida commentId <= 0 y clasifica errores 403/404',
+      () async {
+        await expectLater(
+          AzureDevOpsService.instance.eliminarComentario(339737, 0),
+          throwsA(isA<AzureDevOpsApiException>()),
+        );
+
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            if (req.url.path.endsWith('/comentarios/99')) {
+              return http.Response(
+                jsonEncode({
+                  'success': false,
+                  'error': 'Sin permisos para eliminar comentario',
+                }),
+                403,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'success': false,
+                'error': 'Comentario no encontrado',
+              }),
+              404,
+            );
+          }),
+        );
+
+        await expectLater(
+          AzureDevOpsService.instance.eliminarComentario(339737, 99),
+          throwsA(
+            isA<AzureDevOpsApiException>()
+                .having((e) => e.isAuthError, 'isAuthError', isTrue)
+                .having((e) => e.statusCode, 'statusCode', 403),
+          ),
+        );
+
+        await expectLater(
+          AzureDevOpsService.instance.eliminarComentario(339737, 100),
+          throwsA(
+            isA<AzureDevOpsApiException>()
+                .having((e) => e.isNotFound, 'isNotFound', isTrue)
+                .having((e) => e.statusCode, 'statusCode', 404),
+          ),
+        );
       },
     );
 

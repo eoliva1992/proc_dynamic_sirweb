@@ -53,6 +53,79 @@ abstract class SchemaObjectTransferAdapter {
   });
 }
 
+/// Normaliza el nombre de un objeto Oracle que puede venir con extensión
+/// `.sql` o calificado con esquema (`SIR.MI_PROC`) y devuelve únicamente el
+/// nombre limpio del objeto en mayúsculas.
+String normalizeOracleObjectName(String rawName) {
+  var clean = rawName.trim();
+  if (clean.toLowerCase().endsWith('.sql')) {
+    clean = clean.substring(0, clean.length - 4).trim();
+  }
+  final dotIdx = clean.lastIndexOf('.');
+  if (dotIdx >= 0 && dotIdx < clean.length - 1) {
+    clean = clean.substring(dotIdx + 1).trim();
+  }
+  return clean.toUpperCase();
+}
+
+/// Sanitiza un DDL eliminando terminadores `/` iniciales o finales sueltos,
+/// igual que `_sanitizarDdl` en `DeployTicketExporterService`.
+String sanitizeOracleDdlForCompile(String raw) {
+  var cleaned = raw.trim();
+  while (cleaned.startsWith('/')) {
+    cleaned = cleaned.replaceFirst(RegExp(r'^\s*/+\s*'), '').trim();
+  }
+  while (cleaned.endsWith('/')) {
+    cleaned = cleaned.replaceFirst(RegExp(r'\s*/+\s*$'), '').trim();
+  }
+  return cleaned;
+}
+
+/// Obtiene y normaliza la fuente (`spec`/`body`) de un objeto Oracle desde
+/// [sourceAmbiente] usando exactamente el mismo criterio que la transferencia
+/// (normalización de nombre `OWNER.OBJ`/`.sql`, fallback a `body` cuando
+/// `objectType != 'PACKAGE'` y sanitización de `/`).
+Future<({String name, String objectType, String spec, String? body})>
+fetchNormalizedOracleObjectSource({
+  required String rawName,
+  required String objectType,
+  required String sourceAmbiente,
+  SchemaService? schemaService,
+}) async {
+  final svc = schemaService ?? SchemaService.instance;
+  final normalizedName = normalizeOracleObjectName(rawName);
+  final normalizedType = objectType.trim().toUpperCase();
+
+  final source = await svc.getObjectSource(
+    normalizedName,
+    normalizedType,
+    ambiente: sourceAmbiente,
+  );
+
+  var spec = sanitizeOracleDdlForCompile(source.spec);
+  final rawBody = source.body;
+  var body = (rawBody != null && rawBody.trim().isNotEmpty)
+      ? sanitizeOracleDdlForCompile(rawBody)
+      : null;
+
+  // Para objetos no-PACKAGE (PROCEDURE, FUNCTION, TRIGGER, TYPE), si `spec`
+  // vino vacío pero el backend pobló `body`, usamos `body` como fuente.
+  if (normalizedType != 'PACKAGE' &&
+      spec.isEmpty &&
+      body != null &&
+      body.isNotEmpty) {
+    spec = body;
+    body = null;
+  }
+
+  return (
+    name: normalizedName,
+    objectType: normalizedType,
+    spec: spec,
+    body: body,
+  );
+}
+
 /// Compila [spec]/[body] ya cargados (p.ej. el buffer abierto en un editor)
 /// contra [targetAmbiente], sin volver a leer la fuente desde Oracle. Usado
 /// tanto por el adaptador de transferencia por lote como por la transferencia
@@ -63,45 +136,75 @@ Future<SchemaTransferOutcome> deployOpenSchemaObjectSource({
   required String spec,
   String? body,
   required String targetAmbiente,
+  String? sourceAmbiente,
 }) async {
   final svc = SchemaService.instance;
-  final isPackage = objectType == 'PACKAGE';
+  final normalizedName = normalizeOracleObjectName(name);
+  final normalizedType = objectType.trim().toUpperCase();
+  final isPackage = normalizedType == 'PACKAGE';
+
+  final cleanSpec = sanitizeOracleDdlForCompile(spec);
+  final cleanBody = (body != null && body.trim().isNotEmpty)
+      ? sanitizeOracleDdlForCompile(body)
+      : '';
 
   final errores = <({int line, int position, String text, String attribute})>[];
   if (isPackage) {
-    if (spec.trim().isNotEmpty) {
+    if (cleanSpec.isEmpty && cleanBody.isEmpty) {
+      final fromNote = sourceAmbiente != null && sourceAmbiente.isNotEmpty
+          ? ' en $sourceAmbiente'
+          : '';
+      return (
+        success: false,
+        message:
+            'No hay fuente para transferir ($normalizedType $normalizedName$fromNote).',
+      );
+    }
+    if (cleanSpec.isNotEmpty) {
       errores.addAll(
         await svc.compileObject(
-          spec,
-          name,
+          cleanSpec,
+          normalizedName,
           'PACKAGE',
           ambiente: targetAmbiente,
         ),
       );
     }
-    final bodyTexto = body ?? '';
-    if (errores.isEmpty && bodyTexto.trim().isNotEmpty) {
+    if (errores.isEmpty && cleanBody.isNotEmpty) {
       errores.addAll(
         await svc.compileObject(
-          bodyTexto,
-          name,
+          cleanBody,
+          normalizedName,
           'PACKAGE BODY',
           ambiente: targetAmbiente,
         ),
       );
     }
   } else {
-    if (spec.trim().isEmpty) {
-      return (success: false, message: 'No hay fuente para transferir.');
+    final effectiveSource = cleanSpec.isNotEmpty ? cleanSpec : cleanBody;
+    if (effectiveSource.isEmpty) {
+      final fromNote = sourceAmbiente != null && sourceAmbiente.isNotEmpty
+          ? ' en $sourceAmbiente'
+          : '';
+      return (
+        success: false,
+        message:
+            'No hay fuente para transferir ($normalizedType $normalizedName$fromNote).',
+      );
     }
     errores.addAll(
-      await svc.compileObject(spec, name, objectType, ambiente: targetAmbiente),
+      await svc.compileObject(
+        effectiveSource,
+        normalizedName,
+        normalizedType,
+        ambiente: targetAmbiente,
+      ),
     );
   }
 
   AppLog.instance.compilation(
-    objectName: name,
-    objectType: objectType,
+    objectName: normalizedName,
+    objectType: normalizedType,
     ambiente: targetAmbiente,
     errors: errores,
     source: 'Transferencia',
@@ -130,20 +233,22 @@ class SchemaServiceTransferAdapter implements SchemaObjectTransferAdapter {
     required bool transferSynonyms,
   }) async {
     final svc = SchemaService.instance;
-    final objectType = item.type.toUpperCase();
-
-    final source = await svc.getObjectSource(
-      item.name,
-      objectType,
-      ambiente: sourceAmbiente,
+    final fetched = await fetchNormalizedOracleObjectSource(
+      rawName: item.name,
+      objectType: item.type,
+      sourceAmbiente: sourceAmbiente,
+      schemaService: svc,
     );
+    final objectName = fetched.name;
+    final objectType = fetched.objectType;
 
     final deployResult = await deployOpenSchemaObjectSource(
-      name: item.name,
+      name: objectName,
       objectType: objectType,
-      spec: source.spec,
-      body: source.body,
+      spec: fetched.spec,
+      body: fetched.body,
       targetAmbiente: targetAmbiente,
+      sourceAmbiente: sourceAmbiente,
     );
     if (!deployResult.success) return deployResult;
 
@@ -151,11 +256,11 @@ class SchemaServiceTransferAdapter implements SchemaObjectTransferAdapter {
       return deployResult;
     }
 
-    var owner = await _resolveOwner(item.name, objectType, targetAmbiente);
+    var owner = await _resolveOwner(objectName, objectType, targetAmbiente);
     if (owner.isEmpty) {
-      owner = await _resolveOwner(item.name, objectType, sourceAmbiente);
+      owner = await _resolveOwner(objectName, objectType, sourceAmbiente);
     }
-    final qualified = owner.isEmpty ? item.name : '$owner.${item.name}';
+    final qualified = owner.isEmpty ? objectName : '$owner.$objectName';
 
     final fallos = <String>[];
     var grantsOk = 0;
@@ -165,7 +270,7 @@ class SchemaServiceTransferAdapter implements SchemaObjectTransferAdapter {
       try {
         await svc.executeDdl(
           ddl,
-          objectName: item.name,
+          objectName: objectName,
           objectType: objectType,
           ambiente: targetAmbiente,
         );
@@ -188,7 +293,7 @@ class SchemaServiceTransferAdapter implements SchemaObjectTransferAdapter {
 
     if (transferGrants) {
       final privs = await svc.getObjectPrivileges(
-        item.name,
+        objectName,
         ambiente: sourceAmbiente,
       );
       for (final p in privs) {
@@ -203,7 +308,7 @@ class SchemaServiceTransferAdapter implements SchemaObjectTransferAdapter {
     }
 
     if (transferSynonyms) {
-      final syns = await svc.getSynonyms(item.name, ambiente: sourceAmbiente);
+      final syns = await svc.getSynonyms(objectName, ambiente: sourceAmbiente);
       for (final s in syns) {
         if (s.synonymName.isEmpty) continue;
         final nombre = s.isPublic || s.owner.isEmpty || s.owner == 'PUBLIC'

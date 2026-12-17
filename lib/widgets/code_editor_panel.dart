@@ -35,13 +35,18 @@ import '../services/schema_service.dart';
 import '../services/server_config_service.dart';
 import '../services/sirweb_service.dart';
 import '../services/snippet_service.dart';
+import '../services/tour_service.dart';
 import 'constellation_background.dart';
 import 'ambiente_selector.dart';
 import 'editor_split_container.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import '_editor_themes.dart';
 import '_editor_plsql_checker.dart';
 import '_editor_plsql_completions.dart';
 import 'procedure_diff_panel.dart';
+import 'procedure_technical_details_dialog.dart';
 import 'problems_output_console.dart';
 import '../services/editor_draft_service.dart';
 import '../services/local_file_service.dart';
@@ -237,6 +242,8 @@ class CodeEditorPanel extends StatefulWidget {
   final VoidCallback? onSaveAsLocal;
   final String? currentFilePath;
   final ValueChanged<String>? onFilePathChanged;
+  final ValueChanged<VoidCallback?>? onRegisterTourStarter;
+  final bool isActiveTab;
 
   const CodeEditorPanel({
     super.key,
@@ -250,6 +257,8 @@ class CodeEditorPanel extends StatefulWidget {
     this.onSaveAsLocal,
     this.currentFilePath,
     this.onFilePathChanged,
+    this.onRegisterTourStarter,
+    this.isActiveTab = false,
   });
 
   @override
@@ -376,6 +385,29 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   bool _isSyncingSplit = false;
 
   // ── Estado de sesión (no persiste entre reinicios) ─────────────────
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourDocTabsKey = GlobalKey();
+  final GlobalKey _tourThemeBtnKey = GlobalKey();
+  final GlobalKey _tourOptionsBtnKey = GlobalKey();
+  final GlobalKey _tourVarsBtnKey = GlobalKey();
+  final GlobalKey _tourOutlineBtnKey = GlobalKey();
+  final GlobalKey _tourSnippetsBtnKey = GlobalKey();
+  final GlobalKey _tourPlantillasBtnKey = GlobalKey();
+  final GlobalKey _tourInfoDatoBtnKey = GlobalKey();
+  final GlobalKey _tourInfoEventoBtnKey = GlobalKey();
+  final GlobalKey _tourAutorizacionesBtnKey = GlobalKey();
+  final GlobalKey _tourUsagesBtnKey = GlobalKey();
+  final GlobalKey _tourExecDynBtnKey = GlobalKey();
+  final GlobalKey _tourExecPlsqlBtnKey = GlobalKey();
+  final GlobalKey _tourOpenLocalBtnKey = GlobalKey();
+  final GlobalKey _tourSplitBtnKey = GlobalKey();
+  final GlobalKey _tourCompileBtnKey = GlobalKey();
+  final GlobalKey _tourSaveBtnKey = GlobalKey();
+  final GlobalKey _tourSaveLocalBtnKey = GlobalKey();
+  final GlobalKey _tourDiffBtnKey = GlobalKey();
+  final GlobalKey _tourFormatBtnKey = GlobalKey();
+  final GlobalKey _tourEditorCanvasKey = GlobalKey();
+
   final Set<String> _modifiedProcs = {};
   final Map<String, int> _errorCounts = {};
   final Map<String, List<PlSqlIssue>> _compileErrorsPerProc = {};
@@ -391,6 +423,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   MonacoActionRegistration? _infoEventoAction;
   MonacoActionRegistration? _infoDatoAction;
   MonacoActionRegistration? _infoUsosAction;
+  MonacoActionRegistration? _infoTechDetailsAction;
   MonacoActionRegistration? _ejecutarAction;
   MonacoActionRegistration? _llamadaAction;
   MonacoActionRegistration? _findAction;
@@ -482,17 +515,82 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     _tabsScrollCtrl.addListener(_onTabsScroll);
     editorThemeStore.addListener(_onEditorThemeChanged);
     editorCursorStore.addListener(_onEditorCursorChanged);
+    widget.onRegisterTourStarter?.call(() => _startEditorTour(isAuto: false));
+    TourService.instance.addListener(_onTourServiceChanged);
     // Two frames ensure DWM/DirectComposition is ready before WebView2 init.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) setState(() => _ready = true);
+        if (mounted) {
+          setState(() => _ready = true);
+          _maybeAutoStartEditorTour();
+        }
       });
     });
+  }
+
+  void _startEditorTour({bool isAuto = false}) {
+    if (!mounted) return;
+    TourService.instance.startTour(
+      scope: TourScope.procedureEditor,
+      keys: [
+        _tourWelcomeKey,
+        _tourDocTabsKey,
+        _tourThemeBtnKey,
+        _tourOptionsBtnKey,
+        _tourVarsBtnKey,
+        _tourOutlineBtnKey,
+        _tourSnippetsBtnKey,
+        _tourPlantillasBtnKey,
+        _tourInfoDatoBtnKey,
+        _tourInfoEventoBtnKey,
+        _tourAutorizacionesBtnKey,
+        _tourUsagesBtnKey,
+        _tourExecDynBtnKey,
+        _tourExecPlsqlBtnKey,
+        _tourOpenLocalBtnKey,
+        _tourSplitBtnKey,
+        _tourCompileBtnKey,
+        _tourSaveBtnKey,
+        _tourSaveLocalBtnKey,
+        _tourDiffBtnKey,
+        _tourFormatBtnKey,
+        _tourEditorCanvasKey,
+      ],
+      context: context,
+      isAuto: isAuto,
+    );
+  }
+
+  void _maybeAutoStartEditorTour() {
+    if (!widget.isActiveTab || !_ready) return;
+    if (!TourService.instance.hasSeen(TourScope.mainShell)) return;
+    if (!TourService.instance.shouldAutoStart(TourScope.procedureEditor)) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.isActiveTab) return;
+      _startEditorTour(isAuto: true);
+    });
+  }
+
+  void _onTourServiceChanged() {
+    if (!mounted) return;
+    setState(() {});
+    if (widget.isActiveTab && !TourService.instance.isTourActive) {
+      _maybeAutoStartEditorTour();
+    }
   }
 
   @override
   void didUpdateWidget(CodeEditorPanel old) {
     super.didUpdateWidget(old);
+    if (old.onRegisterTourStarter != widget.onRegisterTourStarter) {
+      old.onRegisterTourStarter?.call(null);
+      widget.onRegisterTourStarter?.call(() => _startEditorTour(isAuto: false));
+    }
+    if (!old.isActiveTab && widget.isActiveTab) {
+      _maybeAutoStartEditorTour();
+    }
     if (old.procedimiento.cdProcedimiento !=
         widget.procedimiento.cdProcedimiento) {
       _switchToProc(widget.procedimiento);
@@ -536,6 +634,8 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   @override
   void dispose() {
     _disposed = true;
+    TourService.instance.removeListener(_onTourServiceChanged);
+    widget.onRegisterTourStarter?.call(null);
     if (identical(CodeEditorPanel._activeState, this)) {
       CodeEditorPanel._activeState = null;
     }
@@ -565,6 +665,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     _disposeQuietly(() => _infoEventoAction?.dispose());
     _disposeQuietly(() => _infoDatoAction?.dispose());
     _disposeQuietly(() => _infoUsosAction?.dispose());
+    _disposeQuietly(() => _infoTechDetailsAction?.dispose());
     _disposeQuietly(() => _ejecutarAction?.dispose());
     _disposeQuietly(() => _llamadaAction?.dispose());
     _disposeQuietly(() => _findAction?.dispose());
@@ -1134,6 +1235,19 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
             },
           )
           .then((a) => _infoUsosAction = a),
+      ctrl
+          .addAction(
+            MonacoActionDescriptor(
+              id: MonacoAction('custom.info.detalles_tecnicos'),
+              label: 'Detalles técnicos de la regla',
+              contextMenuGroupId: 'navigation',
+              contextMenuOrder: 1.85,
+            ),
+            () async {
+              unawaited(_showTechnicalDetails());
+            },
+          )
+          .then((a) => _infoTechDetailsAction = a),
       // Abre la ventana de ejecución del procedimiento dinámico.
       ctrl
           .addAction(
@@ -2678,317 +2792,359 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     if (!_ready) return const SizedBox.expand();
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Column(
+    return Stack(
       children: [
-        // Sub-tabs de documentos (solo visible con >1 proc abierto)
-        if (_openProcs.length > 1) _buildDocTabs(isDark),
+        Column(
+          children: [
+            // Sub-tabs de documentos (solo visible con >1 proc abierto)
+            if (_openProcs.length > 1) _buildDocTabs(isDark),
 
-        // Toolbar compacta (Diff, Format)
-        _buildToolbar(isDark),
+            // Toolbar compacta (Diff, Format)
+            _buildToolbar(isDark),
 
-        // Banner de solo lectura
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 200),
-          transitionBuilder: (child, animation) => SizeTransition(
-            sizeFactor: animation,
-            alignment: Alignment.topCenter,
-            child: FadeTransition(opacity: animation, child: child),
-          ),
-          child: _readOnly
-              ? Container(
-                  key: const ValueKey('readonly'),
-                  width: double.infinity,
-                  color: Colors.amber.withValues(alpha: 0.12),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 5,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.lock_outline,
-                        size: 13,
-                        color: Colors.amber[700],
+            // Banner de solo lectura
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              transitionBuilder: (child, animation) => SizeTransition(
+                sizeFactor: animation,
+                alignment: Alignment.topCenter,
+                child: FadeTransition(opacity: animation, child: child),
+              ),
+              child: _readOnly
+                  ? Container(
+                      key: const ValueKey('readonly'),
+                      width: double.infinity,
+                      color: Colors.amber.withValues(alpha: 0.12),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        'Editor en modo solo lectura — los cambios no se aplicarán',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.amber[700],
-                        ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.lock_outline,
+                            size: 13,
+                            color: Colors.amber[700],
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Editor en modo solo lectura — los cambios no se aplicarán',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.amber[700],
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink(key: ValueKey('noreadonly')),
-        ),
+                    )
+                  : const SizedBox.shrink(key: ValueKey('noreadonly')),
+            ),
 
-        // Draft restore banner
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 200),
-          transitionBuilder: (child, animation) => SizeTransition(
-            sizeFactor: animation,
-            alignment: Alignment.topCenter,
-            child: FadeTransition(opacity: animation, child: child),
-          ),
-          child: _draftVisible[_activeProcId] == true
-              ? Container(
-                  key: const ValueKey('draft'),
-                  width: double.infinity,
-                  color: const Color(0xFF0078D4).withValues(alpha: 0.10),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 5,
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(
-                        Icons.restore_rounded,
-                        size: 13,
-                        color: Color(0xFF0078D4),
+            // Draft restore banner
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              transitionBuilder: (child, animation) => SizeTransition(
+                sizeFactor: animation,
+                alignment: Alignment.topCenter,
+                child: FadeTransition(opacity: animation, child: child),
+              ),
+              child: _draftVisible[_activeProcId] == true
+                  ? Container(
+                      key: const ValueKey('draft'),
+                      width: double.infinity,
+                      color: const Color(0xFF0078D4).withValues(alpha: 0.10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
                       ),
-                      const SizedBox(width: 6),
-                      const Expanded(
-                        child: Text(
-                          'Borrador sin guardar restaurado',
-                          style: TextStyle(
-                            fontSize: 11,
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.restore_rounded,
+                            size: 13,
                             color: Color(0xFF0078D4),
                           ),
-                        ),
-                      ),
-                      InkWell(
-                        onTap: () => _discardDraft(_activeProcId!),
-                        child: const Text(
-                          'Descartar',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: Color(0xFF0078D4),
-                            fontWeight: FontWeight.w600,
-                            decoration: TextDecoration.underline,
+                          const SizedBox(width: 6),
+                          const Expanded(
+                            child: Text(
+                              'Borrador sin guardar restaurado',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF0078D4),
+                              ),
+                            ),
                           ),
-                        ),
+                          InkWell(
+                            onTap: () => _discardDraft(_activeProcId!),
+                            child: const Text(
+                              'Descartar',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF0078D4),
+                                fontWeight: FontWeight.w600,
+                                decoration: TextDecoration.underline,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink(key: ValueKey('nodraft')),
-        ),
+                    )
+                  : const SizedBox.shrink(key: ValueKey('nodraft')),
+            ),
 
-        // Editor Monaco + overlay de schema
-        Expanded(
-          child: RepaintBoundary(
-            key: _editorAreaKey,
-            child: LayoutBuilder(
-              builder: (context, constraints) => Stack(
-                children: [
-                  Row(
-                    children: [
-                      // Monaco editor — takes all remaining width
-                      Expanded(
-                        child: EditorSplitContainer(
-                          splitMode: _splitMode,
-                          ratio: _splitRatio,
-                          onRatioChanged: (r) {
-                            setState(() => _splitRatio = r);
-                            _savePrefs();
-                          },
-                          onCloseSecondary: () {
-                            setState(() {
-                              _splitMode = EditorSplitMode.none;
-                              _ctrl2 = null;
-                            });
-                            _savePrefs();
-                          },
-                          primaryChild: MonacoEditor(
-                            initialText: widget.procedimiento.deTexto,
-                            options: EditorOptions(
-                              language: _langFor(widget.procedimiento),
-                              theme: editorThemeStore.monacoTheme,
-                              fontSize: _fontSize,
-                              cursorStyle: editorCursorStore.cursorStyle,
-                              minimap: MonacoMinimapOptions(enabled: _minimap),
-                              wordWrap: _wordWrap
-                                  ? MonacoWordWrap.on
-                                  : MonacoWordWrap.off,
-                              lineNumbers: _lineNumbers
-                                  ? MonacoLineNumbers.on
-                                  : MonacoLineNumbers.off,
-                              renderWhitespace: _renderWhitespace
-                                  ? RenderWhitespace.all
-                                  : RenderWhitespace.none,
-                              tabSize: 2,
-                              bracketPairColorization: _bracketPairColorization,
-                              stickyScroll: MonacoStickyScroll(
-                                enabled: _stickyScroll,
-                              ),
-                              folding: _folding,
-                              readOnly: _readOnly,
-                              smoothScrolling: _smoothScrolling,
-                              mouseWheelZoom: _mouseWheelZoom,
-                              formatOnPaste: _formatOnPaste,
-                              quickSuggestions: _quickSuggestions,
-                              parameterHints: _parameterHints,
-                              hover: _hover,
-                              links: _links,
-                              occurrencesHighlight: _occurrencesHighlight,
-                              contextMenu: _contextMenu,
-                              extra: const {'fixedOverflowWidgets': true},
-                            ),
-                            showStatusBar: true,
-                            page: const MonacoPageConfig(
-                              customCss:
-                                  '.plsql-error-line { background: rgba(255,68,68,0.1) !important; }',
-                            ),
-                            contentDebounce: const Duration(milliseconds: 600),
-                            onReady: _onReady,
-                            onContentChanged: (text) {
-                              _onContentChanged(text);
-                              if (_splitMode != EditorSplitMode.none &&
-                                  !_isSyncingSplit &&
-                                  _ctrl2 != null) {
-                                _isSyncingSplit = true;
-                                _ctrl2!.document.setText(text).whenComplete(() {
-                                  _isSyncingSplit = false;
-                                });
-                              }
-                            },
-                            onError: (err, _) =>
-                                debugPrint('Monaco error: $err'),
-                            interactionEnabled: true,
-                          ),
-                          secondaryBuilder: (context) => MonacoEditor(
-                            initialText: _editorFullText.isNotEmpty
-                                ? _editorFullText
-                                : widget.procedimiento.deTexto,
-                            options: EditorOptions(
-                              language: _langFor(widget.procedimiento),
-                              theme: editorThemeStore.monacoTheme,
-                              fontSize: _fontSize,
-                              cursorStyle: editorCursorStore.cursorStyle,
-                              minimap: MonacoMinimapOptions(enabled: _minimap),
-                              wordWrap: _wordWrap
-                                  ? MonacoWordWrap.on
-                                  : MonacoWordWrap.off,
-                              lineNumbers: _lineNumbers
-                                  ? MonacoLineNumbers.on
-                                  : MonacoLineNumbers.off,
-                              renderWhitespace: _renderWhitespace
-                                  ? RenderWhitespace.all
-                                  : RenderWhitespace.none,
-                              tabSize: 2,
-                              bracketPairColorization: _bracketPairColorization,
-                              stickyScroll: MonacoStickyScroll(
-                                enabled: _stickyScroll,
-                              ),
-                              folding: _folding,
-                              readOnly: _readOnly,
-                              smoothScrolling: _smoothScrolling,
-                              mouseWheelZoom: _mouseWheelZoom,
-                              formatOnPaste: _formatOnPaste,
-                              quickSuggestions: _quickSuggestions,
-                              parameterHints: _parameterHints,
-                              hover: _hover,
-                              links: _links,
-                              occurrencesHighlight: _occurrencesHighlight,
-                              contextMenu: _contextMenu,
-                              extra: const {'fixedOverflowWidgets': true},
-                            ),
-                            showStatusBar: true,
-                            page: const MonacoPageConfig(
-                              customCss:
-                                  '.plsql-error-line { background: rgba(255,68,68,0.1) !important; }',
-                            ),
-                            contentDebounce: const Duration(milliseconds: 600),
-                            onReady: (ctrl) {
-                              _ctrl2 = ctrl;
-                              EditorThemeStore.defineAllThemes(ctrl)
-                                  .then(
-                                    (_) => ctrl.setTheme(
-                                      editorThemeStore.monacoTheme,
+            // Editor Monaco + overlay de schema
+            Expanded(
+              child: GuidedShowcase(
+                showcaseKey: _tourEditorCanvasKey,
+                step: TourCatalog.editorCanvas,
+                targetPadding: EdgeInsets.zero,
+                child: IgnorePointer(
+                  ignoring: TourService.instance.isTourActive,
+                  child: RepaintBoundary(
+                    key: _editorAreaKey,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) => Stack(
+                        children: [
+                          Row(
+                            children: [
+                              // Monaco editor — takes all remaining width
+                              Expanded(
+                                child: EditorSplitContainer(
+                                  splitMode: _splitMode,
+                                  ratio: _splitRatio,
+                                  onRatioChanged: (r) {
+                                    setState(() => _splitRatio = r);
+                                    _savePrefs();
+                                  },
+                                  onCloseSecondary: () {
+                                    setState(() {
+                                      _splitMode = EditorSplitMode.none;
+                                      _ctrl2 = null;
+                                    });
+                                    _savePrefs();
+                                  },
+                                  primaryChild: MonacoEditor(
+                                    initialText: widget.procedimiento.deTexto,
+                                    options: EditorOptions(
+                                      language: _langFor(widget.procedimiento),
+                                      theme: editorThemeStore.monacoTheme,
+                                      fontSize: _fontSize,
+                                      cursorStyle:
+                                          editorCursorStore.cursorStyle,
+                                      minimap: MonacoMinimapOptions(
+                                        enabled: _minimap,
+                                      ),
+                                      wordWrap: _wordWrap
+                                          ? MonacoWordWrap.on
+                                          : MonacoWordWrap.off,
+                                      lineNumbers: _lineNumbers
+                                          ? MonacoLineNumbers.on
+                                          : MonacoLineNumbers.off,
+                                      renderWhitespace: _renderWhitespace
+                                          ? RenderWhitespace.all
+                                          : RenderWhitespace.none,
+                                      tabSize: 2,
+                                      bracketPairColorization:
+                                          _bracketPairColorization,
+                                      stickyScroll: MonacoStickyScroll(
+                                        enabled: _stickyScroll,
+                                      ),
+                                      folding: _folding,
+                                      readOnly: _readOnly,
+                                      smoothScrolling: _smoothScrolling,
+                                      mouseWheelZoom: _mouseWheelZoom,
+                                      formatOnPaste: _formatOnPaste,
+                                      quickSuggestions: _quickSuggestions,
+                                      parameterHints: _parameterHints,
+                                      hover: _hover,
+                                      links: _links,
+                                      occurrencesHighlight:
+                                          _occurrencesHighlight,
+                                      contextMenu: _contextMenu,
+                                      extra: const {
+                                        'fixedOverflowWidgets': true,
+                                      },
                                     ),
-                                  )
-                                  .catchError((_) {});
-                            },
-                            onContentChanged: (text) {
-                              if (!_isSyncingSplit) {
-                                _isSyncingSplit = true;
-                                _onContentChanged(text);
-                                if (_ctrl != null) {
-                                  _ctrl!.document.setText(text).whenComplete(
-                                    () {
-                                      _isSyncingSplit = false;
+                                    showStatusBar: true,
+                                    page: const MonacoPageConfig(
+                                      customCss:
+                                          '.plsql-error-line { background: rgba(255,68,68,0.1) !important; }',
+                                    ),
+                                    contentDebounce: const Duration(
+                                      milliseconds: 600,
+                                    ),
+                                    onReady: _onReady,
+                                    onContentChanged: (text) {
+                                      _onContentChanged(text);
+                                      if (_splitMode != EditorSplitMode.none &&
+                                          !_isSyncingSplit &&
+                                          _ctrl2 != null) {
+                                        _isSyncingSplit = true;
+                                        _ctrl2!.document
+                                            .setText(text)
+                                            .whenComplete(() {
+                                              _isSyncingSplit = false;
+                                            });
+                                      }
                                     },
-                                  );
-                                } else {
-                                  _isSyncingSplit = false;
-                                }
-                              }
-                            },
-                            onError: (err, _) =>
-                                debugPrint('Monaco split error: $err'),
-                            interactionEnabled: true,
+                                    onError: (err, _) =>
+                                        debugPrint('Monaco error: $err'),
+                                    interactionEnabled:
+                                        !TourService.instance.isTourActive,
+                                  ),
+                                  secondaryBuilder: (context) => MonacoEditor(
+                                    initialText: _editorFullText.isNotEmpty
+                                        ? _editorFullText
+                                        : widget.procedimiento.deTexto,
+                                    options: EditorOptions(
+                                      language: _langFor(widget.procedimiento),
+                                      theme: editorThemeStore.monacoTheme,
+                                      fontSize: _fontSize,
+                                      cursorStyle:
+                                          editorCursorStore.cursorStyle,
+                                      minimap: MonacoMinimapOptions(
+                                        enabled: _minimap,
+                                      ),
+                                      wordWrap: _wordWrap
+                                          ? MonacoWordWrap.on
+                                          : MonacoWordWrap.off,
+                                      lineNumbers: _lineNumbers
+                                          ? MonacoLineNumbers.on
+                                          : MonacoLineNumbers.off,
+                                      renderWhitespace: _renderWhitespace
+                                          ? RenderWhitespace.all
+                                          : RenderWhitespace.none,
+                                      tabSize: 2,
+                                      bracketPairColorization:
+                                          _bracketPairColorization,
+                                      stickyScroll: MonacoStickyScroll(
+                                        enabled: _stickyScroll,
+                                      ),
+                                      folding: _folding,
+                                      readOnly: _readOnly,
+                                      smoothScrolling: _smoothScrolling,
+                                      mouseWheelZoom: _mouseWheelZoom,
+                                      formatOnPaste: _formatOnPaste,
+                                      quickSuggestions: _quickSuggestions,
+                                      parameterHints: _parameterHints,
+                                      hover: _hover,
+                                      links: _links,
+                                      occurrencesHighlight:
+                                          _occurrencesHighlight,
+                                      contextMenu: _contextMenu,
+                                      extra: const {
+                                        'fixedOverflowWidgets': true,
+                                      },
+                                    ),
+                                    showStatusBar: true,
+                                    page: const MonacoPageConfig(
+                                      customCss:
+                                          '.plsql-error-line { background: rgba(255,68,68,0.1) !important; }',
+                                    ),
+                                    contentDebounce: const Duration(
+                                      milliseconds: 600,
+                                    ),
+                                    onReady: (ctrl) {
+                                      _ctrl2 = ctrl;
+                                      EditorThemeStore.defineAllThemes(ctrl)
+                                          .then(
+                                            (_) => ctrl.setTheme(
+                                              editorThemeStore.monacoTheme,
+                                            ),
+                                          )
+                                          .catchError((_) {});
+                                    },
+                                    onContentChanged: (text) {
+                                      if (!_isSyncingSplit) {
+                                        _isSyncingSplit = true;
+                                        _onContentChanged(text);
+                                        if (_ctrl != null) {
+                                          _ctrl!.document
+                                              .setText(text)
+                                              .whenComplete(() {
+                                                _isSyncingSplit = false;
+                                              });
+                                        } else {
+                                          _isSyncingSplit = false;
+                                        }
+                                      }
+                                    },
+                                    onError: (err, _) =>
+                                        debugPrint('Monaco split error: $err'),
+                                    interactionEnabled:
+                                        !TourService.instance.isTourActive,
+                                  ),
+                                ),
+                              ),
+                              // Docked variables panel
+                              if (_varsDocked)
+                                Builder(
+                                  builder: (context) {
+                                    final dockedVars = _filteredVariables();
+                                    if (dockedVars.isEmpty) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return _VarsDockedPanel(
+                                      vars: dockedVars,
+                                      onSelected: (v) async {
+                                        final ctrl = _ctrl;
+                                        if (ctrl == null) return;
+                                        final pos = await ctrl
+                                            .getCursorPosition();
+                                        if (pos != null) {
+                                          await ctrl.document.insert(
+                                            pos,
+                                            ':${v.cdVariable}',
+                                          );
+                                        }
+                                      },
+                                      onUnpin: () {
+                                        setState(() => _varsDocked = false);
+                                        _savePrefs();
+                                      },
+                                    );
+                                  },
+                                ),
+                              // Outline sidebar
+                              if (_showOutline)
+                                _EditorOutlinePanel(
+                                  items: _outlineItems,
+                                  code: _editorFullText,
+                                  ambiente: widget.ambiente,
+                                  schemaObjects: _cachedSchemaObjTypes,
+                                  onItemTap: (line) async {
+                                    await _withCtrl((ctrl) async {
+                                      await ctrl.revealLine(line, center: true);
+                                      await ctrl.setCursorPosition(
+                                        Position(line: line, column: 1),
+                                      );
+                                    });
+                                  },
+                                  onClose: () {
+                                    setState(() => _showOutline = false);
+                                    _savePrefs();
+                                  },
+                                ),
+                            ],
                           ),
-                        ),
+                          // Panel de problemas (sintaxis + compilación Oracle)
+                          if (_showProblemsPanel)
+                            ..._buildProblemsPanelLayers(
+                              context,
+                              constraints.biggest,
+                            ),
+                        ],
                       ),
-                      // Docked variables panel
-                      if (_varsDocked)
-                        Builder(
-                          builder: (context) {
-                            final dockedVars = _filteredVariables();
-                            if (dockedVars.isEmpty) {
-                              return const SizedBox.shrink();
-                            }
-                            return _VarsDockedPanel(
-                              vars: dockedVars,
-                              onSelected: (v) async {
-                                final ctrl = _ctrl;
-                                if (ctrl == null) return;
-                                final pos = await ctrl.getCursorPosition();
-                                if (pos != null) {
-                                  await ctrl.document.insert(
-                                    pos,
-                                    ':${v.cdVariable}',
-                                  );
-                                }
-                              },
-                              onUnpin: () {
-                                setState(() => _varsDocked = false);
-                                _savePrefs();
-                              },
-                            );
-                          },
-                        ),
-                      // Outline sidebar
-                      if (_showOutline)
-                        _EditorOutlinePanel(
-                          items: _outlineItems,
-                          code: _editorFullText,
-                          ambiente: widget.ambiente,
-                          schemaObjects: _cachedSchemaObjTypes,
-                          onItemTap: (line) async {
-                            await _withCtrl((ctrl) async {
-                              await ctrl.revealLine(line, center: true);
-                              await ctrl.setCursorPosition(
-                                Position(line: line, column: 1),
-                              );
-                            });
-                          },
-                          onClose: () {
-                            setState(() => _showOutline = false);
-                            _savePrefs();
-                          },
-                        ),
-                    ],
+                    ),
                   ),
-                  // Panel de problemas (sintaxis + compilación Oracle)
-                  if (_showProblemsPanel)
-                    ..._buildProblemsPanelLayers(context, constraints.biggest),
-                ],
+                ),
               ),
             ),
-          ),
+          ],
+        ),
+        TourWelcomeAnchor(
+          showcaseKey: _tourWelcomeKey,
+          step: TourCatalog.welcomeCodeEditor,
         ),
       ],
     );

@@ -73,6 +73,7 @@ class AzureDevOpsAuthContext {
 class AzureDevOpsWorkItemSummary {
   final int id;
   final int rev;
+  final String? project;
   final String workItemType;
   final String title;
   final String state;
@@ -94,6 +95,7 @@ class AzureDevOpsWorkItemSummary {
   const AzureDevOpsWorkItemSummary({
     required this.id,
     required this.rev,
+    this.project,
     required this.workItemType,
     required this.title,
     required this.state,
@@ -117,6 +119,12 @@ class AzureDevOpsWorkItemSummary {
     return AzureDevOpsWorkItemSummary(
       id: _readInt(json, ['id', 'Id']) ?? 0,
       rev: _readInt(json, ['rev', 'Rev']) ?? 0,
+      project: _readNullableString(json, [
+        'project',
+        'Project',
+        'teamProject',
+        'TeamProject',
+      ]),
       workItemType:
           _readString(json, ['workItemType', 'WorkItemType']) ?? 'Work Item',
       title: _readString(json, ['title', 'Title']) ?? '',
@@ -150,6 +158,53 @@ class AzureDevOpsWorkItemSummary {
         'ticketsDespliegueIds',
         'TicketsDespliegueIds',
       ]),
+    );
+  }
+
+  AzureDevOpsWorkItemSummary copyWith({
+    int? id,
+    int? rev,
+    String? project,
+    String? workItemType,
+    String? title,
+    String? state,
+    String? reason,
+    String? assignedTo,
+    String? assignedToEmail,
+    String? createdBy,
+    String? createdByEmail,
+    String? iterationPath,
+    String? areaPath,
+    int? priority,
+    List<String>? tags,
+    String? createdDate,
+    String? changedDate,
+    String? webUrl,
+    bool? tieneTicketDespliegueLocal,
+    List<String>? ticketsDespliegueIds,
+  }) {
+    return AzureDevOpsWorkItemSummary(
+      id: id ?? this.id,
+      rev: rev ?? this.rev,
+      project: project ?? this.project,
+      workItemType: workItemType ?? this.workItemType,
+      title: title ?? this.title,
+      state: state ?? this.state,
+      reason: reason ?? this.reason,
+      assignedTo: assignedTo ?? this.assignedTo,
+      assignedToEmail: assignedToEmail ?? this.assignedToEmail,
+      createdBy: createdBy ?? this.createdBy,
+      createdByEmail: createdByEmail ?? this.createdByEmail,
+      iterationPath: iterationPath ?? this.iterationPath,
+      areaPath: areaPath ?? this.areaPath,
+      priority: priority ?? this.priority,
+      tags: tags ?? this.tags,
+      createdDate: createdDate ?? this.createdDate,
+      changedDate: changedDate ?? this.changedDate,
+      webUrl: webUrl ?? this.webUrl,
+      tieneTicketDespliegueLocal:
+          tieneTicketDespliegueLocal ?? this.tieneTicketDespliegueLocal,
+      ticketsDespliegueIds: ticketsDespliegueIds ?? this.ticketsDespliegueIds,
     );
   }
 
@@ -442,6 +497,37 @@ class AzureDevOpsWorkItemTypeMetadata {
       }
     }
     return null;
+  }
+
+  AzureDevOpsWorkItemFieldDefinition? get priorityField =>
+      findField(exactReferenceNames: const ['Microsoft.VSTS.Common.Priority']);
+
+  /// Indica si la metadata recibida contiene definiciones de campos.
+  /// Si está vacía (p. ej. backend anterior o respuesta parcial), se aplica
+  /// fallback seguro manteniendo compatibilidad.
+  bool get hasFieldMetadata => fields.isNotEmpty;
+
+  /// Indica si el tipo de Work Item soporta el campo `Microsoft.VSTS.Common.Priority`.
+  bool get supportsPriority => !hasFieldMetadata || priorityField != null;
+
+  /// Valores enteros permitidos para `Priority` según la metadata del tipo.
+  ///
+  /// - Si no hay metadata de campos (`fields` vacío), retorna `[1, 2, 3, 4]`.
+  /// - Si el tipo no define `Microsoft.VSTS.Common.Priority`, retorna `[]`.
+  /// - Si el campo existe pero no restringe `allowedValues`, retorna `[1, 2, 3, 4]`.
+  /// - Si define `allowedValues`, parsea los enteros válidos ordenados sin duplicados.
+  List<int> get allowedPriorityValues {
+    if (!hasFieldMetadata) return const [1, 2, 3, 4];
+    final field = priorityField;
+    if (field == null) return const [];
+    if (field.allowedValues.isEmpty) return const [1, 2, 3, 4];
+    final parsed = <int>{};
+    for (final raw in field.allowedValues) {
+      final value = int.tryParse(raw.trim());
+      if (value != null) parsed.add(value);
+    }
+    final sorted = parsed.toList()..sort();
+    return sorted;
   }
 
   AzureDevOpsWorkItemFieldDefinition? get acceptanceCriteriaField => findField(

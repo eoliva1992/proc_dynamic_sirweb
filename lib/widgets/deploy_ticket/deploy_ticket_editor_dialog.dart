@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -22,8 +23,10 @@ import 'azure_devops_upload_ticket_files_dialog.dart';
 import 'azure_devops_work_item_panel.dart';
 import 'create_ticket_folder_dialog.dart';
 import 'deploy_script_config_dialog.dart';
+import 'deploy_ticket_artifact_opener.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
 import 'deploy_ticket_order_tab.dart';
+import 'deploy_ticket_transfer_dialog.dart';
 import 'link_existing_notes_dialog.dart';
 import 'reverse_sql_config_dialog.dart';
 import 'script_code_editor_dialog.dart';
@@ -86,6 +89,8 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
   double _restoreH = 740;
   Offset _restorePos = Offset.zero;
   Duration _anim = Duration.zero;
+  bool _copiedIndexFeedback = false;
+  Timer? _copiedIndexTimer;
 
   // Controladores principales
   late TextEditingController _numeroSolCtrl;
@@ -128,8 +133,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       _triggers.length +
       _bloqueLogico.length;
 
-  int get _totalOrderSteps =>
-      _buildTicketFromInputs().defaultExecutionOrder().length;
+  String get _orderTabLabel {
+    final resolved = _buildTicketFromInputs().resolvedExecutionOrder();
+    final total = resolved.length;
+    final active = resolved.where((e) => !e.excluido).length;
+    return active < total ? 'Orden ($active/$total)' : 'Orden ($total)';
+  }
 
   @override
   void initState() {
@@ -235,6 +244,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
 
   @override
   void dispose() {
+    _copiedIndexTimer?.cancel();
     FloatingWindowSlots.release(_slot);
     _tabController.dispose();
     _numeroSolCtrl.dispose();
@@ -452,6 +462,13 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     final text = ticket.toIndexTxt();
     Clipboard.setData(ClipboardData(text: text));
     AppToast.success('Formato index.txt copiado al portapapeles');
+    _copiedIndexTimer?.cancel();
+    setState(() => _copiedIndexFeedback = true);
+    _copiedIndexTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() => _copiedIndexFeedback = false);
+      }
+    });
   }
 
   Future<void> _exportDeployProduction() async {
@@ -472,6 +489,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
       context,
       ticket: ticket,
       workItemId: wiId,
+      selectBeforeGenerate: true,
       ticketLoader: () async => _buildTicketFromInputs(),
     );
   }
@@ -760,200 +778,334 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           onDark: isDark,
           lineColor: cs.primary.withValues(alpha: 0.3),
           decoration: BoxDecoration(
-            color: isDark ? const Color(0xFF26262B) : const Color(0xFFF6F8FA),
+            gradient: LinearGradient(
+              colors: isDark
+                  ? [
+                      cs.primary.withValues(alpha: 0.24),
+                      cs.surfaceContainerHigh,
+                    ]
+                  : [
+                      cs.primary.withValues(alpha: 0.12),
+                      cs.surfaceContainerLow,
+                    ],
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+            ),
             border: Border(bottom: BorderSide(color: divColor, width: 0.8)),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            children: [
-              titleArea(
-                Container(
-                  padding: const EdgeInsets.all(7),
-                  decoration: BoxDecoration(
-                    color: cs.primary.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(8),
+          child: LayoutBuilder(
+            builder: (context, headerConstraints) {
+              final compactActions = headerConstraints.maxWidth < 1020;
+              return Row(
+                children: [
+                  titleArea(
+                    Container(
+                      padding: const EdgeInsets.all(7),
+                      decoration: BoxDecoration(
+                        color: cs.primary.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        _isEditing
+                            ? Icons.edit_note_rounded
+                            : Icons.rocket_launch_rounded,
+                        color: cs.primary,
+                        size: 18,
+                      ),
+                    ),
                   ),
-                  child: Icon(
-                    _isEditing
-                        ? Icons.edit_note_rounded
-                        : Icons.rocket_launch_rounded,
-                    color: cs.primary,
-                    size: 18,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: titleArea(
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: titleArea(
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Flexible(
-                            child: Text(
-                              _isEditing
-                                  ? 'Editar Ficha de Pase Git'
-                                  : 'Nuevo Ticket de Despliegue Git',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                                color: isDark
-                                    ? Colors.white
-                                    : const Color(0xFF1F2328),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  _isEditing
+                                      ? 'Editar Ficha de Pase Git'
+                                      : 'Nuevo Ticket de Despliegue Git',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 14,
+                                    color: cs.onSurface,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.primary.withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: cs.primary.withValues(alpha: 0.3),
+                                      width: 0.8,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _numeroSolCtrl.text.isNotEmpty
+                                        ? _numeroSolCtrl.text
+                                        : 'Borrador',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+                          Text(
+                            'Configuración de objetos de pase en base de datos e integración index.txt',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: cs.onSurfaceVariant,
                             ),
-                            decoration: BoxDecoration(
-                              color: cs.primary.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(
-                                color: cs.primary.withValues(alpha: 0.3),
-                                width: 0.8,
-                              ),
-                            ),
-                            child: Text(
-                              _numeroSolCtrl.text.isNotEmpty
-                                  ? _numeroSolCtrl.text
-                                  : 'Borrador',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: cs.primary,
-                              ),
-                            ),
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ],
                       ),
-                      Text(
-                        'Configuración de objetos de pase en base de datos e integración index.txt',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: isDark ? Colors.white54 : Colors.black54,
+                    ),
+                  ),
+                  if (compactActions) ...[
+                    Tooltip(
+                      message: 'Exportar Pase',
+                      child: IconButton(
+                        icon: const Icon(
+                          Icons.file_download_outlined,
+                          size: 17,
                         ),
-                        overflow: TextOverflow.ellipsis,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _exportDeployProduction,
                       ),
-                    ],
-                  ),
-                ),
-              ),
-              FilledButton.tonalIcon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 0,
-                  ),
-                  minimumSize: const Size(60, 30),
-                  backgroundColor: cs.primary.withValues(alpha: 0.15),
-                  foregroundColor: cs.onSurface,
-                ),
-                icon: const Icon(Icons.file_download_outlined, size: 14),
-                label: const Text(
-                  'Exportar Pase',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
-                ),
-                onPressed: _exportDeployProduction,
-              ),
-              const SizedBox(width: 6),
-              ValueListenableBuilder<TextEditingValue>(
-                valueListenable: _urlCtrl,
-                builder: (context, value, _) {
-                  final wiId = extractAzureDevOpsWorkItemId(url: value.text);
-                  return Tooltip(
-                    message: wiId != null
-                        ? 'Generar archivos del pase temporalmente y subirlos al Work Item #$wiId'
-                        : 'Ingresa una URL de Azure DevOps en General & Solicitud para habilitar',
-                    child: FilledButton.tonalIcon(
+                    ),
+                    Tooltip(
+                      message: 'Transferir BD',
+                      child: IconButton(
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => showDeployTicketTransferDialog(
+                          context,
+                          ticket: _buildTicketFromInputs(),
+                        ),
+                      ),
+                    ),
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _urlCtrl,
+                      builder: (context, value, _) {
+                        final wiId = extractAzureDevOpsWorkItemId(
+                          url: value.text,
+                        );
+                        return Tooltip(
+                          message: wiId != null
+                              ? 'Subir archivos del pase al Work Item #$wiId'
+                              : 'Ingresa una URL de Azure DevOps para habilitar',
+                          child: IconButton(
+                            icon: Icon(
+                              Icons.cloud_upload_outlined,
+                              size: 17,
+                              color: wiId != null
+                                  ? const Color(0xFF0078D4)
+                                  : null,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: wiId != null
+                                ? _uploadTicketFilesToAzure
+                                : null,
+                          ),
+                        );
+                      },
+                    ),
+                    Tooltip(
+                      message: 'Importar index.txt',
+                      child: IconButton(
+                        icon: const Icon(Icons.file_upload_outlined, size: 17),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _importIndexTxt,
+                      ),
+                    ),
+                  ] else ...[
+                    FilledButton.tonalIcon(
                       style: FilledButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
                           vertical: 0,
                         ),
                         minimumSize: const Size(60, 30),
-                        backgroundColor: wiId != null
-                            ? const Color(0xFF0078D4).withValues(alpha: 0.16)
-                            : null,
-                        foregroundColor: wiId != null ? cs.onSurface : null,
+                        backgroundColor: cs.primary.withValues(alpha: 0.15),
+                        foregroundColor: cs.onSurface,
                       ),
-                      icon: const Icon(Icons.cloud_upload_outlined, size: 14),
+                      icon: const Icon(Icons.file_download_outlined, size: 14),
                       label: const Text(
-                        'Subir a Azure',
+                        'Exportar Pase',
                         style: TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
-                      onPressed: wiId != null
-                          ? _uploadTicketFilesToAzure
-                          : null,
+                      onPressed: _exportDeployProduction,
                     ),
-                  );
-                },
-              ),
-              const SizedBox(width: 6),
-              FilledButton.tonalIcon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 0,
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message:
+                          'Transferir artefactos y scripts seleccionados a otras bases de datos (excluyendo Producción)',
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 0,
+                          ),
+                          minimumSize: const Size(60, 30),
+                          backgroundColor: Colors.deepPurpleAccent.withValues(
+                            alpha: 0.16,
+                          ),
+                          foregroundColor: cs.onSurface,
+                        ),
+                        icon: const Icon(Icons.swap_horiz_rounded, size: 15),
+                        label: const Text(
+                          'Transferir BD',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        onPressed: () => showDeployTicketTransferDialog(
+                          context,
+                          ticket: _buildTicketFromInputs(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _urlCtrl,
+                      builder: (context, value, _) {
+                        final wiId = extractAzureDevOpsWorkItemId(
+                          url: value.text,
+                        );
+                        return Tooltip(
+                          message: wiId != null
+                              ? 'Generar archivos del pase temporalmente y subirlos al Work Item #$wiId'
+                              : 'Ingresa una URL de Azure DevOps en General & Solicitud para habilitar',
+                          child: FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 0,
+                              ),
+                              minimumSize: const Size(60, 30),
+                              backgroundColor: wiId != null
+                                  ? const Color(
+                                      0xFF0078D4,
+                                    ).withValues(alpha: 0.16)
+                                  : null,
+                              foregroundColor: wiId != null
+                                  ? cs.onSurface
+                                  : null,
+                            ),
+                            icon: const Icon(
+                              Icons.cloud_upload_outlined,
+                              size: 14,
+                            ),
+                            label: const Text(
+                              'Subir a Azure',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            onPressed: wiId != null
+                                ? _uploadTicketFilesToAzure
+                                : null,
+                          ),
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 0,
+                        ),
+                        minimumSize: const Size(60, 30),
+                      ),
+                      icon: const Icon(Icons.file_upload_outlined, size: 15),
+                      label: const Text(
+                        'Importar index.txt',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                      onPressed: _importIndexTxt,
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: _copiedIndexFeedback
+                        ? '¡index.txt copiado!'
+                        : 'Copiar contenido index.txt',
+                    icon: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 180),
+                      child: Icon(
+                        _copiedIndexFeedback
+                            ? Icons.check_rounded
+                            : Icons.copy_rounded,
+                        key: ValueKey(_copiedIndexFeedback),
+                        size: 17,
+                        color: _copiedIndexFeedback ? Colors.green : null,
+                      ),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _copyIndexTxt,
                   ),
-                  minimumSize: const Size(60, 30),
-                ),
-                icon: const Icon(Icons.file_upload_outlined, size: 15),
-                label: const Text(
-                  'Importar index.txt',
-                  style: TextStyle(fontSize: 11.5),
-                ),
-                onPressed: _importIndexTxt,
-              ),
-              const SizedBox(width: 6),
-              IconButton(
-                tooltip: 'Copiar contenido index.txt',
-                icon: const Icon(Icons.copy_rounded, size: 17),
-                onPressed: _copyIndexTxt,
-              ),
-              IconButton(
-                tooltip: 'Guardar como archivo index.txt',
-                icon: const Icon(Icons.download_rounded, size: 18),
-                onPressed: _exportIndexTxt,
-              ),
-              IconButton(
-                tooltip:
-                    'Configurar Header, Footer y Comandos de Scripts (.sql)',
-                icon: const Icon(Icons.tune_rounded, size: 18),
-                onPressed: () => DeployScriptConfigDialog.show(context),
-              ),
-              const SizedBox(width: 4),
-              WindowButton(
-                icon: Icons.remove_rounded,
-                tooltip: 'Minimizar',
-                onTap: _toggleMinimized,
-              ),
-              WindowButton(
-                icon: _maximized
-                    ? Icons.close_fullscreen_rounded
-                    : Icons.crop_square_rounded,
-                tooltip: _maximized
-                    ? 'Restaurar tamaño (F11)'
-                    : 'Maximizar (F11)',
-                onTap: _toggleMaximized,
-              ),
-              WindowButton(
-                icon: Icons.close_rounded,
-                tooltip: 'Cerrar (Esc)',
-                isClose: true,
-                onTap: _close,
-              ),
-            ],
+                  IconButton(
+                    tooltip: 'Guardar como archivo index.txt',
+                    icon: const Icon(Icons.download_rounded, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _exportIndexTxt,
+                  ),
+                  IconButton(
+                    tooltip:
+                        'Configurar Header, Footer y Comandos de Scripts (.sql)',
+                    icon: const Icon(Icons.tune_rounded, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => DeployScriptConfigDialog.show(context),
+                  ),
+                  const SizedBox(width: 4),
+                  WindowButton(
+                    icon: Icons.remove_rounded,
+                    tooltip: 'Minimizar',
+                    onTap: _toggleMinimized,
+                  ),
+                  WindowButton(
+                    icon: _maximized
+                        ? Icons.close_fullscreen_rounded
+                        : Icons.crop_square_rounded,
+                    tooltip: _maximized
+                        ? 'Restaurar tamaño (F11)'
+                        : 'Maximizar (F11)',
+                    onTap: _toggleMaximized,
+                  ),
+                  WindowButton(
+                    icon: Icons.close_rounded,
+                    tooltip: 'Cerrar (Esc)',
+                    isClose: true,
+                    onTap: _close,
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -1010,7 +1162,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               ),
               Tab(
                 icon: const Icon(Icons.low_priority_rounded, size: 16),
-                text: 'Orden ($_totalOrderSteps)',
+                text: _orderTabLabel,
               ),
               Tab(
                 icon: const Icon(Icons.sticky_note_2_outlined, size: 16),
@@ -1093,6 +1245,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
         items: resolved,
         isDark: isDark,
         ticket: ticket,
+        onOpenItem: _openOrderItem,
         onChanged: (next) {
           setState(() => _ordenEjecucion = next);
         },
@@ -1103,9 +1256,300 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
     );
   }
 
+  void _openOrderItem(DeployTicketOrderItem item) {
+    final cat = item.categoria.trim().toUpperCase();
+    if (canOpenDeployTicketArtifact(cat)) {
+      openDeployTicketArtifact(
+        context,
+        categoria: cat,
+        nombre: item.nombre,
+        ticketDatabase: _selectedDb,
+      );
+      return;
+    }
+
+    switch (cat) {
+      case 'SQL':
+        ScriptCodeEditorDialog.show(
+          context,
+          title: 'Editor de Scripts SQL',
+          scripts: _sql,
+          initialSelectedName: item.nombre,
+          language: 'plsql',
+          themeColor: Colors.teal.shade600,
+          icon: Icons.code_rounded,
+          onSaveScripts: (updatedScripts) {
+            setState(() => _sql = updatedScripts);
+          },
+        );
+        break;
+      case 'BLK':
+        ScriptCodeEditorDialog.show(
+          context,
+          title: 'Editor de Bloques Lógicos (BLK)',
+          scripts: _bloqueLogico,
+          initialSelectedName: item.nombre,
+          language: 'plsql',
+          themeColor: Colors.cyan.shade700,
+          icon: Icons.widgets_outlined,
+          onSaveScripts: (updatedScripts) {
+            setState(() => _bloqueLogico = updatedScripts);
+          },
+        );
+        break;
+      case 'RSQL':
+        final script = _reverseSql.firstWhere(
+          (s) =>
+              DeployTicketOrderItem.normalizeNameForIdentity(
+                'RSQL',
+                s.nombre,
+              ) ==
+              DeployTicketOrderItem.normalizeNameForIdentity(
+                'RSQL',
+                item.nombre,
+              ),
+          orElse: () => DeployTicketScript(nombre: item.nombre),
+        );
+        ReverseSqlConfigDialog.show(
+          context,
+          title: 'Archivo RSQL: ${script.nombre}',
+          initialYaml: script.contenido,
+          scriptName: script.nombre,
+          ambiente: _selectedDb,
+          referenceAmbiente: _selectedDbd,
+          onSave: (yaml, filePath, scriptName) {
+            final targetName = scriptName.trim().isNotEmpty
+                ? scriptName.trim()
+                : script.nombre;
+            setState(() {
+              var idx = _reverseSql.indexWhere(
+                (s) => s.nombre == script.nombre,
+              );
+              if (idx < 0) {
+                idx = _reverseSql.indexWhere((s) => s.nombre == targetName);
+              }
+              if (idx >= 0) {
+                _reverseSql[idx] = _reverseSql[idx].copyWith(
+                  nombre: targetName,
+                  contenido: yaml,
+                );
+              } else {
+                _reverseSql.add(
+                  DeployTicketScript(nombre: targetName, contenido: yaml),
+                );
+              }
+            });
+          },
+        );
+        break;
+    }
+  }
+
   Widget _buildGeneralTab(ColorScheme cs, bool isDark) {
-    final inputBg = isDark ? const Color(0xFF26262D) : const Color(0xFFFAFAFC);
-    final borderColor = isDark ? const Color(0xFF383844) : Colors.grey.shade300;
+    final inputBg = isDark
+        ? cs.surfaceContainerHigh
+        : cs.surfaceContainerLowest;
+    final borderColor = cs.outlineVariant.withValues(
+      alpha: isDark ? 0.45 : 0.7,
+    );
+    final hrValid =
+        _hrEjecucionCtrl.text.trim().isEmpty ||
+        RegExp(
+          r'^([01]?\d|2[0-3])(:[0-5]\d)?$',
+        ).hasMatch(_hrEjecucionCtrl.text.trim());
+
+    final nusolField = TextFormField(
+      controller: _numeroSolCtrl,
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(
+        labelText: 'Número de Solicitud (NUSOL) *',
+        hintText: 'Ej. INC-56430, REQ-1234',
+        prefixIcon: const Icon(Icons.tag_rounded, size: 18),
+        suffixIcon: _numeroSolCtrl.text.trim().isNotEmpty
+            ? Icon(
+                Icons.check_circle_outline_rounded,
+                size: 16,
+                color: Colors.green.shade600,
+              )
+            : null,
+        filled: true,
+        fillColor: inputBg,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 12,
+        ),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: borderColor),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: borderColor),
+        ),
+      ),
+      validator: (v) {
+        if (v == null || v.trim().isEmpty) {
+          return 'Requerido (Matriz / FreshServer / Satélite)';
+        }
+        return null;
+      },
+    );
+
+    final tpsolField = RawAutocomplete<String>(
+      textEditingController: _tipoSolCtrl,
+      focusNode: _tipoSolFocusNode,
+      optionsBuilder: (TextEditingValue textEditingValue) {
+        final text = textEditingValue.text.trim().toLowerCase();
+        if (text.isEmpty) {
+          return DeployTicket.tiposSolicitudSugerencias;
+        }
+        return DeployTicket.tiposSolicitudSugerencias.where(
+          (opt) => opt.toLowerCase().contains(text),
+        );
+      },
+      onSelected: (String selection) {
+        setState(() => _tipoSolCtrl.text = selection);
+      },
+      fieldViewBuilder:
+          (
+            BuildContext context,
+            TextEditingController controller,
+            FocusNode focusNode,
+            VoidCallback onFieldSubmitted,
+          ) {
+            return TextFormField(
+              controller: controller,
+              focusNode: focusNode,
+              onChanged: (_) => setState(() {}),
+              onFieldSubmitted: (_) => onFieldSubmitted(),
+              decoration: InputDecoration(
+                labelText: 'Tipo de Solicitud (TPSOL) *',
+                hintText: 'Ej. Freshserver, Matriz',
+                prefixIcon: const Icon(Icons.category_outlined, size: 18),
+                suffixIcon: controller.text.trim().isNotEmpty
+                    ? Icon(
+                        Icons.check_circle_outline_rounded,
+                        size: 16,
+                        color: Colors.green.shade600,
+                      )
+                    : null,
+                filled: true,
+                fillColor: inputBg,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 12,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: borderColor),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: borderColor),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: cs.primary, width: 1.5),
+                ),
+              ),
+              validator: (v) =>
+                  v == null || v.trim().isEmpty ? 'Requerido' : null,
+            );
+          },
+      optionsViewBuilder:
+          (
+            BuildContext context,
+            AutocompleteOnSelected<String> onSelected,
+            Iterable<String> options,
+          ) {
+            return Align(
+              alignment: Alignment.topLeft,
+              child: Material(
+                elevation: 6,
+                color: isDark ? cs.surfaceContainerHigh : cs.surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: borderColor, width: 0.8),
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxHeight: 200,
+                    maxWidth: 260,
+                  ),
+                  child: ListView.builder(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    shrinkWrap: true,
+                    itemCount: options.length,
+                    itemBuilder: (BuildContext context, int index) {
+                      final option = options.elementAt(index);
+                      return InkWell(
+                        onTap: () => onSelected(option),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.subdirectory_arrow_right_rounded,
+                                size: 14,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  option,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurface,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            );
+          },
+    );
+
+    final autField = TextFormField(
+      controller: _autorizaCtrl,
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(
+        labelText: 'Autoriza (AUT) *',
+        hintText: 'Ej. ARTORRES',
+        prefixIcon: const Icon(Icons.verified_user_outlined, size: 18),
+        suffixIcon: _autorizaCtrl.text.trim().isNotEmpty
+            ? Icon(
+                Icons.check_circle_outline_rounded,
+                size: 16,
+                color: Colors.green.shade600,
+              )
+            : null,
+        filled: true,
+        fillColor: inputBg,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 12,
+        ),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: borderColor),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: BorderSide(color: borderColor),
+        ),
+      ),
+      validator: (v) => v == null || v.trim().isEmpty ? 'Requerido' : null,
+    );
 
     return ListView(
       padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
@@ -1116,212 +1560,36 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           cs,
         ),
         const SizedBox(height: 12),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              flex: 3,
-              child: TextFormField(
-                controller: _numeroSolCtrl,
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  labelText: 'Número de Solicitud (NUSOL) *',
-                  hintText: 'Ej. INC-56430, REQ-1234',
-                  prefixIcon: const Icon(Icons.tag_rounded, size: 18),
-                  filled: true,
-                  fillColor: inputBg,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 12,
+        LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxWidth < 640) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  nusolField,
+                  const SizedBox(height: 12),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: tpsolField),
+                      const SizedBox(width: 12),
+                      Expanded(child: autField),
+                    ],
                   ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                ),
-                validator: (v) {
-                  if (v == null || v.trim().isEmpty) {
-                    return 'Requerido (Matriz / FreshServer / Satélite)';
-                  }
-                  return null;
-                },
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              flex: 2,
-              child: RawAutocomplete<String>(
-                textEditingController: _tipoSolCtrl,
-                focusNode: _tipoSolFocusNode,
-                optionsBuilder: (TextEditingValue textEditingValue) {
-                  final text = textEditingValue.text.trim().toLowerCase();
-                  if (text.isEmpty) {
-                    return DeployTicket.tiposSolicitudSugerencias;
-                  }
-                  return DeployTicket.tiposSolicitudSugerencias.where(
-                    (opt) => opt.toLowerCase().contains(text),
-                  );
-                },
-                onSelected: (String selection) {
-                  _tipoSolCtrl.text = selection;
-                },
-                fieldViewBuilder:
-                    (
-                      BuildContext context,
-                      TextEditingController controller,
-                      FocusNode focusNode,
-                      VoidCallback onFieldSubmitted,
-                    ) {
-                      return TextFormField(
-                        controller: controller,
-                        focusNode: focusNode,
-                        onFieldSubmitted: (_) => onFieldSubmitted(),
-                        decoration: InputDecoration(
-                          labelText: 'Tipo de Solicitud (TPSOL) *',
-                          hintText: 'Ej. Freshserver, Matriz',
-                          prefixIcon: const Icon(
-                            Icons.category_outlined,
-                            size: 18,
-                          ),
-                          filled: true,
-                          fillColor: inputBg,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 12,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(color: borderColor),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(color: borderColor),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(
-                              color: cs.primary,
-                              width: 1.5,
-                            ),
-                          ),
-                        ),
-                        validator: (v) =>
-                            v == null || v.trim().isEmpty ? 'Requerido' : null,
-                      );
-                    },
-                optionsViewBuilder:
-                    (
-                      BuildContext context,
-                      AutocompleteOnSelected<String> onSelected,
-                      Iterable<String> options,
-                    ) {
-                      return Align(
-                        alignment: Alignment.topLeft,
-                        child: Material(
-                          elevation: 6,
-                          color: isDark
-                              ? const Color(0xFF222328)
-                              : Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            side: BorderSide(
-                              color: isDark
-                                  ? const Color(0xFF383844)
-                                  : Colors.grey.shade300,
-                              width: 0.8,
-                            ),
-                          ),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(
-                              maxHeight: 200,
-                              maxWidth: 260,
-                            ),
-                            child: ListView.builder(
-                              padding: const EdgeInsets.symmetric(vertical: 4),
-                              shrinkWrap: true,
-                              itemCount: options.length,
-                              itemBuilder: (BuildContext context, int index) {
-                                final option = options.elementAt(index);
-                                return InkWell(
-                                  onTap: () => onSelected(option),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 8,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          Icons
-                                              .subdirectory_arrow_right_rounded,
-                                          size: 14,
-                                          color: isDark
-                                              ? Colors.deepPurpleAccent.shade100
-                                              : Colors.deepPurple.shade700,
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Text(
-                                            option,
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              color: isDark
-                                                  ? Colors.white.withValues(
-                                                      alpha: 0.9,
-                                                    )
-                                                  : Colors.black87,
-                                              fontWeight: FontWeight.w500,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              flex: 2,
-              child: TextFormField(
-                controller: _autorizaCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Autoriza (AUT) *',
-                  hintText: 'Ej. ARTORRES',
-                  prefixIcon: const Icon(
-                    Icons.verified_user_outlined,
-                    size: 18,
-                  ),
-                  filled: true,
-                  fillColor: inputBg,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 12,
-                  ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    borderSide: BorderSide(color: borderColor),
-                  ),
-                ),
-                validator: (v) =>
-                    v == null || v.trim().isEmpty ? 'Requerido' : null,
-              ),
-            ),
-          ],
+                ],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(flex: 3, child: nusolField),
+                const SizedBox(width: 14),
+                Expanded(flex: 2, child: tpsolField),
+                const SizedBox(width: 14),
+                Expanded(flex: 2, child: autField),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 18),
         _buildSectionTitle(
@@ -1355,7 +1623,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                       hintText:
                           'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025',
                       helperText: helperText,
-                      helperMaxLines: 2,
+                      helperMaxLines: 3,
                       helperStyle: TextStyle(
                         fontSize: 11,
                         color: detectedWiId != null
@@ -1517,7 +1785,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                 decoration: InputDecoration(
                   labelText: 'Hora de Ejecución (HR_EJECUCION) (Opcional)',
                   hintText: 'Vacío por defecto (ej. 14 o 14:30)',
-                  prefixIcon: const Icon(Icons.schedule_rounded, size: 18),
+                  errorText: hrValid ? null : 'Hora inválida (ej. 14 o 14:30)',
+                  prefixIcon: Icon(
+                    Icons.schedule_rounded,
+                    size: 18,
+                    color: hrValid ? null : cs.error,
+                  ),
                   filled: true,
                   fillColor: inputBg,
                   contentPadding: const EdgeInsets.symmetric(
@@ -1525,11 +1798,11 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                     vertical: 12,
                   ),
                   border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(10),
                     borderSide: BorderSide(color: borderColor),
                   ),
                   enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(10),
                     borderSide: BorderSide(color: borderColor),
                   ),
                   suffixIcon: Row(
@@ -1722,6 +1995,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.amber.shade700,
           items: _reglasNegocio,
           onChanged: (val) => setState(() => _reglasNegocio = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'RN',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _reglasNegocio = _replaceStringItem(
               _reglasNegocio,
@@ -1740,6 +2019,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.deepOrange.shade600,
           items: _procedimientos,
           onChanged: (val) => setState(() => _procedimientos = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'PROC',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _procedimientos = _replaceStringItem(
               _procedimientos,
@@ -1758,6 +2043,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.blue.shade600,
           items: _paquetes,
           onChanged: (val) => setState(() => _paquetes = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'PCK',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _paquetes = _replaceStringItem(_paquetes, oldName, newName);
             _renameOrderItem('PCK', oldName, newName);
@@ -1772,6 +2063,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.purple.shade600,
           items: _funciones,
           onChanged: (val) => setState(() => _funciones = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'FUN',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _funciones = _replaceStringItem(_funciones, oldName, newName);
             _renameOrderItem('FUN', oldName, newName);
@@ -1887,6 +2184,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
                 context,
                 title: 'Editor de Extracción RSQL (YAML)',
                 ambiente: _selectedDb,
+                referenceAmbiente: _selectedDbd,
                 onSave: (yaml, filePath, scriptName) {
                   final fileName = scriptName.isNotEmpty
                       ? scriptName
@@ -1922,6 +2220,7 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
               initialYaml: script.contenido,
               scriptName: script.nombre,
               ambiente: _selectedDb,
+              referenceAmbiente: _selectedDbd,
               onSave: (yaml, filePath, scriptName) {
                 final targetName = scriptName.trim().isNotEmpty
                     ? scriptName.trim()
@@ -2026,6 +2325,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.indigo.shade600,
           items: _objetos,
           onChanged: (val) => setState(() => _objetos = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'OBJ',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _objetos = _replaceStringItem(_objetos, oldName, newName);
             _renameOrderItem('OBJ', oldName, newName);
@@ -2040,6 +2345,12 @@ class _DeployTicketEditorDialogState extends State<DeployTicketEditorDialog>
           color: Colors.orange.shade700,
           items: _triggers,
           onChanged: (val) => setState(() => _triggers = val),
+          onItemTap: (item) => openDeployTicketArtifact(
+            context,
+            categoria: 'TRG',
+            nombre: item,
+            ticketDatabase: _selectedDb,
+          ),
           onItemRenamed: (oldName, newName) => setState(() {
             _triggers = _replaceStringItem(_triggers, oldName, newName);
             _renameOrderItem('TRG', oldName, newName);

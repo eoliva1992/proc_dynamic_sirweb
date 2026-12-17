@@ -34,6 +34,47 @@ void main() {
     );
 
     test(
+      'parseBranchList unifica locales y remotas, excluye master/main y prioriza rama chequeada',
+      () {
+        final branches = GitService.parseBranchList(
+          localOutput: '''
+master
+main
+hf_1001_261215
+feature/ajustes
+''',
+          remoteOutput: '''
+origin/HEAD
+origin/master
+origin/MAIN
+origin/hf_1001_261215
+origin/hf_remota_solo
+''',
+          currentBranch: 'feature/ajustes',
+        );
+
+        expect(
+          branches.map((b) => b.name).toList(),
+          equals(['feature/ajustes', 'hf_1001_261215', 'hf_remota_solo']),
+        );
+        expect(branches[0].isCurrent, isTrue);
+        expect(branches[0].isLocal, isTrue);
+        expect(branches[0].isRemote, isFalse);
+        expect(branches[0].scopeLabel, equals('local'));
+
+        expect(branches[1].isCurrent, isFalse);
+        expect(branches[1].isLocal, isTrue);
+        expect(branches[1].isRemote, isTrue);
+        expect(branches[1].scopeLabel, equals('local + remota'));
+
+        expect(branches[2].isCurrent, isFalse);
+        expect(branches[2].isLocal, isFalse);
+        expect(branches[2].isRemote, isTrue);
+        expect(branches[2].scopeLabel, equals('remota'));
+      },
+    );
+
+    test(
       'cleanRemoteErrorMessage traduce adecuadamente los errores de git ls-remote',
       () {
         expect(
@@ -291,6 +332,210 @@ void main() {
           GitService.isAuthenticationError('Everything up-to-date'),
           isFalse,
         );
+      },
+    );
+  });
+
+  group('GitService - Cancelación, Timeout y Sync con master', () {
+    Future<void> runGitCmd(String cwd, List<String> args) async {
+      final res = await Process.run('git', args, workingDirectory: cwd);
+      expect(
+        res.exitCode,
+        equals(0),
+        reason: 'git ${args.join(' ')} falló: ${res.stderr} ${res.stdout}',
+      );
+    }
+
+    test(
+      'GitCancelToken cancelado impide ejecutar comando y devuelve error limpio',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'git_cancel_test_',
+        );
+        try {
+          final token = GitCancelToken()..cancel();
+          final git = GitService(
+            workingDirectory: tempDir.path,
+            cancelToken: token,
+          );
+          final res = await git.runGit(['--version']);
+          expect(res.isSuccess, isFalse);
+          expect(res.exitCode, equals(-1));
+          expect(res.stderr, contains('cancelada por el usuario'));
+        } finally {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'detecta commits nuevos en origin/master y los integra en hotfix con merge --no-edit',
+      () async {
+        final root = await Directory.systemTemp.createTemp('git_sync_master_');
+        final bareDir = Directory(
+          '${root.path}${Platform.pathSeparator}remote.git',
+        );
+        final devADir = Directory('${root.path}${Platform.pathSeparator}devA');
+        final devBDir = Directory('${root.path}${Platform.pathSeparator}devB');
+
+        try {
+          await bareDir.create();
+          await runGitCmd(bareDir.path, ['init', '--bare']);
+
+          await runGitCmd(root.path, ['clone', bareDir.path, devADir.path]);
+          await runGitCmd(devADir.path, [
+            'config',
+            'user.email',
+            'test@sirweb.local',
+          ]);
+          await runGitCmd(devADir.path, ['config', 'user.name', 'Test User']);
+          await runGitCmd(devADir.path, ['checkout', '-b', 'master']);
+
+          File(
+            '${devADir.path}${Platform.pathSeparator}base.txt',
+          ).writeAsStringSync('v1\n');
+          await runGitCmd(devADir.path, ['add', '.']);
+          await runGitCmd(devADir.path, ['commit', '-m', 'init master']);
+          await runGitCmd(devADir.path, ['push', '-u', 'origin', 'master']);
+
+          // Crear rama hotfix en devA
+          await runGitCmd(devADir.path, ['checkout', '-b', 'hf_123_261215']);
+          File(
+            '${devADir.path}${Platform.pathSeparator}hotfix.sql',
+          ).writeAsStringSync('SELECT 1 FROM DUAL;\n');
+          await runGitCmd(devADir.path, ['add', '.']);
+          await runGitCmd(devADir.path, ['commit', '-m', 'hotfix inicial']);
+
+          // Otro desarrollador (devB) sube un cambio nuevo a master
+          await runGitCmd(root.path, ['clone', bareDir.path, devBDir.path]);
+          await runGitCmd(devBDir.path, [
+            'config',
+            'user.email',
+            'other@sirweb.local',
+          ]);
+          await runGitCmd(devBDir.path, ['config', 'user.name', 'Other User']);
+          await runGitCmd(devBDir.path, ['checkout', 'master']);
+          File(
+            '${devBDir.path}${Platform.pathSeparator}nuevo_master.sql',
+          ).writeAsStringSync('SELECT 2 FROM DUAL;\n');
+          await runGitCmd(devBDir.path, ['add', '.']);
+          await runGitCmd(devBDir.path, ['commit', '-m', 'cambio en master']);
+          await runGitCmd(devBDir.path, ['push', 'origin', 'master']);
+
+          // En devA (en rama hotfix), GitService hace fetch de master, detecta 1 commit pendiente y hace merge
+          final git = GitService(workingDirectory: devADir.path);
+          final fetchRes = await git.fetch(
+            branch: 'master',
+            authType: GitAuthType.system,
+          );
+          expect(fetchRes.isSuccess, isTrue, reason: fetchRes.stderr);
+
+          final pending = await git.countCommitsBetween(
+            'HEAD',
+            'origin/master',
+          );
+          expect(pending, equals(1));
+
+          final mergeRes = await git.merge('origin/master', noEdit: true);
+          expect(mergeRes.isSuccess, isTrue, reason: mergeRes.output);
+
+          final pendingAfter = await git.countCommitsBetween(
+            'HEAD',
+            'origin/master',
+          );
+          expect(pendingAfter, equals(0));
+          expect(
+            File(
+              '${devADir.path}${Platform.pathSeparator}nuevo_master.sql',
+            ).existsSync(),
+            isTrue,
+          );
+        } finally {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'merge con conflicto falla y abortMerge deja el repositorio limpio',
+      () async {
+        final root = await Directory.systemTemp.createTemp(
+          'git_conflict_master_',
+        );
+        final bareDir = Directory(
+          '${root.path}${Platform.pathSeparator}remote.git',
+        );
+        final devADir = Directory('${root.path}${Platform.pathSeparator}devA');
+        final devBDir = Directory('${root.path}${Platform.pathSeparator}devB');
+
+        try {
+          await bareDir.create();
+          await runGitCmd(bareDir.path, ['init', '--bare']);
+
+          await runGitCmd(root.path, ['clone', bareDir.path, devADir.path]);
+          await runGitCmd(devADir.path, [
+            'config',
+            'user.email',
+            'test@sirweb.local',
+          ]);
+          await runGitCmd(devADir.path, ['config', 'user.name', 'Test User']);
+          await runGitCmd(devADir.path, ['checkout', '-b', 'master']);
+
+          File(
+            '${devADir.path}${Platform.pathSeparator}shared.sql',
+          ).writeAsStringSync('LINEA_ORIGINAL\n');
+          await runGitCmd(devADir.path, ['add', '.']);
+          await runGitCmd(devADir.path, ['commit', '-m', 'init']);
+          await runGitCmd(devADir.path, ['push', '-u', 'origin', 'master']);
+
+          await runGitCmd(devADir.path, ['checkout', '-b', 'hf_conflict']);
+          File(
+            '${devADir.path}${Platform.pathSeparator}shared.sql',
+          ).writeAsStringSync('CAMBIO_HOTFIX\n');
+          await runGitCmd(devADir.path, ['add', '.']);
+          await runGitCmd(devADir.path, ['commit', '-m', 'cambio hotfix']);
+
+          await runGitCmd(root.path, ['clone', bareDir.path, devBDir.path]);
+          await runGitCmd(devBDir.path, [
+            'config',
+            'user.email',
+            'other@sirweb.local',
+          ]);
+          await runGitCmd(devBDir.path, ['config', 'user.name', 'Other User']);
+          await runGitCmd(devBDir.path, ['checkout', 'master']);
+          File(
+            '${devBDir.path}${Platform.pathSeparator}shared.sql',
+          ).writeAsStringSync('CAMBIO_MASTER\n');
+          await runGitCmd(devBDir.path, ['add', '.']);
+          await runGitCmd(devBDir.path, ['commit', '-m', 'cambio master']);
+          await runGitCmd(devBDir.path, ['push', 'origin', 'master']);
+
+          final git = GitService(workingDirectory: devADir.path);
+          expect(
+            (await git.fetch(
+              branch: 'master',
+              authType: GitAuthType.system,
+            )).isSuccess,
+            isTrue,
+          );
+
+          final mergeRes = await git.merge('origin/master', noEdit: true);
+          expect(mergeRes.isSuccess, isFalse);
+
+          final abortRes = await git.abortMerge();
+          expect(abortRes.isSuccess, isTrue, reason: abortRes.output);
+
+          final statusRes = await git.status();
+          expect(statusRes.stdout.trim(), isEmpty);
+        } finally {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        }
       },
     );
   });

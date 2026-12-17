@@ -838,15 +838,11 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                   ),
                 ),
               if (_historial.isNotEmpty && !_editandoDato && !_minimized)
-                PopupMenuButton<String>(
-                  tooltip: 'Datos consultados',
-                  icon: const Icon(Icons.history, size: 18),
-                  padding: EdgeInsets.zero,
-                  onSelected: _cargarDato,
-                  itemBuilder: (_) => _historial.reversed
+                MenuAnchor(
+                  menuChildren: _historial.reversed
                       .map(
-                        (e) => PopupMenuItem<String>(
-                          value: e,
+                        (e) => MenuItemButton(
+                          onPressed: () => _cargarDato(e),
                           child: Text(
                             e,
                             style: const TextStyle(
@@ -857,6 +853,14 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                         ),
                       )
                       .toList(),
+                  builder: (_, controller, _) => IconButton(
+                    tooltip: 'Datos consultados',
+                    icon: const Icon(Icons.history, size: 18),
+                    padding: EdgeInsets.zero,
+                    onPressed: () => controller.isOpen
+                        ? controller.close()
+                        : controller.open(),
+                  ),
                 ),
               if (!_minimized)
                 IconButton(
@@ -1091,7 +1095,7 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
       future: _datoFuture,
       builder: (ctx, snap) {
         if (snap.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+          return _buildLoadingState('Cargando información del dato...', isDark);
         }
         if (snap.hasError) {
           return _buildError(snap.error.toString(), isDark);
@@ -1109,6 +1113,97 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
           _ => _buildDatoTabContent(datos, isDark, accent),
         };
       },
+    );
+  }
+
+  Widget _buildLoadingState(String message, bool isDark) {
+    final cs = Theme.of(context).colorScheme;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.5,
+              color: cs.primary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            message,
+            style: TextStyle(
+              fontSize: 12,
+              color: isDark ? Colors.white60 : Colors.black54,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEstadoSuspendidoMenu({
+    required int? value,
+    required bool isDark,
+    required ValueChanged<int?> onSelected,
+  }) {
+    const options = <(int?, String)>[
+      (null, 'Todos'),
+      (0, 'Activos'),
+      (1, 'Suspendidos'),
+    ];
+    final currentLabel = options
+        .firstWhere((e) => e.$1 == value, orElse: () => options.first)
+        .$2;
+    return MenuAnchor(
+      menuChildren: options
+          .map(
+            (opt) => MenuItemButton(
+              onPressed: () => onSelected(opt.$1),
+              leadingIcon: Icon(
+                opt.$1 == value ? Icons.check_rounded : Icons.circle_outlined,
+                size: 14,
+              ),
+              child: Text(opt.$2, style: const TextStyle(fontSize: 12)),
+            ),
+          )
+          .toList(),
+      builder: (_, controller, _) => Tooltip(
+        message: 'Filtrar por estado (Todos / Activos / Suspendidos)',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(5),
+          onTap: () =>
+              controller.isOpen ? controller.close() : controller.open(),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(
+                color: isDark ? Colors.white24 : Colors.black26,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  currentLabel,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: isDark ? Colors.white70 : Colors.black87,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.arrow_drop_down_rounded,
+                  size: 16,
+                  color: isDark ? Colors.white60 : Colors.black54,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2225,12 +2320,14 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
 
   Widget _buildDefTab(bool isDark, Color accent) {
     final future = _defFuture;
-    if (future == null) return const Center(child: CircularProgressIndicator());
+    if (future == null) {
+      return _buildLoadingState('Cargando definición de tabla...', isDark);
+    }
     return FutureBuilder<TablaDefinicion>(
       future: future,
       builder: (ctx, snap) {
         if (snap.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
+          return _buildLoadingState('Cargando definición de tabla...', isDark);
         }
         if (snap.hasError) return _buildError(snap.error.toString(), isDark);
         final def = snap.data;
@@ -2842,23 +2939,10 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                   ),
                 ),
                 const SizedBox(width: 6),
-                DropdownButton<int?>(
+                _buildEstadoSuspendidoMenu(
                   value: _inSuspendido,
-                  isDense: true,
-                  underline: const SizedBox.shrink(),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isDark ? Colors.white70 : Colors.black87,
-                  ),
-                  items: const [
-                    DropdownMenuItem<int?>(value: null, child: Text('Todos')),
-                    DropdownMenuItem<int?>(value: 0, child: Text('Activos')),
-                    DropdownMenuItem<int?>(
-                      value: 1,
-                      child: Text('Suspendidos'),
-                    ),
-                  ],
-                  onChanged: (v) {
+                  isDark: isDark,
+                  onSelected: (v) {
                     setState(() {
                       _inSuspendido = v;
                       _selectedRowIndices.clear();
@@ -4111,23 +4195,10 @@ class _InfoDatoModalState extends State<_InfoDatoModal> {
                   ),
                 ),
                 const SizedBox(width: 6),
-                DropdownButton<int?>(
+                _buildEstadoSuspendidoMenu(
                   value: _tab5InSuspendido,
-                  isDense: true,
-                  underline: const SizedBox.shrink(),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isDark ? Colors.white70 : Colors.black87,
-                  ),
-                  items: const [
-                    DropdownMenuItem<int?>(value: null, child: Text('Todos')),
-                    DropdownMenuItem<int?>(value: 0, child: Text('Activos')),
-                    DropdownMenuItem<int?>(
-                      value: 1,
-                      child: Text('Suspendidos'),
-                    ),
-                  ],
-                  onChanged: (v) {
+                  isDark: isDark,
+                  onSelected: (v) {
                     setState(() {
                       _tab5InSuspendido = v;
                       _selectedRowIndices.clear();

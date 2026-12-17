@@ -151,6 +151,11 @@ class _LlamadaPlsqlModalState extends State<_LlamadaPlsqlModal> {
   double? _restoreH;
   Offset _restorePos = Offset.zero;
   Duration _anim = Duration.zero;
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourParamsKey = GlobalKey();
+  final GlobalKey _tourRunBtnKey = GlobalKey();
+  final GlobalKey _tourResultKey = GlobalKey();
+  VoidCallback? _startWindowTour;
 
   @override
   void initState() {
@@ -1629,178 +1634,194 @@ class _LlamadaPlsqlModalState extends State<_LlamadaPlsqlModal> {
       top = ((size.height - h) / 2 + _position.dy).clamp(0.0, size.height - h);
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximize,
-        const SingleActivator(LogicalKeyboardKey.escape): _cerrar,
-        const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
-            unawaited(_ejecutar()),
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.executePlsql,
+      welcomeStep: TourCatalog.welcomeExecutePlsql,
+      keysProvider: () => [
+        _tourAmbienteKey,
+        _tourParamsKey,
+        _tourRunBtnKey,
+        _tourResultKey,
+      ],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximize,
+            const SingleActivator(LogicalKeyboardKey.escape): _cerrar,
+            const SingleActivator(
+              LogicalKeyboardKey.enter,
+              control: true,
+            ): () =>
+                unawaited(_ejecutar()),
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 12),
                         ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: _objetoSel != null
-                              ? '${_objetoSel!.name}${_miembroSel != null ? '.${_miembroSel!.name}' : ''}'
-                              : 'Llamada PL/SQL',
-                          icon: Icons.call_outlined,
-                          accentColor: const Color(0xFF673AB7),
-                          badge: _ambiente,
-                          onRestore: _toggleMinimize,
-                          onClose: _cerrar,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: w,
-                            height: h,
-                            child: Column(
-                              children: [
-                                _buildHeader(isDark),
-                                if (!_minimized)
-                                  Expanded(child: _buildBody(isDark, w)),
-                              ],
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.18,
                             ),
+                            blurRadius: _minimized ? 16 : 40,
+                            offset: Offset(0, _minimized ? 4 : 16),
                           ),
-                        ),
-                ),
-              ),
-            ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 44,
-                width: 10,
-                height: h - 54,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalW = (_modalW! + d.delta.dx).clamp(
-                        560.0,
-                        size.width - 40,
-                      );
-                    }),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: _objetoSel != null
+                                  ? '${_objetoSel!.name}${_miembroSel != null ? '.${_miembroSel!.name}' : ''}'
+                                  : 'Llamada PL/SQL',
+                              icon: Icons.call_outlined,
+                              accentColor: const Color(0xFF673AB7),
+                              badge: _ambiente,
+                              onRestore: _toggleMinimize,
+                              onClose: _cerrar,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: w,
+                                height: h,
+                                child: Column(
+                                  children: [
+                                    _buildHeader(isDark),
+                                    if (!_minimized)
+                                      Expanded(child: _buildBody(isDark, w)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
                   ),
                 ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: w - 32,
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalH = (_modalH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 44,
+                    width: 10,
+                    height: h - 54,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalW = (_modalW! + d.delta.dx).clamp(
+                            560.0,
+                            size.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _modalW = (_modalW! + d.delta.dx).clamp(
-                        560.0,
-                        size.width - 40,
-                      );
-                      _modalH = (_modalH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: _GripPainter(gripColor)),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: w - 32,
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalH = (_modalH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
                   ),
-                ),
-              ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _modalW = (_modalW! + d.delta.dx).clamp(
+                            560.0,
+                            size.width - 40,
+                          );
+                          _modalH = (_modalH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(painter: _GripPainter(gripColor)),
+                      ),
+                    ),
+                  ),
 
-            // ── Menú del combo de ambiente ───────────────────────────────
-            //
-            // Va acá, al final del Stack de la ventana, para que se pinte
-            // sobre el contenido del modal. No se usa `DropdownButton`/
-            // `PopupMenuButton` porque empujan una ruta al Navigator y ésta
-            // queda por debajo del `OverlayEntry` de la ventana: el menú no
-            // se vería y el segundo clic rompería el assert de Flutter.
-            if (_menuAmbienteAbierto && !_minimized) ...[
-              // Capa transparente para cerrar al clickear fuera.
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTap: () => setState(() => _menuAmbienteAbierto = false),
-                ),
-              ),
-              CompositedTransformFollower(
-                link: _linkAmbiente,
-                targetAnchor: Alignment.bottomLeft,
-                followerAnchor: Alignment.topLeft,
-                offset: const Offset(0, 4),
-                // Sin `Align` alrededor: en un Stack las constraints son
-                // loose y el Align se expandiría a toda la ventana,
-                // descolocando el menú respecto de su ancla.
-                child: _MenuAmbiente(
-                  seleccionado: _ambiente,
-                  isDark: isDark,
-                  onSeleccionar: _pedirCambioAmbiente,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
+                // ── Menú del combo de ambiente ───────────────────────────────
+                //
+                // Va acá, al final del Stack de la ventana, para que se pinte
+                // sobre el contenido del modal. No se usa `DropdownButton`/
+                // `PopupMenuButton` porque empujan una ruta al Navigator y ésta
+                // queda por debajo del `OverlayEntry` de la ventana: el menú no
+                // se vería y el segundo clic rompería el assert de Flutter.
+                if (_menuAmbienteAbierto && !_minimized) ...[
+                  // Capa transparente para cerrar al clickear fuera.
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => setState(() => _menuAmbienteAbierto = false),
+                    ),
+                  ),
+                  CompositedTransformFollower(
+                    link: _linkAmbiente,
+                    targetAnchor: Alignment.bottomLeft,
+                    followerAnchor: Alignment.topLeft,
+                    offset: const Offset(0, 4),
+                    // Sin `Align` alrededor: en un Stack las constraints son
+                    // loose y el Align se expandiría a toda la ventana,
+                    // descolocando el menú respecto de su ancla.
+                    child: _MenuAmbiente(
+                      seleccionado: _ambiente,
+                      isDark: isDark,
+                      onSeleccionar: _pedirCambioAmbiente,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1912,15 +1933,25 @@ class _LlamadaPlsqlModalState extends State<_LlamadaPlsqlModal> {
                   ),
                 ),
               if (!_minimized) ...[
-                CompositedTransformTarget(
-                  link: _linkAmbiente,
-                  child: _ComboAmbiente(
-                    ambiente: _ambiente,
-                    abierto: _menuAmbienteAbierto,
-                    onTap: () => setState(
-                      () => _menuAmbienteAbierto = !_menuAmbienteAbierto,
+                GuidedShowcase(
+                  showcaseKey: _tourAmbienteKey,
+                  step: TourCatalog.execPlsqlTarget,
+                  child: CompositedTransformTarget(
+                    link: _linkAmbiente,
+                    child: _ComboAmbiente(
+                      ambiente: _ambiente,
+                      abierto: _menuAmbienteAbierto,
+                      onTap: () => setState(
+                        () => _menuAmbienteAbierto = !_menuAmbienteAbierto,
+                      ),
                     ),
                   ),
+                ),
+                const SizedBox(width: 8),
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía del ejecutor PL/SQL',
+                  style: TourHelpButtonStyle.headerAdaptive,
                 ),
                 const SizedBox(width: 8),
                 IconButton(
@@ -1991,8 +2022,18 @@ class _LlamadaPlsqlModalState extends State<_LlamadaPlsqlModal> {
     // Por debajo de ~820 px las dos columnas dejan los campos ilegibles.
     final compacto = width < 820;
 
-    final params = _buildFormulario(isDark, borderColor);
-    final resultado = _buildResultado(isDark, borderColor);
+    final params = GuidedShowcase(
+      showcaseKey: _tourParamsKey,
+      step: TourCatalog.execPlsqlParams,
+      targetPadding: EdgeInsets.zero,
+      child: _buildFormulario(isDark, borderColor),
+    );
+    final resultado = GuidedShowcase(
+      showcaseKey: _tourResultKey,
+      step: TourCatalog.execPlsqlRun,
+      targetPadding: EdgeInsets.zero,
+      child: _buildResultado(isDark, borderColor),
+    );
 
     if (compacto) {
       return Column(
@@ -2473,21 +2514,25 @@ class _LlamadaPlsqlModalState extends State<_LlamadaPlsqlModal> {
                       ),
                     ],
                   )
-                : FilledButton.icon(
-                    onPressed: () => unawaited(_ejecutar()),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: _accent,
-                      foregroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(6),
+                : GuidedShowcase(
+                    showcaseKey: _tourRunBtnKey,
+                    step: TourCatalog.execPlsqlRun,
+                    child: FilledButton.icon(
+                      onPressed: () => unawaited(_ejecutar()),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: _accent,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(6),
+                        ),
                       ),
-                    ),
-                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
-                    label: const Text(
-                      'Ejecutar (Ctrl+Enter)',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+                      icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                      label: const Text(
+                        'Ejecutar (Ctrl+Enter)',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),

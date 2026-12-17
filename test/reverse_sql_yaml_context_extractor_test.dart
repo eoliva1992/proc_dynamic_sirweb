@@ -69,6 +69,27 @@ dbconfig:
       expect(ctx.expectsColumn, isTrue);
     });
 
+    test('detecta tabla y pkColumnsList en línea de pk_columns:', () {
+      const yamlWithPkCols = '''
+dbconfig:
+  tables:
+    - dml: update
+      name: PROCEDIMIENTODINAMICO
+      pk_add: false
+      pk_columns: CD_RAMO, CD_PRO
+''';
+      final ctx = ReverseSqlYamlContextExtractor.extractContext(
+        fullText: yamlWithPkCols,
+        lineNumber: 6,
+        column: 34,
+      );
+
+      expect(ctx.tableName, 'PROCEDIMIENTODINAMICO');
+      expect(ctx.fieldType, YamlColumnFieldType.pkColumnsList);
+      expect(ctx.expectsColumn, isTrue);
+      expect(ctx.currentWord, 'CD_PRO');
+    });
+
     test('detecta tabla y filterKey bajo bloque filters:', () {
       // Línea 9 (1-based): '        CD_RAMO: "= 10"'
       final ctx = ReverseSqlYamlContextExtractor.extractContext(
@@ -119,5 +140,39 @@ dbconfig:
       expect(ctx.fieldType, YamlColumnFieldType.none);
       expect(ctx.expectsColumn, isFalse);
     });
+
+    test(
+      'detecta columnsByScopeValue tras ":" en bloque columns_by_scope:',
+      () {
+        const yamlWithScopes = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: PROCEDIMIENTODINAMICO
+      columns_by_scope:
+        "in:cd_ramo=1": "DE_PROCEDIMIENTO, IN_ACT"
+        filters: "NU_ORD"
+''';
+        final ctxIn = ReverseSqlYamlContextExtractor.extractContext(
+          fullText: yamlWithScopes,
+          lineNumber: 6,
+          column: 50,
+        );
+        expect(ctxIn.tableName, 'PROCEDIMIENTODINAMICO');
+        expect(ctxIn.fieldType, YamlColumnFieldType.columnsByScopeValue);
+        expect(ctxIn.expectsColumn, isTrue);
+        expect(ctxIn.currentWord, 'IN_ACT');
+
+        final ctxFilter = ReverseSqlYamlContextExtractor.extractContext(
+          fullText: yamlWithScopes,
+          lineNumber: 7,
+          column: 25,
+        );
+        expect(ctxFilter.tableName, 'PROCEDIMIENTODINAMICO');
+        expect(ctxFilter.fieldType, YamlColumnFieldType.columnsByScopeValue);
+        expect(ctxFilter.expectsColumn, isTrue);
+        expect(ctxFilter.currentWord, 'NU_ORD');
+      },
+    );
   });
 }

@@ -149,6 +149,39 @@ extension _EditorNavigationMethods on _CodeEditorPanelState {
     });
   }
 
+  /// Abre el modal de detalles técnicos de la regla de negocio activa,
+  /// analizando el código actual del editor (incluyendo cambios sin guardar).
+  Future<void> _showTechnicalDetails() async {
+    if (!mounted) return;
+    final activeProc = _openProcs.firstWhere(
+      (p) => p.cdProcedimiento == _activeProcId,
+      orElse: () => widget.procedimiento,
+    );
+    if (activeProc.cdProcedimiento.isEmpty) return;
+    final liveText =
+        await _withCtrl((ctrl) => ctrl.document.getText()) ??
+        activeProc.deTexto;
+    if (!mounted) return;
+    final hasDraft =
+        _modifiedProcs.contains(activeProc.cdProcedimiento) ||
+        liveText != activeProc.deTexto;
+    final procToInspect = liveText == activeProc.deTexto
+        ? activeProc
+        : activeProc.copyWith(deTexto: liveText);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(
+          showProcedureTechnicalDetailsDialog(
+            context,
+            procedimiento: procToInspect,
+            ambiente: widget.ambiente,
+            hasUnsavedChanges: hasDraft,
+          ),
+        );
+      }
+    });
+  }
+
   /// Abre la ventana de ejecución del procedimiento dinámico activo.
   ///
   /// Es exclusiva de los procedimientos dinámicos: arma el contexto Oracle a

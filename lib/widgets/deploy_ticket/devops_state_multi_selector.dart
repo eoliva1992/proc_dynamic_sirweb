@@ -16,6 +16,7 @@ class DevOpsStateMultiSelector extends StatefulWidget {
   final String? presetLabel;
   final List<String>? presetStates;
   final bool dense;
+  final bool loading;
   final Key? triggerKey;
 
   const DevOpsStateMultiSelector({
@@ -27,6 +28,7 @@ class DevOpsStateMultiSelector extends StatefulWidget {
     this.presetLabel,
     this.presetStates,
     this.dense = true,
+    this.loading = false,
     this.triggerKey,
   });
 
@@ -63,6 +65,10 @@ class _DevOpsStateMultiSelectorState extends State<DevOpsStateMultiSelector> {
     super.didUpdateWidget(oldWidget);
     if (!_isOpen) {
       _draftSelected = List<String>.from(widget.selectedStates);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _overlayEntry?.markNeedsBuild();
+      });
     }
   }
 
@@ -131,9 +137,11 @@ class _DevOpsStateMultiSelectorState extends State<DevOpsStateMultiSelector> {
   void _removeOverlay({bool notify = true}) {
     _overlayEntry?.remove();
     _overlayEntry = null;
-    _searchCtrl.clear();
-    if (notify && mounted) {
-      setState(() {});
+    if (notify) {
+      _searchCtrl.clear();
+      if (mounted) {
+        setState(() {});
+      }
     }
   }
 
@@ -317,9 +325,11 @@ class _DevOpsStateMultiSelectorState extends State<DevOpsStateMultiSelector> {
                             ? Padding(
                                 padding: const EdgeInsets.all(14),
                                 child: Text(
-                                  allOptions.isEmpty
-                                      ? 'Sin estados cargados'
-                                      : 'Sin coincidencias',
+                                  widget.loading
+                                      ? 'Cargando estados...'
+                                      : (allOptions.isEmpty
+                                            ? 'Sin estados cargados'
+                                            : 'Sin coincidencias'),
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     color: cs.onSurfaceVariant,
@@ -509,13 +519,23 @@ class _DevOpsStateMultiSelectorState extends State<DevOpsStateMultiSelector> {
                     ),
                   ),
                 ],
-                Icon(
-                  _isOpen
-                      ? Icons.keyboard_arrow_up_rounded
-                      : Icons.keyboard_arrow_down_rounded,
-                  size: 16,
-                  color: cs.onSurfaceVariant,
-                ),
+                if (widget.loading)
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: accent,
+                    ),
+                  )
+                else
+                  Icon(
+                    _isOpen
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 16,
+                    color: cs.onSurfaceVariant,
+                  ),
               ],
             ),
           ),

@@ -878,6 +878,118 @@ dbconfig:
     );
 
     testWidgets(
+      'ReverseSqlVisualForm muestra pk_add solo para MERGE/UPDATE/DELETE y despliega checkboxes de PK + campo libre al desmarcar pk_add',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        SchemaService.instance.overridePrimaryKeysForTesting(
+          'ORDENCONFIGURACION',
+          const ['CD_ORDEN', 'NU_SECUENCIA'],
+          ambiente: 'Desa',
+        );
+
+        var currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'ORDENCONFIGURACION',
+              pkAdd: true,
+            ),
+          ],
+        );
+
+        late void Function(void Function()) rebuild;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  rebuild = setState;
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        // Expandir la tarjeta
+        await tester.tap(find.text('ORDENCONFIGURACION'));
+        await tester.pump();
+
+        // Con INSERT: pk_add NO debe mostrarse
+        expect(find.text('pk_add'), findsNothing);
+        expect(find.text('Llaves de búsqueda (pk_columns)'), findsNothing);
+
+        // Cambiar a UPDATE: pk_add SÍ debe mostrarse y el selector aún oculto (pkAdd == true)
+        rebuild(() {
+          currentConfig = ReverseSqlConfig(
+            tables: [
+              currentConfig.tables.first.copyWith(dml: ReverseSqlDml.update),
+            ],
+          );
+        });
+        await tester.pump();
+        expect(find.text('pk_add'), findsOneWidget);
+        expect(find.text('Llaves de búsqueda (pk_columns)'), findsNothing);
+
+        // Desmarcar pk_add -> debe aparecer el selector con las PKs y el campo libre
+        await tester.tap(find.text('pk_add'));
+        await tester.pump();
+
+        expect(currentConfig.tables.first.pkAdd, isFalse);
+        expect(find.text('Llaves de búsqueda (pk_columns)'), findsOneWidget);
+        expect(find.text('CD_ORDEN'), findsOneWidget);
+        expect(find.text('NU_SECUENCIA'), findsOneWidget);
+
+        // Marcar solo CD_ORDEN y escribir una columna adicional en el campo libre
+        await tester.tap(find.text('CD_ORDEN'));
+        await tester.pump();
+        expect(currentConfig.tables.first.pkColumns, 'CD_ORDEN');
+
+        final customField = find.widgetWithText(
+          TextField,
+          'Columnas adicionales (separadas por coma)',
+        );
+        await tester.enterText(customField, 'CD_EMPRESA, DE_VALOR');
+        await tester.pump();
+        expect(
+          currentConfig.tables.first.pkColumns,
+          'CD_ORDEN, CD_EMPRESA, DE_VALOR',
+        );
+
+        // Cambiar a DELETE: pk_add y el selector siguen visibles
+        rebuild(() {
+          currentConfig = ReverseSqlConfig(
+            tables: [
+              currentConfig.tables.first.copyWith(dml: ReverseSqlDml.delete),
+            ],
+          );
+        });
+        await tester.pump();
+        expect(find.text('pk_add'), findsOneWidget);
+        expect(find.text('Llaves de búsqueda (pk_columns)'), findsOneWidget);
+
+        // Verificar que el YAML refleja pk_add: false y pk_columns
+        final yaml = currentConfig.toYaml();
+        expect(yaml, contains('pk_add: false'));
+        expect(yaml, contains('pk_columns: CD_ORDEN, CD_EMPRESA, DE_VALOR'));
+      },
+    );
+
+    testWidgets(
       'ReverseSqlConfigDialog permite copiar DML por tabla y DML completo al portapapeles',
       (WidgetTester tester) async {
         tester.view.physicalSize = const Size(1280, 900);
@@ -990,6 +1102,609 @@ dbconfig:
         expect(clipboardText, contains('-- Verificación MERGE: PRODUCTO'));
         expect(clipboardText, contains('-- Verificación INSERT: COTIZACION'));
         expect(clipboardText, contains('WHERE ID_COTIZACION = 20;'));
+      },
+    );
+
+    testWidgets(
+      'al cambiar DML a UPDATE o MERGE autocompleta columns y permite agregar más manualmente',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 1000);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        var detectCalls = 0;
+        ReverseSqlConfig currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'PRODUCTO',
+              filters: {'CD_PRODUCTO': '= 10'},
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    referenceAmbiente: 'Prod',
+                    onDetectUpdatedColumns: (table) async {
+                      detectCalls++;
+                      return const DetectedUpdatedColumnsResult(
+                        updatedColumns: ['DE_PRODUCTO', 'IN_ACTIVO'],
+                        matchedRows: 1,
+                        sourceTotalRows: 1,
+                        sourceAmbiente: 'Desa',
+                        referenceAmbiente: 'Replica',
+                        referenceLabel: 'Replica (Prod)',
+                      );
+                    },
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+
+        // Expandir tarjeta
+        await tester.tap(find.text('Expandir todo'));
+        await tester.pump();
+
+        // Cambiar DML de INSERT a UPDATE usando el MenuAnchor
+        final dmlSelector = find.text('INSERT').last;
+        await tester.tap(dmlSelector);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        await tester.tap(find.text('UPDATE').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(detectCalls, equals(1));
+        expect(currentConfig.tables.first.dml, equals(ReverseSqlDml.update));
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('de_producto, in_activo'),
+        );
+
+        // Si el usuario agrega manualmente una columna adicional y luego cambia a MERGE,
+        // vuelve a ejecutar el autodetectado combinando sin duplicar ni perder lo manual.
+        await tester.tap(find.text('SQL & Subconsultas'));
+        await tester.pump();
+
+        final colsField = find.byKey(const ValueKey('scope_columns_filters'));
+        expect(colsField, findsOneWidget);
+        // No debe mostrarse un campo global duplicado cuando existen condiciones
+        expect(
+          find.byKey(const ValueKey('detect_updated_columns_btn')),
+          findsNothing,
+        );
+        await tester.enterText(colsField, 'de_producto, in_activo, nu_orden');
+        await tester.pump();
+
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('de_producto, in_activo, nu_orden'),
+        );
+
+        await tester.tap(find.text('UPDATE').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tap(find.text('MERGE').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Al cambiar a MERGE se ejecuta el autodetectado nuevamente sin duplicar ni borrar nu_orden
+        expect(detectCalls, equals(2));
+        expect(currentConfig.tables.first.dml, equals(ReverseSqlDml.merge));
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('de_producto, in_activo, nu_orden'),
+        );
+      },
+    );
+
+    testWidgets(
+      'el botón manual de detectar columnas combina las detectadas con las existentes sin duplicar',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 1000);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        ReverseSqlConfig currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'PRODUCTO',
+              columns: 'de_producto, extra_manual',
+              filters: {'CD_PRODUCTO': '= 10'},
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    referenceAmbiente: 'Prod',
+                    onDetectUpdatedColumns: (table) async {
+                      return const DetectedUpdatedColumnsResult(
+                        updatedColumns: ['DE_PRODUCTO', 'IN_ACTIVO'],
+                        matchedRows: 1,
+                        sourceTotalRows: 1,
+                        sourceAmbiente: 'Desa',
+                        referenceAmbiente: 'Replica',
+                        referenceLabel: 'Replica (Prod)',
+                      );
+                    },
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.tap(find.text('Expandir todo'));
+        await tester.pump();
+
+        // Ir a la pestaña que contiene la sección unificada de columnas por condición
+        await tester.tap(find.text('SQL & Subconsultas'));
+        await tester.pump();
+
+        // Con filters configurado, el botón de detección es el de la condición `filters`
+        // y precarga las columnas legadas (`columns`) como base.
+        final detectBtn = find.byKey(
+          const ValueKey('detect_scope_columns_filters'),
+        );
+        expect(detectBtn, findsOneWidget);
+        await tester.tap(detectBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('de_producto, extra_manual, in_activo'),
+        );
+      },
+    );
+
+    testWidgets(
+      'al cambiar DML a MERGE o UPDATE autodetecta columnas para cada valor de ins y filters',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        ReverseSqlConfig currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'PRODUCTO',
+              ins: {'cd_ramo': '1, 2'},
+              filters: {'cd_estado': "= 'A'"},
+            ),
+          ],
+        );
+
+        var detectCalls = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    referenceAmbiente: 'Prod',
+                    onDetectUpdatedColumns: (scopedTable) async {
+                      detectCalls++;
+                      if (scopedTable.ins['cd_ramo'] == '1') {
+                        return const DetectedUpdatedColumnsResult(
+                          updatedColumns: ['DE_PRODUCTO'],
+                          matchedRows: 1,
+                          sourceTotalRows: 1,
+                          sourceAmbiente: 'Desa',
+                          referenceAmbiente: 'Replica',
+                          referenceLabel: 'Replica (Prod)',
+                        );
+                      }
+                      if (scopedTable.ins['cd_ramo'] == '2') {
+                        return const DetectedUpdatedColumnsResult(
+                          updatedColumns: ['IN_ACTIVO'],
+                          matchedRows: 1,
+                          sourceTotalRows: 1,
+                          sourceAmbiente: 'Desa',
+                          referenceAmbiente: 'Replica',
+                          referenceLabel: 'Replica (Prod)',
+                        );
+                      }
+                      return const DetectedUpdatedColumnsResult(
+                        updatedColumns: ['NU_ORDEN'],
+                        matchedRows: 1,
+                        sourceTotalRows: 1,
+                        sourceAmbiente: 'Desa',
+                        referenceAmbiente: 'Replica',
+                        referenceLabel: 'Replica (Prod)',
+                      );
+                    },
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.tap(find.text('Expandir todo'));
+        await tester.pump();
+
+        // Cambiar DML de INSERT a MERGE
+        await tester.tap(find.text('INSERT').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.tap(find.text('MERGE').last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(detectCalls, equals(3));
+        expect(currentConfig.tables.first.dml, equals(ReverseSqlDml.merge));
+        expect(
+          currentConfig.tables.first.columnsForScope('in:cd_ramo=1'),
+          equals('de_producto'),
+        );
+        expect(
+          currentConfig.tables.first.columnsForScope('in:cd_ramo=2'),
+          equals('in_activo'),
+        );
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('nu_orden'),
+        );
+      },
+    );
+
+    testWidgets(
+      'muestra un campo de columnas a actualizar identificable por cada valor de ins y por filters/not_ins/exists/sql',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        ReverseSqlConfig currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'PRODUCTO',
+              ins: {'cd_ramo': '1, 2, 3'},
+              filters: {'cd_estado': "= 'A'"},
+              notIns: {'cd_tipo': '99'},
+              exists: ['SELECT 1 FROM otra WHERE id = PRODUCTO.id'],
+              sql: 'SELECT * FROM PRODUCTO',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    referenceAmbiente: 'Prod',
+                    onDetectUpdatedColumns: (table) async {
+                      final inVal = table.ins['cd_ramo'];
+                      if (inVal == '2') {
+                        return const DetectedUpdatedColumnsResult(
+                          updatedColumns: ['NU_ORDEN'],
+                          matchedRows: 1,
+                          sourceTotalRows: 1,
+                          sourceAmbiente: 'Desa',
+                          referenceAmbiente: 'Prod',
+                          referenceLabel: 'Prod',
+                        );
+                      }
+                      return const DetectedUpdatedColumnsResult(
+                        updatedColumns: ['DE_PRODUCTO'],
+                        matchedRows: 1,
+                        sourceTotalRows: 1,
+                        sourceAmbiente: 'Desa',
+                        referenceAmbiente: 'Prod',
+                        referenceLabel: 'Prod',
+                      );
+                    },
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.tap(find.text('Expandir todo'));
+        await tester.pump();
+        await tester.tap(find.text('SQL & Subconsultas'));
+        await tester.pump();
+
+        // Debe mostrar el encabezado con los 7 alcances (3 IN + filters + not_ins + exists + sql)
+        expect(
+          find.text('Columnas a actualizar por condición (7)'),
+          findsOneWidget,
+        );
+        expect(find.text('cd_ramo = 1'), findsOneWidget);
+        expect(find.text('cd_ramo = 2'), findsOneWidget);
+        expect(find.text('cd_ramo = 3'), findsOneWidget);
+
+        // Editar el campo de `in:cd_ramo=1`
+        final in1Field = find.byKey(
+          const ValueKey('scope_columns_in:cd_ramo=1'),
+        );
+        expect(in1Field, findsOneWidget);
+        await tester.enterText(in1Field, 'de_producto, in_activo');
+        await tester.pump();
+        expect(
+          currentConfig.tables.first.columnsForScope('in:cd_ramo=1'),
+          equals('de_producto, in_activo'),
+        );
+
+        // Autodetectar específicamente el campo de `in:cd_ramo=2`
+        final detectIn2Btn = find.byKey(
+          const ValueKey('detect_scope_columns_in:cd_ramo=2'),
+        );
+        expect(detectIn2Btn, findsOneWidget);
+        await tester.ensureVisible(detectIn2Btn);
+        await tester.tap(detectIn2Btn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          currentConfig.tables.first.columnsForScope('in:cd_ramo=2'),
+          equals('nu_orden'),
+        );
+
+        // Editar el campo de `filters`
+        final filtersField = find.byKey(
+          const ValueKey('scope_columns_filters'),
+        );
+        expect(filtersField, findsOneWidget);
+        await tester.ensureVisible(filtersField);
+        await tester.enterText(filtersField, 'in_activo');
+        await tester.pump();
+        expect(
+          currentConfig.tables.first.columnsForScope('filters'),
+          equals('in_activo'),
+        );
+      },
+    );
+
+    testWidgets(
+      'detecta EVENTOVALOR, aplica preset (todas menos 4 excluidas), permite incluir/excluir columnas en UI y consulta/valida FE_EFECTIVA_EVENTO',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 1600);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        ReverseSqlConfig currentConfig = const ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'SIR.EVENTOVALOR',
+              filters: {'CD_EVENTO': '= 550'},
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  return ReverseSqlVisualForm(
+                    config: currentConfig,
+                    ambiente: 'Desa',
+                    referenceAmbiente: 'Prod',
+                    onLookupEventoValorEffectiveDate: (table) async {
+                      return EventoValorEffectiveDateLookupResult(
+                        maxFeEfectiva: DateTime(2026, 12, 15),
+                        rawMaxValue: '2026-12-15',
+                        matchingRows: 2,
+                        referenceAmbiente: 'Prod',
+                      );
+                    },
+                    onChanged: (updated) {
+                      setState(() => currentConfig = updated);
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.pump();
+        await tester.tap(find.text('Expandir todo'));
+        await tester.pump();
+
+        // 1. Aparece el banner de EVENTOVALOR y alerta de DML != INSERT
+        expect(
+          find.byKey(const ValueKey('eventovalor_assistant_banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('PROC_ACT_EVENTOVAL_FE_TERMINO'),
+          findsOneWidget,
+        );
+
+        // 2. Aplicar preset -> cambia a MERGE con todas las columnas menos las 4 excluidas
+        await tester.tap(
+          find.byKey(const ValueKey('eventovalor_apply_preset_btn')),
+        );
+        await tester.pump();
+
+        expect(currentConfig.tables.first.dml, ReverseSqlDml.merge);
+        final presetCols = currentConfig.tables.first.columns!
+            .split(',')
+            .map((c) => c.trim().toUpperCase())
+            .toSet();
+        expect(
+          presetCols.length,
+          EventoValorReverseSqlRules.canonicalColumns.length - 4,
+        );
+        expect(presetCols.contains('FE_INICIO_REGISTRO'), isFalse);
+        expect(presetCols.contains('FE_TERMINO_EVENTO'), isFalse);
+        expect(presetCols.contains('FE_TERMINO_REGISTRO'), isFalse);
+        expect(presetCols.contains('DE_INDICE_EVENTO'), isFalse);
+        expect(presetCols.contains('VA_DATO1'), isTrue);
+
+        // 3. Excluir VA_DATO1 desde la UI
+        final vaDato1Chip = find.byKey(const ValueKey('ev_col_chip_VA_DATO1'));
+        await tester.ensureVisible(vaDato1Chip);
+        await tester.tap(vaDato1Chip);
+        await tester.pump();
+
+        final afterExcludeCols = currentConfig.tables.first.columns!
+            .split(',')
+            .map((c) => c.trim().toUpperCase())
+            .toSet();
+        expect(afterExcludeCols.contains('VA_DATO1'), isFalse);
+
+        // 4. Incluir manualmente FE_INICIO_REGISTRO desde UI -> se incluye y aparece advertencia
+        final feInicioChip = find.byKey(
+          const ValueKey('ev_col_chip_FE_INICIO_REGISTRO'),
+        );
+        await tester.ensureVisible(feInicioChip);
+        await tester.tap(feInicioChip);
+        await tester.pump();
+
+        final afterManualInclude = currentConfig.tables.first.columns!
+            .split(',')
+            .map((c) => c.trim().toUpperCase())
+            .toSet();
+        expect(afterManualInclude.contains('FE_INICIO_REGISTRO'), isTrue);
+        expect(
+          find.textContaining('Has incluido en columns: FE_INICIO_REGISTRO'),
+          findsOneWidget,
+        );
+
+        // 5. Por defecto está activo el modo Subquery por fila con su vista previa
+        expect(
+          find.byKey(const ValueKey('eventovalor_subquery_preview')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('MAX(FE_EFECTIVA_EVENTO) + 1'),
+          findsOneWidget,
+        );
+
+        // Asignar TRUNC(SYSDATE) como fecha base en modo subquery -> guarda SUBQUERY_VIGENCIA(TRUNC(SYSDATE))
+        final truncChip = find.byKey(
+          const ValueKey('eventovalor_trunc_sysdate_chip'),
+        );
+        await tester.ensureVisible(truncChip);
+        await tester.tap(truncChip);
+        await tester.pump();
+        expect(
+          currentConfig.tables.first.setColumns['FE_EFECTIVA_EVENTO'],
+          'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+        );
+
+        // 6. Cambiar a modo Fecha fija, consultar FE_EFECTIVA_EVENTO vigente y validar fecha <= vs >
+        final fixedModeChip = find.byKey(
+          const ValueKey('eventovalor_mode_fixed_chip'),
+        );
+        await tester.ensureVisible(fixedModeChip);
+        await tester.tap(fixedModeChip);
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('eventovalor_subquery_preview')),
+          findsNothing,
+        );
+        expect(
+          currentConfig.tables.first.setColumns['FE_EFECTIVA_EVENTO'],
+          'TRUNC(SYSDATE)',
+        );
+
+        final lookupBtn = find.byKey(
+          const ValueKey('eventovalor_lookup_fe_efectiva_btn'),
+        );
+        await tester.ensureVisible(lookupBtn);
+        await tester.tap(lookupBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(
+          find.textContaining('Vigente en Prod: 2026-12-15'),
+          findsOneWidget,
+        );
+
+        // Ingresar una fecha anterior/igual a la vigente -> debe mostrar error de validación
+        final feInput = find.byKey(
+          const ValueKey('eventovalor_fe_efectiva_input'),
+        );
+        await tester.ensureVisible(feInput);
+        await tester.enterText(feInput, "TO_DATE('2026-12-15', 'YYYY-MM-DD')");
+        await tester.pump();
+        expect(
+          find.textContaining('debe ser estrictamente posterior a la vigente'),
+          findsOneWidget,
+        );
+
+        // Pulsar "Aplicar sugerida" -> asigna fecha posterior válida en set_columns
+        final applySuggestedBtn = find.byKey(
+          const ValueKey('eventovalor_apply_suggested_date_btn'),
+        );
+        await tester.ensureVisible(applySuggestedBtn);
+        await tester.tap(applySuggestedBtn);
+        await tester.pump();
+
+        expect(
+          currentConfig.tables.first.setColumns['FE_EFECTIVA_EVENTO'],
+          isNotNull,
+        );
+        expect(
+          find.textContaining('Fecha válida: posterior a la vigente'),
+          findsOneWidget,
+        );
       },
     );
   });

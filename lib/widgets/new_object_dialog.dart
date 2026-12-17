@@ -6,9 +6,13 @@ import 'package:flutter/services.dart'
 import '../models/plantilla.dart';
 import '../providers/procedimientos_provider.dart';
 import '../services/plantilla_service.dart';
+import '../services/tour_service.dart';
 import 'ambiente_selector.dart';
 import 'constellation_background.dart';
 import 'floating_window.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 
 /// Tipo de objeto seleccionable en el paso 1 del asistente.
 enum NewObjectType {
@@ -195,6 +199,11 @@ class _NewObjectDialogState extends State<NewObjectDialog> {
   double? _restoreH;
   Offset _restorePos = Offset.zero;
   Duration _anim = Duration.zero;
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourStepperKey = GlobalKey();
+  final GlobalKey _tourBodyKey = GlobalKey();
+  final GlobalKey _tourCreateBtnKey = GlobalKey();
+  VoidCallback? _startWindowTour;
 
   @override
   void initState() {
@@ -383,130 +392,164 @@ class _NewObjectDialogState extends State<NewObjectDialog> {
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): () => _close(),
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.newObjectWizard,
+      welcomeStep: TourCatalog.welcomeNewObject,
+      keysProvider: () => [
+        _tourAmbienteKey,
+        _tourStepperKey,
+        _tourBodyKey,
+        _tourCreateBtnKey,
+      ],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): () => _close(),
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: cs.surface,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 10),
-                    ),
-                    border: Border.all(color: cs.outlineVariant, width: 0.5),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.22,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: cs.surface,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 10),
                         ),
-                        blurRadius: _minimized ? 16 : 32,
-                        offset: Offset(0, _minimized ? 4 : 12),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Nuevo Objeto / Documento',
-                          icon: Icons.create_new_folder_outlined,
-                          accentColor: const Color(0xFF0078D4),
-                          badge: 'CREAR',
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Column(
-                                    children: [
-                                      const SizedBox(height: _kHeaderH),
-                                      _buildWizardStepper(isDark, cs),
-                                      Expanded(
-                                        child:
-                                            _currentStep ==
-                                                _WizardStep.objectType
-                                            ? _buildStepObjectTypeView(
-                                                isDark,
-                                                cs,
-                                              )
-                                            : _buildStepTemplateView(
-                                                isDark,
-                                                cs,
-                                              ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  width: w,
-                                  child: _buildHeader(isDark, cs),
-                                ),
-                              ],
+                        border: Border.all(
+                          color: cs.outlineVariant,
+                          width: 0.5,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.22,
                             ),
+                            blurRadius: _minimized ? 16 : 32,
+                            offset: Offset(0, _minimized ? 4 : 12),
                           ),
-                        ),
-                ),
-              ),
-            ),
-
-            // Resize handle inferior derecho
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        560.0,
-                        screen.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        420.0,
-                        screen.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: WindowGripPainter(gripColor)),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: 'Nuevo Objeto / Documento',
+                              icon: Icons.create_new_folder_outlined,
+                              accentColor: const Color(0xFF0078D4),
+                              badge: 'CREAR',
+                              onRestore: _toggleMinimized,
+                              onClose: _close,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(
+                                      child: Column(
+                                        children: [
+                                          const SizedBox(height: _kHeaderH),
+                                          GuidedShowcase(
+                                            showcaseKey: _tourStepperKey,
+                                            step: TourCatalog.newObjTypes,
+                                            child: _buildWizardStepper(
+                                              isDark,
+                                              cs,
+                                            ),
+                                          ),
+                                          Expanded(
+                                            child: GuidedShowcase(
+                                              showcaseKey: _tourBodyKey,
+                                              step:
+                                                  _currentStep ==
+                                                      _WizardStep.objectType
+                                                  ? TourCatalog.newObjTemplates
+                                                  : TourCatalog.newObjActions,
+                                              targetPadding: EdgeInsets.zero,
+                                              child:
+                                                  _currentStep ==
+                                                      _WizardStep.objectType
+                                                  ? _buildStepObjectTypeView(
+                                                      isDark,
+                                                      cs,
+                                                    )
+                                                  : _buildStepTemplateView(
+                                                      isDark,
+                                                      cs,
+                                                    ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 0,
+                                      top: 0,
+                                      width: w,
+                                      child: _buildHeader(isDark, cs),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
                   ),
                 ),
-              ),
-          ],
-        ),
-      ),
+
+                // Resize handle inferior derecho
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            560.0,
+                            screen.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            420.0,
+                            screen.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(gripColor),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -605,55 +648,66 @@ class _NewObjectDialogState extends State<NewObjectDialog> {
                   ),
                 ),
                 // Badge de ambiente
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isDark
-                        ? AmbienteSelector.colorForAmbiente(
-                            _selectedAmbiente,
-                          ).withValues(alpha: 0.15)
-                        : Colors.white.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
+                GuidedShowcase(
+                  showcaseKey: _tourAmbienteKey,
+                  step: TourCatalog.newObjAmbiente,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
                       color: isDark
                           ? AmbienteSelector.colorForAmbiente(
                               _selectedAmbiente,
-                            ).withValues(alpha: 0.5)
-                          : Colors.white.withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.storage_rounded,
-                        size: 13,
+                            ).withValues(alpha: 0.15)
+                          : Colors.white.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
                         color: isDark
                             ? AmbienteSelector.colorForAmbiente(
                                 _selectedAmbiente,
-                              )
-                            : Colors.white,
+                              ).withValues(alpha: 0.5)
+                            : Colors.white.withValues(alpha: 0.35),
                       ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _selectedAmbiente,
-                        style: TextStyle(
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.storage_rounded,
+                          size: 13,
                           color: isDark
                               ? AmbienteSelector.colorForAmbiente(
                                   _selectedAmbiente,
                                 )
                               : Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 5),
+                        Text(
+                          _selectedAmbiente,
+                          style: TextStyle(
+                            color: isDark
+                                ? AmbienteSelector.colorForAmbiente(
+                                    _selectedAmbiente,
+                                  )
+                                : Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía del asistente de nuevo objeto',
+                  style: TourHelpButtonStyle.headerDark,
+                  color: onHeader,
+                ),
+                const SizedBox(width: 4),
               ],
               _WinBtn(
                 icon: _minimized
@@ -960,26 +1014,30 @@ class _NewObjectDialogState extends State<NewObjectDialog> {
                 child: const Text('Cancelar'),
               ),
               const Spacer(),
-              FilledButton.icon(
-                onPressed: () => _onTypeSelected(_selectedType),
-                icon: const Icon(Icons.arrow_forward_rounded, size: 16),
-                label: Text(
-                  _selectedType.isSpecialFlow
-                      ? 'Abrir Procedimiento Dinámico'
-                      : (_selectedType.isBlankDirect
-                            ? 'Abrir Editor SQL'
-                            : 'Siguiente: Elegir Plantilla'),
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0078D4),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 12,
+              GuidedShowcase(
+                showcaseKey: _tourCreateBtnKey,
+                step: TourCatalog.newObjBtnCreate,
+                child: FilledButton.icon(
+                  onPressed: () => _onTypeSelected(_selectedType),
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 16),
+                  label: Text(
+                    _selectedType.isSpecialFlow
+                        ? 'Abrir Procedimiento Dinámico'
+                        : (_selectedType.isBlankDirect
+                              ? 'Abrir Editor SQL'
+                              : 'Siguiente: Elegir Plantilla'),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF0078D4),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                 ),
               ),
@@ -1188,22 +1246,26 @@ class _NewObjectDialogState extends State<NewObjectDialog> {
                 ),
               ),
               const Spacer(),
-              FilledButton.icon(
-                onPressed: _confirmSelection,
-                icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                label: const Text(
-                  'Abrir en Editor SQL',
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF107C41),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 22,
-                    vertical: 12,
+              GuidedShowcase(
+                showcaseKey: _tourCreateBtnKey,
+                step: TourCatalog.newObjBtnCreate,
+                child: FilledButton.icon(
+                  onPressed: _confirmSelection,
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: const Text(
+                    'Abrir en Editor SQL',
+                    style: TextStyle(fontWeight: FontWeight.w700),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF107C41),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 22,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                 ),
               ),

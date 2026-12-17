@@ -290,6 +290,73 @@ dbconfig:
       },
     );
 
+    test(
+      'resolveColumnScopes genera alcances identificables para cada IN, filters, not_ins, exists y sql y soporta roundtrip de columns_by_scope',
+      () {
+        const table = ReverseSqlTableConfig(
+          dml: ReverseSqlDml.merge,
+          name: 'PRODUCTO',
+          columns: 'de_producto',
+          columnsByScope: {
+            'in:cd_ramo=1': 'de_producto, in_activo',
+            'in:cd_ramo=2': 'nu_orden',
+            'filters': 'de_producto',
+            'not_ins': 'in_activo',
+            'exists': 'nu_orden',
+            'sql': 'de_producto, nu_orden',
+          },
+          ins: {'cd_ramo': '1, 2, 3'},
+          filters: {'cd_estado': "= 'A'"},
+          notIns: {'cd_tipo': '99'},
+          exists: ['SELECT 1 FROM otra o WHERE o.id = PRODUCTO.id'],
+          sql: 'SELECT * FROM PRODUCTO WHERE CD_RAMO IN (1,2,3)',
+        );
+
+        final scopes = table.resolveColumnScopes();
+        expect(
+          scopes.map((s) => s.scopeKey).toList(),
+          equals([
+            'in:cd_ramo=1',
+            'in:cd_ramo=2',
+            'in:cd_ramo=3',
+            'filters',
+            'not_ins',
+            'exists',
+            'sql',
+          ]),
+        );
+        expect(scopes[0].kind, ReverseSqlScopeKind.inValue);
+        expect(scopes[0].label, 'cd_ramo = 1');
+        expect(scopes[1].label, 'cd_ramo = 2');
+        expect(scopes[2].label, 'cd_ramo = 3');
+        expect(scopes[3].kind, ReverseSqlScopeKind.filters);
+        expect(scopes[4].kind, ReverseSqlScopeKind.notIns);
+        expect(scopes[5].kind, ReverseSqlScopeKind.exists);
+        expect(scopes[6].kind, ReverseSqlScopeKind.sql);
+
+        // Verificar buildScopedTable para un valor específico de IN
+        final scoped2 = scopes[1].buildScopedTable(table);
+        expect(scoped2.ins['cd_ramo'], '2');
+
+        // Roundtrip YAML
+        final yaml = const ReverseSqlConfig(tables: [table]).toYaml();
+        expect(yaml, contains('columns_by_scope:'));
+        expect(yaml, contains('"in:cd_ramo=1": "de_producto, in_activo"'));
+        expect(yaml, contains('"in:cd_ramo=2": "nu_orden"'));
+        expect(yaml, contains('filters: "de_producto"'));
+
+        final parsed = ReverseSqlConfig.parseYaml(yaml);
+        expect(parsed.tables.length, 1);
+        final rt = parsed.tables.first;
+        expect(rt.columnsForScope('in:cd_ramo=1'), 'de_producto, in_activo');
+        expect(rt.columnsForScope('in:cd_ramo=2'), 'nu_orden');
+        expect(rt.columnsForScope('filters'), 'de_producto');
+        expect(rt.columnsForScope('not_ins'), 'in_activo');
+        expect(rt.columnsForScope('exists'), 'nu_orden');
+        expect(rt.columnsForScope('sql'), 'de_producto, nu_orden');
+      },
+    );
+
     test('toYaml y parseYaml soportan split_file: true correctamente', () {
       const config = ReverseSqlConfig(
         tables: [
@@ -316,6 +383,89 @@ dbconfig:
       expect(parsed.tables[1].name, 'tabla_separada');
       expect(parsed.tables[1].splitFile, isTrue);
     });
+
+    test(
+      'serializa y parsea pk_columns cuando pk_add es false para merge, update y delete, y omite pk_add/pk_columns/ignore_pk en insert',
+      () {
+        const config = ReverseSqlConfig(
+          tables: [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'tabla_insert',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO, CD_PRODUCTO',
+              ignorePk: 'CD_EMPRESA',
+              filters: {'CD_RAMO': '= 1'},
+            ),
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.update,
+              name: 'tabla_update',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO, CD_PRODUCTO, COL_EXTRA',
+              filters: {'CD_EMPRESA': '= 1'},
+            ),
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'tabla_merge',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO, COL_EXTRA',
+              filters: {'CD_EMPRESA': '= 1'},
+            ),
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.delete,
+              name: 'tabla_delete',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO',
+              filters: {'CD_EMPRESA': '= 1'},
+            ),
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'tabla_merge_pk_add_true',
+              pkAdd: true,
+              pkColumns: 'CD_RAMO',
+              filters: {'CD_EMPRESA': '= 1'},
+            ),
+          ],
+        );
+
+        final yaml = config.toYaml();
+        final parsed = ReverseSqlConfig.parseYaml(yaml);
+        expect(parsed.tables.length, 5);
+
+        // INSERT no debe emitir ni pk_add ni pk_columns ni ignore_pk
+        final tInsert = parsed.tables[0];
+        expect(tInsert.dml, ReverseSqlDml.insert);
+        expect(tInsert.pkAdd, isNull);
+        expect(tInsert.pkColumns, isNull);
+        expect(tInsert.ignorePk, isNull);
+
+        // UPDATE, MERGE y DELETE preservan pk_add: false y pk_columns
+        final tUpdate = parsed.tables[1];
+        expect(tUpdate.dml, ReverseSqlDml.update);
+        expect(tUpdate.pkAdd, isFalse);
+        expect(tUpdate.pkColumns, 'CD_RAMO, CD_PRODUCTO, COL_EXTRA');
+        expect(tUpdate.parsedPkColumns, [
+          'CD_RAMO',
+          'CD_PRODUCTO',
+          'COL_EXTRA',
+        ]);
+
+        final tMerge = parsed.tables[2];
+        expect(tMerge.dml, ReverseSqlDml.merge);
+        expect(tMerge.pkAdd, isFalse);
+        expect(tMerge.pkColumns, 'CD_RAMO, COL_EXTRA');
+
+        final tDelete = parsed.tables[3];
+        expect(tDelete.dml, ReverseSqlDml.delete);
+        expect(tDelete.pkAdd, isFalse);
+        expect(tDelete.pkColumns, 'CD_RAMO');
+
+        // Cuando pk_add es true, pk_columns no se serializa
+        final tMergePkAddTrue = parsed.tables[4];
+        expect(tMergePkAddTrue.pkAdd, isTrue);
+        expect(tMergePkAddTrue.pkColumns, isNull);
+      },
+    );
 
     group('Reordenamiento de tablas', () {
       const reorderYaml = '''
@@ -396,6 +546,268 @@ dbconfig:
             'tabla_hijo',
             'tabla_padre',
           ]);
+        },
+      );
+    });
+
+    group('EventoValorReverseSqlRules', () {
+      test('detecta EVENTOVALOR con o sin esquema y rechaza otras tablas', () {
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('eventovalor'),
+          isTrue,
+        );
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('EVENTOVALOR'),
+          isTrue,
+        );
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('SIR.EVENTOVALOR'),
+          isTrue,
+        );
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('"SIR"."EVENTOVALOR"'),
+          isTrue,
+        );
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('EVENTO'),
+          isFalse,
+        );
+        expect(
+          EventoValorReverseSqlRules.isEventoValorTable('EVENTOVALOR_HIST'),
+          isFalse,
+        );
+        expect(EventoValorReverseSqlRules.isEventoValorTable(''), isFalse);
+        expect(EventoValorReverseSqlRules.isEventoValorTable(null), isFalse);
+      });
+
+      test(
+        'buildDefaultIncludedColumns y buildRecommendedPreset incluyen todas menos las 4 excluidas',
+        () {
+          const original = ReverseSqlTableConfig(
+            dml: ReverseSqlDml.merge,
+            name: 'SIR.EVENTOVALOR',
+            setColumns: {
+              'FE_INICIO_REGISTRO': 'SYSDATE',
+              'CD_USUARIO': "'ADMIN'",
+            },
+          );
+
+          final preset = EventoValorReverseSqlRules.buildRecommendedPreset(
+            original,
+          );
+          expect(preset.dml, ReverseSqlDml.merge);
+          expect(preset.setColumns.containsKey('FE_INICIO_REGISTRO'), isFalse);
+          expect(preset.setColumns['CD_USUARIO'], "'ADMIN'");
+
+          final cols = preset.columns!
+              .split(',')
+              .map((c) => c.trim().toUpperCase())
+              .toSet();
+          expect(
+            cols.length,
+            EventoValorReverseSqlRules.canonicalColumns.length - 4,
+          );
+          for (final excluded
+              in EventoValorReverseSqlRules.recommendedExcludedColumns) {
+            expect(cols.contains(excluded), isFalse);
+          }
+          for (final req in EventoValorReverseSqlRules.requiredColumns) {
+            expect(cols.contains(req), isTrue);
+          }
+        },
+      );
+
+      test(
+        'detectIssues advierte DML no recomendado, columnas excluidas incluidas y obligatorias faltantes',
+        () {
+          const badConfig = ReverseSqlTableConfig(
+            dml: ReverseSqlDml.update,
+            name: 'EVENTOVALOR',
+            columns: 'CD_EVENTO, FE_INICIO_REGISTRO',
+            setColumns: {'DE_INDICE_EVENTO': "'X'"},
+          );
+          final issues = EventoValorReverseSqlRules.detectIssues(badConfig);
+          final codes = issues.map((i) => i.code).toSet();
+          expect(codes, contains('dml_not_recommended'));
+          expect(codes, contains('excluded_col_in_columns'));
+          expect(codes, contains('excluded_col_in_set_columns'));
+
+          const missingReq = ReverseSqlTableConfig(
+            dml: ReverseSqlDml.merge,
+            name: 'EVENTOVALOR',
+            columns: 'CD_EVENTO, VA_COMPONENTE',
+          );
+          final missingIssues = EventoValorReverseSqlRules.detectIssues(
+            missingReq,
+          );
+          expect(
+            missingIssues.map((i) => i.code),
+            contains('missing_required_col'),
+          );
+        },
+      );
+
+      test(
+        'utilidades de fecha sugieren fecha posterior y parsean expresiones Oracle',
+        () {
+          final vigentePasada = DateTime(2026, 12, 10);
+          final now = DateTime(2026, 12, 17, 14, 30);
+          expect(
+            EventoValorReverseSqlRules.suggestNextEffectiveDate(
+              vigentePasada,
+              now: now,
+            ),
+            DateTime(2026, 12, 17),
+          );
+
+          final vigenteHoy = DateTime(2026, 12, 17);
+          expect(
+            EventoValorReverseSqlRules.suggestNextEffectiveDate(
+              vigenteHoy,
+              now: now,
+            ),
+            DateTime(2026, 12, 18),
+          );
+
+          expect(
+            EventoValorReverseSqlRules.tryParseOracleDateExpr(
+              "TO_DATE('2026-12-20', 'YYYY-MM-DD')",
+            ),
+            DateTime(2026, 12, 20),
+          );
+          expect(
+            EventoValorReverseSqlRules.tryParseOracleDateExpr(
+              'TRUNC(SYSDATE)',
+              now: now,
+            ),
+            DateTime(2026, 12, 17),
+          );
+          expect(
+            EventoValorReverseSqlRules.formatOracleDateExpr(
+              DateTime(2026, 12, 18),
+            ),
+            "TO_DATE('2026-12-18', 'YYYY-MM-DD')",
+          );
+        },
+      );
+
+      test(
+        'roundtrip YAML preserva columns en DML MERGE e INSERT con comentario adecuado',
+        () {
+          final preset = EventoValorReverseSqlRules.buildRecommendedPreset(
+            const ReverseSqlTableConfig(
+              dml: ReverseSqlDml.update,
+              name: 'EVENTOVALOR',
+              filters: {'CD_EVENTO': '= 123'},
+            ),
+          );
+          final yaml = ReverseSqlConfig(tables: [preset]).toYaml();
+          expect(yaml, contains('dml: merge'));
+          final parsed = ReverseSqlConfig.parseYaml(yaml);
+          expect(parsed.tables.first.dml, ReverseSqlDml.merge);
+          expect(parsed.tables.first.columns, preset.columns);
+
+          final insertCfg = preset.copyWith(dml: ReverseSqlDml.insert);
+          final insertYaml = ReverseSqlConfig(tables: [insertCfg]).toYaml();
+          expect(
+            insertYaml,
+            contains('Especificar columnas a incluir en INSERT'),
+          );
+        },
+      );
+
+      test(
+        'construye subquery dinámico en tiempo de ejecución y parsea token SUBQUERY_VIGENCIA',
+        () {
+          expect(
+            EventoValorReverseSqlRules.isDynamicSubqueryMode(null),
+            isTrue,
+          );
+          expect(EventoValorReverseSqlRules.isDynamicSubqueryMode(''), isTrue);
+          expect(
+            EventoValorReverseSqlRules.isDynamicSubqueryMode(
+              'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+            ),
+            isTrue,
+          );
+          expect(
+            EventoValorReverseSqlRules.isDynamicSubqueryMode(
+              "TO_DATE('2026-12-18', 'YYYY-MM-DD')",
+            ),
+            isFalse,
+          );
+
+          expect(
+            EventoValorReverseSqlRules.extractSubqueryBaseExpr(
+              'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+            ),
+            'TRUNC(SYSDATE)',
+          );
+          expect(
+            EventoValorReverseSqlRules.extractSubqueryBaseExpr(
+              "SUBQUERY_VIGENCIA(TO_DATE('2026-12-20', 'YYYY-MM-DD'))",
+            ),
+            "TO_DATE('2026-12-20', 'YYYY-MM-DD')",
+          );
+          expect(EventoValorReverseSqlRules.formatDynamicSubqueryToken(''), '');
+          expect(
+            EventoValorReverseSqlRules.formatDynamicSubqueryToken(
+              'TRUNC(SYSDATE)',
+            ),
+            'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+          );
+
+          // Modo MERGE (defecto): mismo día conserva MAX(FE_EFECTIVA_EVENTO) para UPDATE
+          final sqlMergeSameDay =
+              EventoValorReverseSqlRules.buildRuntimeEffectiveDateSubquery(
+                tableName: 'SIR.EVENTOVALOR',
+                baseDateExpr: "TO_DATE('2026-12-01', 'YYYY-MM-DD')",
+                cdEventoSql: '550',
+                deIndiceEventoSql: "'IDX_A'",
+              );
+          expect(
+            sqlMergeSameDay,
+            "NVL((SELECT CASE "
+            "WHEN TRUNC(MAX(FE_EFECTIVA_EVENTO)) = TRUNC(TO_DATE('2026-12-01', 'YYYY-MM-DD')) "
+            "THEN MAX(FE_EFECTIVA_EVENTO) "
+            "ELSE GREATEST(TO_DATE('2026-12-01', 'YYYY-MM-DD'), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "END FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_A'), "
+            "TO_DATE('2026-12-01', 'YYYY-MM-DD'))",
+          );
+
+          // Modo INSERT puro (reuseSameDayForMerge: false)
+          final sqlNullIndex =
+              EventoValorReverseSqlRules.buildRuntimeEffectiveDateSubquery(
+                tableName: 'EVENTOVALOR',
+                baseDateExpr: 'TRUNC(SYSDATE)',
+                cdEventoSql: '550',
+                deIndiceEventoSql: 'NULL',
+                deIndiceIsNull: true,
+                reuseSameDayForMerge: false,
+              );
+          expect(
+            sqlNullIndex,
+            'NVL((SELECT GREATEST(TRUNC(SYSDATE), MAX(FE_EFECTIVA_EVENTO) + 1) '
+            'FROM EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO IS NULL), '
+            'TRUNC(SYSDATE))',
+          );
+
+          const cfg = ReverseSqlConfig(
+            tables: [
+              ReverseSqlTableConfig(
+                dml: ReverseSqlDml.insert,
+                name: 'SIR.EVENTOVALOR',
+                setColumns: {
+                  'FE_EFECTIVA_EVENTO': 'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+                },
+              ),
+            ],
+          );
+          final parsed = ReverseSqlConfig.parseYaml(cfg.toYaml());
+          expect(
+            parsed.tables.first.setColumns['FE_EFECTIVA_EVENTO'],
+            'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+          );
         },
       );
     });

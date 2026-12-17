@@ -965,4 +965,161 @@ void main() {
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
   );
+
+  testWidgets(
+    'con selectBeforeGenerate=true permite elegir artefactos y complementos antes de generar y cambiar selección',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ticketWithArtifacts = DeployTicket(
+        id: 't-sel-1',
+        version: 1,
+        tipoSolicitud: 'Azure DevOps',
+        numeroSolicitud: '339737',
+        url: 'https://dev.azure.com/org/proj/_workitems/edit/339737',
+        database: 'Desa',
+        databaseDestino: 'Prod',
+        reglasNegocio: const ['RN_A', 'RN_B'],
+      );
+
+      final capturedCalls =
+          <({List<String> rnCodes, bool includeExcel, bool includeAudit})>[];
+      final createdTemps = <TempDeployExportResult>[];
+      addTearDown(() async {
+        for (final t in createdTemps) {
+          await t.cleanup();
+        }
+      });
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.method == 'GET' &&
+              request.url.path.endsWith('/workitems/339737')) {
+            return buildDetailResponse();
+          }
+          return http.Response('{"success":false,"message":"Not found"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () {
+                  showAzureDevOpsUploadTicketFilesDialog(
+                    context,
+                    ticket: ticketWithArtifacts,
+                    workItemId: 339737,
+                    selectBeforeGenerate: true,
+                    selectiveTempExporter:
+                        ({
+                          required ticket,
+                          includeExcel = true,
+                          includeAuditScript = true,
+                          onProgress,
+                        }) async {
+                          capturedCalls.add((
+                            rnCodes: List<String>.from(ticket.reglasNegocio),
+                            includeExcel: includeExcel,
+                            includeAudit: includeAuditScript,
+                          ));
+                          final dir = Directory.systemTemp.createTempSync(
+                            'sirweb_pase_sel_',
+                          );
+                          final files = <ExportedDeployFile>[];
+                          for (final r in ticket.reglasNegocio) {
+                            final f = File(
+                              '${dir.path}${Platform.pathSeparator}$r.sql',
+                            );
+                            f.writeAsStringSync('-- $r');
+                            files.add(
+                              ExportedDeployFile(
+                                nombreArchivo: '$r.sql',
+                                rutaCompleta: f.path,
+                                categoria: 'RN',
+                                byteSize: f.lengthSync(),
+                              ),
+                            );
+                          }
+                          final res = TempDeployExportResult(
+                            tempDirectory: dir,
+                            files: files,
+                          );
+                          createdTemps.add(res);
+                          return res;
+                        },
+                  );
+                },
+                child: const Text('Abrir'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      // No debe generar todavía; muestra el paso previo de selección
+      expect(capturedCalls, isEmpty);
+      expect(find.text('Generar y continuar'), findsOneWidget);
+      expect(find.text('RN_A'), findsOneWidget);
+      expect(find.text('RN_B'), findsOneWidget);
+
+      // Desmarcar RN_B, Excel y Auditoría
+      await tester.tap(find.text('RN_B'));
+      await tester.pump();
+      await tester.tap(find.text('Incluir Excel del pase'));
+      await tester.pump();
+      await tester.tap(find.text('Incluir script de auditoría'));
+      await tester.pump();
+
+      // Si desmarcamos también RN_A, el botón debe deshabilitarse
+      await tester.tap(find.text('RN_A'));
+      await tester.pump();
+      final genBtnDisabled = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('azure_upload_generate_continue_btn')),
+      );
+      expect(genBtnDisabled.onPressed, isNull);
+
+      // Volver a marcar RN_A y generar
+      await tester.tap(find.text('RN_A'));
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        await tester.tap(
+          find.byKey(const ValueKey('azure_upload_generate_continue_btn')),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(capturedCalls.length, 1);
+      expect(capturedCalls.first.rnCodes, ['RN_A']);
+      expect(capturedCalls.first.includeExcel, isFalse);
+      expect(capturedCalls.first.includeAudit, isFalse);
+      expect(find.text('RN_A.sql'), findsOneWidget);
+      expect(find.text('RN_B.sql'), findsNothing);
+      expect(createdTemps.first.tempDirectory.existsSync(), isTrue);
+
+      // Pulsar "Cambiar selección" debe limpiar la carpeta temporal anterior y volver al selector
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Cambiar selección'));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+
+      expect(createdTemps.first.isCleanedUp, isTrue);
+      expect(createdTemps.first.tempDirectory.existsSync(), isFalse);
+      expect(find.text('Generar y continuar'), findsOneWidget);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
 }

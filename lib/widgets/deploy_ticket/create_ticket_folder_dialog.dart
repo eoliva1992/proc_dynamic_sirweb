@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../models/deploy_ticket.dart';
 import '../../services/app_log.dart';
+import '../../services/backup_service.dart';
 import '../../services/deploy_ticket_exporter_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
@@ -247,16 +248,9 @@ class _CreateTicketFolderDialogState extends State<CreateTicketFolderDialog> {
     final folder = _createdFolderPath ?? _computedTargetPath;
     if (folder.isEmpty) return;
 
-    try {
-      if (Platform.isWindows) {
-        await Process.run('explorer.exe', [folder]);
-      } else if (Platform.isMacOS) {
-        await Process.run('open', [folder]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [folder]);
-      }
-    } catch (e) {
-      AppToast.error('No se pudo abrir el explorador de archivos: $e');
+    final opened = await BackupService.openFolderInExplorer(folder);
+    if (!opened) {
+      AppToast.error('No se pudo abrir el explorador de archivos');
     }
   }
 

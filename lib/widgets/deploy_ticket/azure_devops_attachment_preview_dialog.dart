@@ -42,11 +42,13 @@ class LocalFileDiffData {
 Future<void> showAzureDevOpsAttachmentPreviewDialog(
   BuildContext context, {
   required AzureDevOpsAttachmentSummary attachment,
+  String? project,
 }) {
   return showFloatingDialog<void>(
     context,
     (ctx, close) => _AzureDevOpsAttachmentPreviewDialog(
       attachment: attachment,
+      project: project,
       onClose: () => close(),
     ),
     barrierDismissible: true,
@@ -137,6 +139,7 @@ _AttachmentPreviewKind _classifyAttachment(String fileName) {
 
 class _AzureDevOpsAttachmentPreviewDialog extends StatefulWidget {
   final AzureDevOpsAttachmentSummary? attachment;
+  final String? project;
   final String? localFilePath;
   final String? localFileName;
   final int? localFileSize;
@@ -147,6 +150,7 @@ class _AzureDevOpsAttachmentPreviewDialog extends StatefulWidget {
 
   const _AzureDevOpsAttachmentPreviewDialog({
     this.attachment,
+    this.project,
     this.localFilePath,
     this.localFileName,
     this.localFileSize,
@@ -301,6 +305,7 @@ class _AzureDevOpsAttachmentPreviewDialogState
       } else {
         final att = widget.attachment!;
         bytes = await AzureDevOpsService.instance.downloadAttachment(
+          project: widget.project,
           att.id,
           fileName: att.fileName,
         );
@@ -1089,6 +1094,7 @@ class _AzureDevOpsAttachmentPreviewDialogState
               child: Image.memory(
                 bytes,
                 fit: BoxFit.contain,
+                cacheWidth: 1600,
                 errorBuilder: (_, _, _) => _buildBinaryFallback(cs, isDark),
               ),
             ),

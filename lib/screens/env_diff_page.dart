@@ -302,8 +302,10 @@ class _EnvDiffPageState extends State<EnvDiffPage> {
       );
     }
 
-    return const Center(
-      child: CircularProgressIndicator(color: Color(0xFF0078D4)),
+    return Center(
+      child: CircularProgressIndicator(
+        color: Theme.of(context).colorScheme.primary,
+      ),
     );
   }
 

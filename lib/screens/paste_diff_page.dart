@@ -6,8 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_monaco/flutter_monaco.dart' as fm;
 
 import '../services/editor_cursor_store.dart';
+import '../services/tour_service.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/constellation_background.dart';
 import '../widgets/floating_window.dart';
+import '../widgets/guided_tour/tour_catalog.dart';
+import '../widgets/guided_tour/tour_host.dart';
+import '../widgets/guided_tour/tour_tooltip_card.dart';
 import '../widgets/native_diff_viewer.dart';
 
 void showPasteDiff(
@@ -41,17 +46,28 @@ class PasteDiffPage extends StatefulWidget {
   State<PasteDiffPage> createState() => _PasteDiffPageState();
 }
 
-class _PasteDiffPageState extends State<PasteDiffPage> {
+class _PasteDiffPageState extends State<PasteDiffPage>
+    with SingleTickerProviderStateMixin {
   late String _sourceText = widget.initialSource;
   late String _targetText = widget.initialTarget;
   fm.MonacoController? _sourceCtrl;
   fm.MonacoController? _targetCtrl;
   final _diffController = NativeDiffController();
+  final _searchCtrl = TextEditingController();
+  final _searchFocusNode = FocusNode();
   final _history = <({String source, String target})>[];
+
+  late final AnimationController _entryCtrl;
+  late final Animation<double> _entryFade;
+  late final Animation<double> _entryScale;
+  late final Animation<Offset> _entrySlide;
+  bool _closing = false;
+  double _swapTurns = 0.0;
 
   bool _sideBySide = true;
   bool _showAllLines = true;
   bool _editorsCollapsed = false;
+  String _searchQuery = '';
   bool _maximized = false;
   bool _minimized = false;
   int? _slot;
@@ -65,6 +81,35 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
 
   static const double _kMinW = 640;
   static const double _kHeaderH = 44;
+  static const Color _kSourceAccent = Color(0xFF3B82F6);
+  static const Color _kTargetAccent = Color(0xFFF59E0B);
+  final GlobalKey _tourToolbarKey = GlobalKey();
+  final GlobalKey _tourEditorsKey = GlobalKey();
+  final GlobalKey _tourApplySourceKey = GlobalKey();
+  final GlobalKey _tourApplyTargetKey = GlobalKey();
+  VoidCallback? _startWindowTour;
+
+  @override
+  void initState() {
+    super.initState();
+    _entryCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+      reverseDuration: const Duration(milliseconds: 160),
+    );
+    final curved = CurvedAnimation(
+      parent: _entryCtrl,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _entryFade = Tween<double>(begin: 0.0, end: 1.0).animate(curved);
+    _entryScale = Tween<double>(begin: 0.965, end: 1.0).animate(curved);
+    _entrySlide = Tween<Offset>(
+      begin: const Offset(0, 0.018),
+      end: Offset.zero,
+    ).animate(curved);
+    _entryCtrl.forward();
+  }
 
   @override
   void dispose() {
@@ -72,12 +117,48 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
     // MonacoEditor gestiona el ciclo de vida de su propio controller.
     _sourceCtrl = null;
     _targetCtrl = null;
+    _entryCtrl.dispose();
+    _searchCtrl.dispose();
+    _searchFocusNode.dispose();
     _diffController.dispose();
     super.dispose();
   }
 
   void _toggleEditorsCollapsed() {
     setState(() => _editorsCollapsed = !_editorsCollapsed);
+  }
+
+  /// Al comparar oculta automáticamente el panel de edición de fuentes para
+  /// dar el máximo espacio al visor de diff.
+  void _focusDiffComparison() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _editorsCollapsed = true);
+  }
+
+  Future<void> _pasteFromClipboard({required bool isSource}) async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final pasted = data?.text;
+    if (pasted == null || pasted.isEmpty) {
+      AppToast.info('El portapapeles no tiene texto');
+      return;
+    }
+    _rememberState();
+    if (isSource) {
+      _setTexts(pasted, _target);
+    } else {
+      _setTexts(_source, pasted);
+    }
+  }
+
+  void _clearPanel({required bool isSource}) {
+    if (isSource && _source.isEmpty) return;
+    if (!isSource && _target.isEmpty) return;
+    _rememberState();
+    if (isSource) {
+      _setTexts('', _target);
+    } else {
+      _setTexts(_source, '');
+    }
   }
 
   void _toggleMaximized() {
@@ -141,6 +222,7 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
 
   void _swapSides() {
     _rememberState();
+    setState(() => _swapTurns += 0.5);
     _setTexts(_target, _source);
   }
 
@@ -235,9 +317,7 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
   Future<void> _copy(String text, String label) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('$label copiado al portapapeles')));
+    AppToast.success('$label copiado al portapapeles');
   }
 
   Future<void> _save(String text, String fileName, String label) async {
@@ -250,45 +330,12 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
     if (path == null) return;
     await File(path).writeAsString(text, flush: true);
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('$label guardado en $path')));
+    AppToast.success('$label guardado en $path');
   }
 
-  Future<void> _showOutputMenu() async {
-    final result = await showModalBottomSheet<_OutputAction>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.save_outlined),
-              title: const Text('Guardar texto destino'),
-              onTap: () => Navigator.pop(context, _OutputAction.saveTarget),
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy_outlined),
-              title: const Text('Copiar texto destino'),
-              onTap: () => Navigator.pop(context, _OutputAction.copyTarget),
-            ),
-            ListTile(
-              leading: const Icon(Icons.save_alt_outlined),
-              title: const Text('Guardar diff unificado'),
-              onTap: () => Navigator.pop(context, _OutputAction.saveDiff),
-            ),
-            ListTile(
-              leading: const Icon(Icons.content_copy_outlined),
-              title: const Text('Copiar diff unificado'),
-              onTap: () => Navigator.pop(context, _OutputAction.copyDiff),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (!mounted || result == null) return;
+  Future<void> _runOutputAction(_OutputAction action) async {
     final diff = _unifiedDiff(_source, _target);
-    switch (result) {
+    switch (action) {
       case _OutputAction.saveTarget:
         await _save(_target, 'diff_destino.sql', 'texto destino');
       case _OutputAction.copyTarget:
@@ -342,168 +389,206 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undo,
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): _close,
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.pasteDiff,
+      welcomeStep: TourCatalog.welcomePasteDiff,
+      keysProvider: () => [
+        _tourToolbarKey,
+        _tourEditorsKey,
+        _tourApplySourceKey,
+        _tourApplyTargetKey,
+      ],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyZ, control: true):
+                _undo,
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): _close,
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
-                        ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Comparador de Texto (Diff)',
-                          icon: Icons.compare_arrows_rounded,
-                          accentColor: Colors.blue.shade400,
-                          badge: 'DIFF',
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Column(
-                                    children: [
-                                      const SizedBox(height: _kHeaderH),
-                                      Expanded(child: _buildBody()),
-                                    ],
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: FadeTransition(
+                    opacity: _entryFade,
+                    child: SlideTransition(
+                      position: _entrySlide,
+                      child: ScaleTransition(
+                        scale: _entryScale,
+                        child: Material(
+                          color: Colors.transparent,
+                          child: AnimatedContainer(
+                            duration: _anim,
+                            curve: Curves.easeOutCubic,
+                            decoration: BoxDecoration(
+                              color: isDark
+                                  ? cs.surfaceContainerHigh
+                                  : cs.surface,
+                              borderRadius: BorderRadius.circular(
+                                _maximized ? 6 : (_minimized ? 8 : 14),
+                              ),
+                              border: _maximized
+                                  ? null
+                                  : Border.all(
+                                      color: cs.outlineVariant.withValues(
+                                        alpha: isDark ? 0.55 : 0.85,
+                                      ),
+                                      width: 1,
+                                    ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(
+                                    alpha: isDark ? 0.55 : 0.16,
                                   ),
-                                ),
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  width: w,
-                                  child: _buildHeader(isDark, cs),
+                                  blurRadius: _minimized ? 16 : 44,
+                                  spreadRadius: _minimized ? 0 : 2,
+                                  offset: Offset(0, _minimized ? 4 : 18),
                                 ),
                               ],
                             ),
+                            clipBehavior: Clip.antiAlias,
+                            child: _minimized
+                                ? MinimizedWindowCard(
+                                    title: 'Comparador de Texto (Diff)',
+                                    icon: Icons.compare_arrows_rounded,
+                                    accentColor: Colors.blue.shade400,
+                                    badge: 'DIFF',
+                                    onRestore: _toggleMinimized,
+                                    onClose: _close,
+                                  )
+                                : OverflowBox(
+                                    alignment: Alignment.topLeft,
+                                    minWidth: 0,
+                                    maxWidth: double.infinity,
+                                    minHeight: 0,
+                                    maxHeight: double.infinity,
+                                    child: SizedBox(
+                                      width: _winW,
+                                      height: _winH,
+                                      child: Stack(
+                                        children: [
+                                          Positioned.fill(
+                                            child: Column(
+                                              children: [
+                                                const SizedBox(
+                                                  height: _kHeaderH,
+                                                ),
+                                                Expanded(child: _buildBody()),
+                                              ],
+                                            ),
+                                          ),
+                                          Positioned(
+                                            left: 0,
+                                            top: 0,
+                                            width: w,
+                                            child: _buildHeader(isDark, cs),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
                           ),
                         ),
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+
+                // ── Resize: borde derecho ─────────────────────────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 44,
+                    width: 10,
+                    height: (h - 54).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // ── Resize: borde inferior ────────────────────────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // ── Resize: esquina inferior derecha (grip) ───────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            360.0,
+                            size.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(gripColor),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-
-            // ── Resize: borde derecho ─────────────────────────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 44,
-                width: 10,
-                height: (h - 54).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // ── Resize: borde inferior ────────────────────────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // ── Resize: esquina inferior derecha (grip) ───────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        360.0,
-                        size.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: WindowGripPainter(gripColor)),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
   // ── Barra de título (arrastrable) ──────────────────────────────────────────
 
   Widget _buildHeader(bool isDark, ColorScheme cs) {
-    final divColor = cs.outlineVariant;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
     return MouseRegion(
       cursor: (_maximized || _minimized)
           ? SystemMouseCursors.basic
@@ -518,13 +603,9 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
               }),
         child: ConstellationHeader(
           height: _kHeaderH,
-          padding: const EdgeInsets.fromLTRB(10, 0, 0, 0),
+          padding: const EdgeInsets.fromLTRB(12, 0, 0, 0),
           decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: isDark
-                  ? const [Color(0xFF262626), Color(0xFF212121)]
-                  : const [Color(0xFFF7F9FC), Color(0xFFF0F3F8)],
-            ),
+            color: isDark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA),
             border: _minimized
                 ? null
                 : Border(bottom: BorderSide(color: divColor)),
@@ -538,34 +619,122 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
                   child: Row(
                     children: [
                       Container(
-                        width: 26,
-                        height: 26,
+                        width: 24,
+                        height: 24,
                         decoration: BoxDecoration(
-                          color: cs.primary.withValues(alpha: .14),
-                          borderRadius: BorderRadius.circular(7),
+                          color: cs.primary.withValues(
+                            alpha: isDark ? 0.18 : 0.12,
+                          ),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: cs.primary.withValues(alpha: 0.35),
+                            width: 0.8,
+                          ),
                         ),
                         child: Icon(
-                          Icons.compare_arrows,
-                          size: 16,
+                          Icons.difference_rounded,
+                          size: 14,
                           color: cs.primary,
                         ),
                       ),
                       const SizedBox(width: 8),
                       if (!_minimized) ...[
-                        const Text(
+                        Text(
                           'Diff pegado',
                           style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.15,
+                            color: cs.onSurface,
                           ),
                         ),
                         const SizedBox(width: 8),
                         _buildHeaderBadge('ORIGEN ↔ DESTINO', cs.primary),
+                        const SizedBox(width: 8),
+                        ListenableBuilder(
+                          listenable: _diffController,
+                          builder: (_, _) {
+                            final tot = _diffController.totalHunks;
+                            final identical = !_hasChanges && tot == 0;
+                            final col = identical
+                                ? (isDark
+                                      ? const Color(0xFF3FB950)
+                                      : const Color(0xFF1A7F37))
+                                : cs.primary;
+                            final label = identical
+                                ? 'Sin cambios'
+                                : (tot > 0
+                                      ? '$tot ${tot == 1 ? 'cambio' : 'cambios'}'
+                                      : 'Hay diferencias');
+                            return AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              curve: Curves.easeOutCubic,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: col.withValues(
+                                  alpha: isDark ? 0.16 : 0.10,
+                                ),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: col.withValues(alpha: 0.38),
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 180),
+                                switchInCurve: Curves.easeOutCubic,
+                                switchOutCurve: Curves.easeInCubic,
+                                transitionBuilder: (child, anim) =>
+                                    FadeTransition(
+                                      opacity: anim,
+                                      child: ScaleTransition(
+                                        scale: Tween<double>(
+                                          begin: 0.92,
+                                          end: 1.0,
+                                        ).animate(anim),
+                                        child: child,
+                                      ),
+                                    ),
+                                child: Row(
+                                  key: ValueKey(label),
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      identical
+                                          ? Icons.check_circle_rounded
+                                          : Icons.compare_arrows_rounded,
+                                      size: 11,
+                                      color: col,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      label,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: col,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       ],
                     ],
                   ),
                 ),
               ),
+              if (!_minimized)
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía del comparador de texto',
+                  style: TourHelpButtonStyle.headerAdaptive,
+                ),
               WindowButton.titleBar(
                 icon: _minimized
                     ? Icons.expand_less_rounded
@@ -603,75 +772,481 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
     );
   }
 
-  // ── Barra de acciones (deshacer, intercambiar, guardar/copiar) ────────────
+  // ── Barra de acciones (comparar, hunks, utilidades, búsqueda, exportar) ───
 
   Widget _buildActionsBar() {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final divColor = cs.outlineVariant;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
     return Container(
-      height: 42,
+      height: 44,
       decoration: BoxDecoration(
         color: isDark ? const Color(0xFF151A21) : const Color(0xFFF8FAFC),
-        border: Border(
-          top: BorderSide(color: divColor.withValues(alpha: 0.55)),
-          bottom: BorderSide(color: divColor),
-        ),
+        border: Border(bottom: BorderSide(color: divColor)),
       ),
-      child: Row(
-        children: [
-          const SizedBox(width: 4),
-          IconButton(
-            tooltip: 'Deshacer',
-            onPressed: _history.isEmpty ? null : _undo,
-            icon: const Icon(Icons.undo, size: 18),
-            visualDensity: VisualDensity.compact,
+      child: LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: (constraints.maxWidth - 20).clamp(0.0, double.infinity),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                // ── Izquierda: Comparar / Editar + Deshacer + Intercambiar + Exportar ──
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 200),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, anim) => FadeTransition(
+                        opacity: anim,
+                        child: ScaleTransition(
+                          scale: Tween<double>(
+                            begin: 0.94,
+                            end: 1.0,
+                          ).animate(anim),
+                          child: child,
+                        ),
+                      ),
+                      child: !_editorsCollapsed
+                          ? FilledButton.icon(
+                              key: const ValueKey('btn-comparar'),
+                              onPressed: _focusDiffComparison,
+                              icon: const Icon(
+                                Icons.compare_arrows_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                'Comparar',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 29),
+                                elevation: 0,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            )
+                          : FilledButton.tonalIcon(
+                              key: const ValueKey('btn-editar-fuentes'),
+                              onPressed: _toggleEditorsCollapsed,
+                              icon: const Icon(
+                                Icons.edit_note_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                'Editar fuentes',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 29),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            ),
+                    ),
+                    const SizedBox(width: 8),
+                    _vSep(divColor),
+                    // Deshacer con badge animado
+                    Tooltip(
+                      message: 'Deshacer',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: _history.isEmpty ? null : _undo,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 5,
+                          ),
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Icon(
+                                Icons.undo_rounded,
+                                size: 17,
+                                color: _history.isEmpty
+                                    ? cs.onSurfaceVariant.withValues(
+                                        alpha: 0.30,
+                                      )
+                                    : Colors.amber.shade600,
+                              ),
+                              Positioned(
+                                top: -4,
+                                right: -6,
+                                child: AnimatedScale(
+                                  scale: _history.isEmpty ? 0.0 : 1.0,
+                                  duration: const Duration(milliseconds: 180),
+                                  curve: Curves.easeOutBack,
+                                  child: Container(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 14,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 3,
+                                    ),
+                                    height: 14,
+                                    decoration: BoxDecoration(
+                                      color: Colors.amber.shade600,
+                                      borderRadius: BorderRadius.circular(7),
+                                    ),
+                                    child: Center(
+                                      child: Text(
+                                        '${_history.length}',
+                                        style: const TextStyle(
+                                          fontSize: 8,
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Tooltip(
+                      message: 'Intercambiar origen y destino',
+                      waitDuration: const Duration(milliseconds: 400),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: _swapSides,
+                        child: Padding(
+                          padding: const EdgeInsets.all(5),
+                          child: AnimatedRotation(
+                            turns: _swapTurns,
+                            duration: const Duration(milliseconds: 260),
+                            curve: Curves.easeOutBack,
+                            child: Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 17,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    MenuAnchor(
+                      alignmentOffset: const Offset(0, 4),
+                      menuChildren: [
+                        MenuItemButton(
+                          leadingIcon: const Icon(
+                            Icons.save_outlined,
+                            size: 16,
+                          ),
+                          onPressed: () =>
+                              _runOutputAction(_OutputAction.saveTarget),
+                          child: const Text('Guardar texto destino'),
+                        ),
+                        MenuItemButton(
+                          leadingIcon: const Icon(
+                            Icons.copy_outlined,
+                            size: 16,
+                          ),
+                          onPressed: () =>
+                              _runOutputAction(_OutputAction.copyTarget),
+                          child: const Text('Copiar texto destino'),
+                        ),
+                        MenuItemButton(
+                          leadingIcon: const Icon(
+                            Icons.save_alt_outlined,
+                            size: 16,
+                          ),
+                          onPressed: () =>
+                              _runOutputAction(_OutputAction.saveDiff),
+                          child: const Text('Guardar diff unificado'),
+                        ),
+                        MenuItemButton(
+                          leadingIcon: const Icon(
+                            Icons.content_copy_outlined,
+                            size: 16,
+                          ),
+                          onPressed: () =>
+                              _runOutputAction(_OutputAction.copyDiff),
+                          child: const Text('Copiar diff unificado'),
+                        ),
+                      ],
+                      builder: (ctx, controller, _) => _actionIconBtn(
+                        tooltip: 'Guardar o copiar resultado',
+                        icon: Icons.output_rounded,
+                        onTap: () => controller.isOpen
+                            ? controller.close()
+                            : controller.open(),
+                        cs: cs,
+                      ),
+                    ),
+                    _vSep(divColor),
+                    // Navegación de hunks tipo pill
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                            : cs.surface,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: divColor.withValues(alpha: 0.8),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: ListenableBuilder(
+                        listenable: _diffController,
+                        builder: (_, _) {
+                          final tot = _diffController.totalHunks;
+                          final cur = _diffController.currentHunk;
+                          return Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _actionIconBtn(
+                                tooltip: 'Cambio anterior',
+                                icon: Icons.keyboard_arrow_up_rounded,
+                                size: 17,
+                                onTap: _diffController.hasPrev
+                                    ? _diffController.previousChange
+                                    : null,
+                                cs: cs,
+                              ),
+                              Container(
+                                constraints: const BoxConstraints(
+                                  minWidth: 52,
+                                  minHeight: 22,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                ),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color:
+                                      (tot == 0
+                                              ? Colors.green.shade500
+                                              : cs.primary)
+                                          .withValues(alpha: 0.10),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  tot == 0 ? '0 / 0' : '${cur + 1} / $tot',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontFamily: 'Consolas',
+                                    fontWeight: FontWeight.w700,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                              ),
+                              _actionIconBtn(
+                                tooltip: 'Siguiente cambio',
+                                icon: Icons.keyboard_arrow_down_rounded,
+                                size: 17,
+                                onTap: _diffController.hasNext
+                                    ? _diffController.nextChange
+                                    : null,
+                                cs: cs,
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 12),
+                // ── Derecha: búsqueda en el diff ──
+                SizedBox(
+                  width: 185,
+                  height: 28,
+                  child: TextField(
+                    controller: _searchCtrl,
+                    focusNode: _searchFocusNode,
+                    onChanged: (v) => setState(() => _searchQuery = v),
+                    style: const TextStyle(fontSize: 11.5),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: isDark
+                          ? cs.surfaceContainerHighest.withValues(alpha: 0.40)
+                          : cs.surface,
+                      hintText: 'Buscar en diff...',
+                      hintStyle: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.6),
+                      ),
+                      prefixIcon: Icon(
+                        Icons.search_rounded,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      suffixIcon: _searchQuery.isEmpty
+                          ? null
+                          : InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () {
+                                _searchCtrl.clear();
+                                setState(() => _searchQuery = '');
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 13,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 24,
+                        minHeight: 24,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: divColor),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: divColor),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: cs.primary, width: 1.4),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-          IconButton(
-            tooltip: 'Intercambiar origen y destino',
-            onPressed: _swapSides,
-            icon: const Icon(Icons.swap_horiz, size: 18),
-            visualDensity: VisualDensity.compact,
-          ),
-          IconButton(
-            tooltip: 'Guardar o copiar resultado',
-            onPressed: _showOutputMenu,
-            icon: const Icon(Icons.output_outlined, size: 18),
-            visualDensity: VisualDensity.compact,
-          ),
-          const Spacer(),
-          Text(
-            _hasChanges ? 'Hay diferencias' : 'Sin cambios',
-            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-          ),
-          const SizedBox(width: 12),
-        ],
+        ),
       ),
     );
   }
 
+  Widget _vSep(Color color) => Container(
+    width: 1,
+    height: 20,
+    margin: const EdgeInsets.symmetric(horizontal: 6),
+    color: color,
+  );
+
+  Widget _actionIconBtn({
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onTap,
+    required ColorScheme cs,
+    double size = 17,
+  }) => Tooltip(
+    message: tooltip,
+    waitDuration: const Duration(milliseconds: 400),
+    child: InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.all(5),
+        child: Icon(
+          icon,
+          size: size,
+          color: onTap == null
+              ? cs.onSurfaceVariant.withValues(alpha: 0.30)
+              : cs.onSurfaceVariant,
+        ),
+      ),
+    ),
+  );
+
   Widget _buildBody() {
     return Column(
       children: [
-        _buildActionsBar(),
+        GuidedShowcase(
+          showcaseKey: _tourToolbarKey,
+          step: TourCatalog.pasteDiffToolbar,
+          child: _buildActionsBar(),
+        ),
         Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final narrow = constraints.maxWidth < 900;
-              return Column(
-                children: [
-                  if (_editorsCollapsed)
-                    _buildCollapsedEditorsBar()
-                  else
-                    Expanded(
-                      flex: narrow ? 5 : 4,
-                      child: _buildEditors(narrow),
-                    ),
-                  const Divider(height: 1),
-                  Expanded(flex: narrow ? 6 : 5, child: _buildViewer()),
-                ],
-              );
-            },
+          child: GuidedShowcase(
+            showcaseKey: _tourEditorsKey,
+            step: TourCatalog.pasteDiffEditors,
+            targetPadding: EdgeInsets.zero,
+            child: ListenableBuilder(
+              listenable: TourService.instance,
+              builder: (_, child) => IgnorePointer(
+                ignoring: TourService.instance.isTourActive,
+                child: child,
+              ),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final narrow = constraints.maxWidth < 900;
+                  final editorsExpandedH =
+                      (constraints.maxHeight * (narrow ? 0.45 : 0.44)).clamp(
+                        170.0,
+                        (constraints.maxHeight - 180.0).clamp(
+                          170.0,
+                          double.infinity,
+                        ),
+                      );
+                  return Column(
+                    children: [
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 240),
+                        curve: Curves.easeOutCubic,
+                        height: _editorsCollapsed ? 36.0 : editorsExpandedH,
+                        clipBehavior: Clip.hardEdge,
+                        decoration: const BoxDecoration(),
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          switchInCurve: Curves.easeOutCubic,
+                          switchOutCurve: Curves.easeInCubic,
+                          child: _editorsCollapsed
+                              ? KeyedSubtree(
+                                  key: const ValueKey('editors-collapsed'),
+                                  child: _buildCollapsedEditorsBar(),
+                                )
+                              : KeyedSubtree(
+                                  key: const ValueKey('editors-expanded'),
+                                  child: _buildEditors(narrow),
+                                ),
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      Expanded(child: _buildViewer()),
+                    ],
+                  );
+                },
+              ),
+            ),
           ),
         ),
         _buildFooter(),
@@ -681,41 +1256,63 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
 
   Widget _buildCollapsedEditorsBar() {
     final cs = Theme.of(context).colorScheme;
-    return Container(
-      height: 42,
-      padding: const EdgeInsets.only(left: 12, right: 4),
-      color: cs.surfaceContainerLow,
-      child: Row(
-        children: [
-          Icon(Icons.code_rounded, size: 17, color: cs.onSurfaceVariant),
-          const SizedBox(width: 8),
-          Text(
-            'Fuentes ocultas',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: cs.onSurfaceVariant,
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
+    return InkWell(
+      onTap: _toggleEditorsCollapsed,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.only(left: 12, right: 6),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF11161D) : const Color(0xFFF1F5F9),
+          border: Border(bottom: BorderSide(color: divColor)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.code_rounded, size: 15, color: cs.primary),
+            const SizedBox(width: 8),
+            Text(
+              'Fuentes ocultas',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ),
             ),
-          ),
-          const Spacer(),
-          Text(
-            'Origen y destino',
-            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-          ),
-          IconButton(
-            tooltip: 'Mostrar fuentes',
-            onPressed: _toggleEditorsCollapsed,
-            icon: const Icon(Icons.expand_more_rounded, size: 20),
-            visualDensity: VisualDensity.compact,
-          ),
-        ],
+            const SizedBox(width: 8),
+            Text(
+              '· Modo comparación expandido',
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+            const Spacer(),
+            Text(
+              'Origen y destino',
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: 'Mostrar fuentes',
+              onPressed: _toggleEditorsCollapsed,
+              icon: const Icon(Icons.expand_more_rounded, size: 18),
+              visualDensity: VisualDensity.compact,
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  void _close() {
+  Future<void> _close() async {
+    if (_closing) return;
+    _closing = true;
     FloatingWindowSlots.release(_slot);
     _slot = null;
+    if (!_minimized && _entryCtrl.status != AnimationStatus.dismissed) {
+      try {
+        await _entryCtrl.reverse();
+      } catch (_) {}
+    }
+    if (!mounted) return;
     final close = widget.onClose;
     if (close != null) {
       close();
@@ -726,45 +1323,127 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
 
   Widget _buildHeaderBadge(String label, Color color) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
       decoration: BoxDecoration(
         color: color.withValues(alpha: .12),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: color.withValues(alpha: .28)),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: .32), width: 0.8),
       ),
       child: Text(
         label,
         style: TextStyle(
           color: color,
-          fontSize: 10,
+          fontSize: 9.5,
           fontWeight: FontWeight.w700,
-          letterSpacing: .4,
+          letterSpacing: .5,
         ),
       ),
     );
   }
 
   Widget _buildFooter() {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
+    final statusColor = _hasChanges
+        ? cs.primary
+        : (isDark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37));
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 7, 12, 7),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
+        color: isDark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA),
+        border: Border(top: BorderSide(color: divColor)),
       ),
       child: Row(
         children: [
-          FilledButton.tonalIcon(
-            onPressed: _hasChanges ? _applyAllToSource : null,
-            icon: const Icon(Icons.arrow_back, size: 16),
-            label: const Text('Aplicar todo al origen'),
+          GuidedShowcase(
+            showcaseKey: _tourApplySourceKey,
+            step: TourCatalog.pasteDiffBtnApplySource,
+            child: FilledButton.tonalIcon(
+              onPressed: _hasChanges ? _applyAllToSource : null,
+              icon: const Icon(Icons.arrow_back_rounded, size: 15),
+              label: const Text(
+                'Aplicar todo al origen',
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+              ),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+            ),
           ),
           const SizedBox(width: 8),
-          FilledButton.tonalIcon(
-            onPressed: _hasChanges ? _applyAllToTarget : null,
-            icon: const Icon(Icons.arrow_forward, size: 16),
-            label: const Text('Aplicar todo al destino'),
+          GuidedShowcase(
+            showcaseKey: _tourApplyTargetKey,
+            step: TourCatalog.pasteDiffBtnApplyTarget,
+            child: FilledButton.tonalIcon(
+              onPressed: _hasChanges ? _applyAllToTarget : null,
+              icon: const Icon(Icons.arrow_forward_rounded, size: 15),
+              label: const Text(
+                'Aplicar todo al destino',
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+              ),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+            ),
           ),
           const Spacer(),
-          Text(_hasChanges ? 'Hay diferencias' : 'Sin cambios'),
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            decoration: BoxDecoration(
+              color: statusColor.withValues(alpha: isDark ? 0.14 : 0.10),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: statusColor.withValues(alpha: 0.35),
+                width: 0.8,
+              ),
+            ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              child: Row(
+                key: ValueKey(_hasChanges),
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    _hasChanges
+                        ? Icons.difference_rounded
+                        : Icons.check_circle_outline_rounded,
+                    size: 13,
+                    color: statusColor,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    _hasChanges ? 'Hay diferencias' : 'Sin cambios',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: statusColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -777,13 +1456,13 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
         title: 'Origen',
         initialText: _sourceText,
         isSource: true,
-        color: Colors.blue,
+        color: _kSourceAccent,
       ),
       _buildEditor(
         title: 'Destino',
         initialText: _targetText,
         isSource: false,
-        color: Colors.orange,
+        color: _kTargetAccent,
       ),
     ];
     return Column(
@@ -791,16 +1470,17 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
         SizedBox(
           height: 34,
           child: Padding(
-            padding: const EdgeInsets.only(left: 12, right: 4),
+            padding: const EdgeInsets.only(left: 12, right: 6),
             child: Row(
               children: [
-                Icon(Icons.code_rounded, size: 17, color: cs.onSurfaceVariant),
+                Icon(Icons.code_rounded, size: 15, color: cs.primary),
                 const SizedBox(width: 8),
                 Text(
-                  'Fuentes',
+                  'FUENTES',
                   style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.7,
                     color: cs.onSurfaceVariant,
                   ),
                 ),
@@ -808,7 +1488,7 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
                 IconButton(
                   tooltip: 'Ocultar fuentes',
                   onPressed: _toggleEditorsCollapsed,
-                  icon: const Icon(Icons.expand_less_rounded, size: 20),
+                  icon: const Icon(Icons.expand_less_rounded, size: 19),
                   visualDensity: VisualDensity.compact,
                 ),
               ],
@@ -817,7 +1497,7 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
             child: narrow
                 ? Column(
                     children: [
@@ -829,7 +1509,7 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
                 : Row(
                     children: [
                       Expanded(child: panels[0]),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
                       Expanded(child: panels[1]),
                     ],
                   ),
@@ -845,26 +1525,77 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
     required bool isSource,
     required Color color,
   }) {
+    final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Column(
+    final borderCol = cs.outlineVariant.withValues(alpha: isDark ? 0.50 : 0.75);
+    final lineCount = isSource
+        ? _source.split('\n').length
+        : _target.split('\n').length;
+    return Container(
       key: ValueKey('${title.toLowerCase()}-editor-panel'),
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              width: 10,
-              height: 10,
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF0D1117) : cs.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderCol),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            height: 30,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA),
+              border: Border(bottom: BorderSide(color: borderCol)),
             ),
-            const SizedBox(width: 8),
-            Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(4),
+            child: Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '$lineCount L',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontFamily: 'Consolas',
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                  ),
+                ),
+                const Spacer(),
+                _actionIconBtn(
+                  tooltip: 'Pegar desde portapapeles en $title',
+                  icon: Icons.content_paste_rounded,
+                  size: 14,
+                  onTap: () => _pasteFromClipboard(isSource: isSource),
+                  cs: cs,
+                ),
+                _actionIconBtn(
+                  tooltip: 'Limpiar $title',
+                  icon: Icons.delete_outline_rounded,
+                  size: 14,
+                  onTap: () => _clearPanel(isSource: isSource),
+                  cs: cs,
+                ),
+              ],
+            ),
+          ),
+          Expanded(
             child: fm.MonacoEditor(
               initialText: initialText,
               options: fm.EditorOptions(
@@ -897,23 +1628,37 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
               onError: (e, _) => debugPrint('Monaco error ($title): $e'),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
   Widget _buildViewer() {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        Container(
+          height: 38,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF11161D) : const Color(0xFFF1F5F9),
+            border: Border(bottom: BorderSide(color: divColor)),
+          ),
           child: Row(
             children: [
-              const Text(
+              Icon(Icons.compare_rounded, size: 15, color: cs.primary),
+              const SizedBox(width: 7),
+              Text(
                 'Comparación',
-                style: TextStyle(fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                ),
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 14),
               SegmentedButton<bool>(
                 segments: const [
                   ButtonSegment(value: true, label: Text('Lado a lado')),
@@ -923,8 +1668,16 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
                 showSelectedIcon: false,
                 style: SegmentedButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  textStyle: const TextStyle(fontSize: 11),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 26),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  textStyle: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
                 ),
                 onSelectionChanged: (values) =>
                     setState(() => _sideBySide = values.first),
@@ -939,30 +1692,65 @@ class _PasteDiffPageState extends State<PasteDiffPage> {
                 showSelectedIcon: false,
                 style: SegmentedButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  textStyle: const TextStyle(fontSize: 11),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 26),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  textStyle: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
                 ),
                 onSelectionChanged: (values) =>
                     setState(() => _showAllLines = values.first),
               ),
               const Spacer(),
-              Text(
-                '${_source.split('\n').length} / ${_target.split('\n').length} líneas',
-                style: const TextStyle(fontSize: 11),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                      : cs.surface,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: divColor, width: 0.7),
+                ),
+                child: Text(
+                  '${_source.split('\n').length} / ${_target.split('\n').length} líneas',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontFamily: 'Consolas',
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
               ),
             ],
           ),
         ),
         Expanded(
-          child: NativeDiffViewer(
-            origText: _source,
-            modText: _target,
-            sideBySide: _sideBySide,
-            showAllLines: _showAllLines,
-            controller: _diffController,
-            searchQuery: '',
-            onApplyLineToTarget: _applyLineToTarget,
-            onApplyLineToSource: _applyLineToSource,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 180),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            child: KeyedSubtree(
+              key: ValueKey('diff-$_sideBySide-$_showAllLines'),
+              child: NativeDiffViewer(
+                origText: _source,
+                modText: _target,
+                sideBySide: _sideBySide,
+                showAllLines: _showAllLines,
+                controller: _diffController,
+                searchQuery: _searchQuery,
+                leftTitle: 'ORIGEN',
+                rightTitle: 'DESTINO',
+                leftAccentColor: _kSourceAccent,
+                rightAccentColor: _kTargetAccent,
+                onApplyLineToTarget: _applyLineToTarget,
+                onApplyLineToSource: _applyLineToSource,
+              ),
+            ),
           ),
         ),
       ],

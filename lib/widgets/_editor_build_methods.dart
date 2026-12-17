@@ -372,64 +372,71 @@ extension _EditorBuildMethods on _CodeEditorPanelState {
     final bgColor = isDark
         ? cs.surfaceContainerHighest
         : cs.surfaceContainerLow;
-    return Container(
-      height: 30,
-      color: bgColor,
-      child: Stack(
-        children: [
-          ListView.builder(
-            controller: _tabsScrollCtrl,
-            scrollDirection: Axis.horizontal,
-            itemCount: _openProcs.length,
-            itemBuilder: (_, i) {
-              final proc = _openProcs[i];
-              final active = proc.cdProcedimiento == _activeProcId;
-              return Tooltip(
-                message: proc.cdProcedimiento,
-                waitDuration: _kTooltipWait,
-                child: _DocTab(
-                  proc: proc,
-                  isActive: active,
-                  isModified: _modifiedProcs.contains(proc.cdProcedimiento),
-                  onTap: () => _switchToProc(proc),
-                  onClose: _openProcs.length > 1 ? () => _closeDoc(proc) : null,
-                ),
-              );
-            },
-          ),
-          if (_tabsCanScrollLeft)
-            Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              child: IgnorePointer(
-                child: Container(
-                  width: 24,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [bgColor, bgColor.withValues(alpha: 0)],
+    return GuidedShowcase(
+      showcaseKey: _tourDocTabsKey,
+      step: TourCatalog.editorDocTabs,
+      targetPadding: EdgeInsets.zero,
+      child: Container(
+        height: 30,
+        color: bgColor,
+        child: Stack(
+          children: [
+            ListView.builder(
+              controller: _tabsScrollCtrl,
+              scrollDirection: Axis.horizontal,
+              itemCount: _openProcs.length,
+              itemBuilder: (_, i) {
+                final proc = _openProcs[i];
+                final active = proc.cdProcedimiento == _activeProcId;
+                return Tooltip(
+                  message: proc.cdProcedimiento,
+                  waitDuration: _kTooltipWait,
+                  child: _DocTab(
+                    proc: proc,
+                    isActive: active,
+                    isModified: _modifiedProcs.contains(proc.cdProcedimiento),
+                    onTap: () => _switchToProc(proc),
+                    onClose: _openProcs.length > 1
+                        ? () => _closeDoc(proc)
+                        : null,
+                  ),
+                );
+              },
+            ),
+            if (_tabsCanScrollLeft)
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 24,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [bgColor, bgColor.withValues(alpha: 0)],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          if (_tabsCanScrollRight)
-            Positioned(
-              right: 0,
-              top: 0,
-              bottom: 0,
-              child: IgnorePointer(
-                child: Container(
-                  width: 24,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [bgColor.withValues(alpha: 0), bgColor],
+            if (_tabsCanScrollRight)
+              Positioned(
+                right: 0,
+                top: 0,
+                bottom: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 24,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [bgColor.withValues(alpha: 0), bgColor],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -562,61 +569,128 @@ extension _EditorBuildMethods on _CodeEditorPanelState {
                 height: 18,
                 child: VerticalDivider(color: cs.outlineVariant, width: 12),
               ),
-              _buildThemeToggleBtn(cs),
-              _buildOptionsGear(cs),
-              _buildVarsButton(cs),
-              _ToggleBtn(
-                icon: Icons.account_tree_outlined,
-                tooltip: 'Outline — estructura del procedimiento',
-                active: _showOutline,
-                onPressed: _toggleOutline,
+              GuidedShowcase(
+                showcaseKey: _tourThemeBtnKey,
+                step: TourCatalog.editorBtnTheme,
+                child: _buildThemeToggleBtn(cs),
               ),
-              _ToolBtn(
-                icon: Icons.code_rounded,
-                tooltip: 'Snippets de usuario',
-                onPressed: _openSnippetsManager,
+              GuidedShowcase(
+                showcaseKey: _tourOptionsBtnKey,
+                step: TourCatalog.editorBtnOptions,
+                child: _buildOptionsGear(cs),
               ),
-              _ToolBtn(
-                icon: Icons.auto_awesome_motion_rounded,
-                tooltip: 'Plantillas de código predefinidas',
-                onPressed: _openPlantillasManager,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  GuidedShowcase(
+                    showcaseKey: _tourVarsBtnKey,
+                    step: TourCatalog.editorBtnVariables,
+                    child: _buildVarsButton(cs),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourOutlineBtnKey,
+                    step: TourCatalog.editorBtnOutline,
+                    child: _ToggleBtn(
+                      icon: Icons.account_tree_outlined,
+                      tooltip: 'Outline — estructura del procedimiento',
+                      active: _showOutline,
+                      onPressed: _toggleOutline,
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourSnippetsBtnKey,
+                    step: TourCatalog.editorBtnSnippets,
+                    child: _ToolBtn(
+                      icon: Icons.code_rounded,
+                      tooltip: 'Snippets de usuario',
+                      onPressed: _openSnippetsManager,
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourPlantillasBtnKey,
+                    step: TourCatalog.editorBtnPlantillas,
+                    child: _ToolBtn(
+                      icon: Icons.auto_awesome_motion_rounded,
+                      tooltip: 'Plantillas de código predefinidas',
+                      onPressed: _openPlantillasManager,
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourInfoDatoBtnKey,
+                    step: TourCatalog.editorBtnInfoDato,
+                    child: _ToolBtn(
+                      icon: Icons.data_object_rounded,
+                      tooltip: 'Consultar dato — InfoDato (Alt+D)',
+                      onPressed: () => unawaited(_openInfoDatoWindow()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourInfoEventoBtnKey,
+                    step: TourCatalog.editorBtnInfoEvento,
+                    child: _ToolBtn(
+                      icon: Icons.bolt_rounded,
+                      tooltip: 'Consultar evento — InfoEvento (Alt+E)',
+                      onPressed: () => unawaited(_openInfoEventoWindow()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourAutorizacionesBtnKey,
+                    step: TourCatalog.editorBtnAutorizaciones,
+                    child: _ToolBtn(
+                      icon: Icons.verified_user_outlined,
+                      tooltip: 'Consultar autorizaciones de proceso (Alt+A)',
+                      onPressed: () => unawaited(_openAutorizacionesWindow()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourUsagesBtnKey,
+                    step: TourCatalog.editorBtnUsages,
+                    child: _ToolBtn(
+                      icon: Icons.travel_explore_rounded,
+                      tooltip: 'Usos del procedimiento — tabla y campo (Alt+U)',
+                      onPressed: () => unawaited(_showUsosProcedimiento()),
+                    ),
+                  ),
+                  _ToolBtn(
+                    icon: Icons.info_outline_rounded,
+                    tooltip: 'Detalles técnicos de la regla',
+                    onPressed: () => unawaited(_showTechnicalDetails()),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourExecDynBtnKey,
+                    step: TourCatalog.editorBtnExecute,
+                    child: _ToolBtn(
+                      icon: Icons.play_circle_outline_rounded,
+                      tooltip: 'Ejecutar procedimiento dinámico (Alt+R)',
+                      onPressed: () => unawaited(_ejecutarProcedimiento()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourExecPlsqlBtnKey,
+                    step: TourCatalog.editorBtnExecPlsql,
+                    child: _ToolBtn(
+                      icon: Icons.play_arrow_rounded,
+                      tooltip: 'Ejecutar objeto PL/SQL (Ctrl+Shift+E)',
+                      onPressed: () => unawaited(_ejecutarLlamadaPlsql()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourOpenLocalBtnKey,
+                    step: TourCatalog.editorBtnOpenLocal,
+                    child: _ToolBtn(
+                      icon: Icons.folder_open_rounded,
+                      tooltip: 'Abrir archivo (.sql / .txt / .yaml)',
+                      onPressed: () => unawaited(_openLocalFile()),
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourSplitBtnKey,
+                    step: TourCatalog.editorBtnSplit,
+                    child: _buildSplitMenu(cs, isDark),
+                  ),
+                ],
               ),
-              _ToolBtn(
-                icon: Icons.data_object_rounded,
-                tooltip: 'Consultar dato — InfoDato (Alt+D)',
-                onPressed: () => unawaited(_openInfoDatoWindow()),
-              ),
-              _ToolBtn(
-                icon: Icons.bolt_rounded,
-                tooltip: 'Consultar evento — InfoEvento (Alt+E)',
-                onPressed: () => unawaited(_openInfoEventoWindow()),
-              ),
-              _ToolBtn(
-                icon: Icons.verified_user_outlined,
-                tooltip: 'Consultar autorizaciones de proceso (Alt+A)',
-                onPressed: () => unawaited(_openAutorizacionesWindow()),
-              ),
-              _ToolBtn(
-                icon: Icons.travel_explore_rounded,
-                tooltip: 'Usos del procedimiento — tabla y campo (Alt+U)',
-                onPressed: () => unawaited(_showUsosProcedimiento()),
-              ),
-              _ToolBtn(
-                icon: Icons.play_circle_outline_rounded,
-                tooltip: 'Ejecutar procedimiento dinámico (Alt+R)',
-                onPressed: () => unawaited(_ejecutarProcedimiento()),
-              ),
-              _ToolBtn(
-                icon: Icons.play_arrow_rounded,
-                tooltip: 'Ejecutar objeto PL/SQL (Ctrl+Shift+E)',
-                onPressed: () => unawaited(_ejecutarLlamadaPlsql()),
-              ),
-              _ToolBtn(
-                icon: Icons.folder_open_rounded,
-                tooltip: 'Abrir archivo (.sql / .txt / .yaml)',
-                onPressed: () => unawaited(_openLocalFile()),
-              ),
-              _buildSplitMenu(cs, isDark),
             ],
           );
 
@@ -631,32 +705,70 @@ extension _EditorBuildMethods on _CodeEditorPanelState {
                 height: 18,
                 child: VerticalDivider(color: cs.outlineVariant, width: 12),
               ),
-              _buildCompileBtn(cs),
-              const SizedBox(width: 4),
-              SizedBox(
-                height: 18,
-                child: VerticalDivider(color: cs.outlineVariant, width: 12),
-              ),
-              const SizedBox(width: 4),
-              _buildSaveBtn(cs),
-              _ToolBtn(
-                icon: Icons.save_as_outlined,
-                tooltip: 'Guardar como archivo local… (Ctrl+Shift+S)',
-                onPressed: () => unawaited(_saveAsLocalFile()),
-              ),
-              _ToolBtn(
-                icon: Icons.compare_arrows,
-                tooltip: 'Ver diff vs. versión guardada (sin guardar)',
-                onPressed: _openDiff,
-              ),
-              _ToolBtn(
-                icon: Icons.format_align_left,
-                tooltip: 'Formatear documento (Shift+Alt+F)',
-                onPressed: () => unawaited(
-                  _withCtrl(
-                    (ctrl) => ctrl.executeAction(MonacoAction.formatDocument),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  GuidedShowcase(
+                    showcaseKey: _tourCompileBtnKey,
+                    step: TourCatalog.editorBtnCompile,
+                    child: _buildCompileBtn(cs),
                   ),
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    height: 18,
+                    child: VerticalDivider(color: cs.outlineVariant, width: 12),
+                  ),
+                  const SizedBox(width: 4),
+                  GuidedShowcase(
+                    showcaseKey: _tourSaveBtnKey,
+                    step: TourCatalog.editorBtnSave,
+                    child: _buildSaveBtn(cs),
+                  ),
+                ],
+              ),
+              GuidedShowcase(
+                showcaseKey: _tourSaveLocalBtnKey,
+                step: TourCatalog.editorBtnSaveLocal,
+                child: _ToolBtn(
+                  icon: Icons.save_as_outlined,
+                  tooltip: 'Guardar como archivo local… (Ctrl+Shift+S)',
+                  onPressed: () => unawaited(_saveAsLocalFile()),
                 ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  GuidedShowcase(
+                    showcaseKey: _tourDiffBtnKey,
+                    step: TourCatalog.editorBtnCompare,
+                    child: _ToolBtn(
+                      icon: Icons.compare_arrows,
+                      tooltip: 'Ver diff vs. versión guardada (sin guardar)',
+                      onPressed: _openDiff,
+                    ),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourFormatBtnKey,
+                    step: TourCatalog.editorBtnFormat,
+                    child: _ToolBtn(
+                      icon: Icons.format_align_left,
+                      tooltip: 'Formatear documento (Shift+Alt+F)',
+                      onPressed: () => unawaited(
+                        _withCtrl(
+                          (ctrl) =>
+                              ctrl.executeAction(MonacoAction.formatDocument),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              TourHelpButton(
+                onPressed: () => _startEditorTour(isAuto: false),
+                tooltip: 'Ver guía del editor de procedimientos',
+                size: 28,
               ),
             ],
           );

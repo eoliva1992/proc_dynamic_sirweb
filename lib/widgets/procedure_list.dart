@@ -8,6 +8,7 @@ import 'source_float_window.dart';
 
 class ProcedureList extends StatefulWidget {
   final SearchTabState tabState;
+  final String? ambiente;
   final ValueChanged<Procedimiento>? onSelect;
   final ValueChanged<Procedimiento>? onOpenInNewTab;
   final VoidCallback? onClearFilters;
@@ -22,6 +23,7 @@ class ProcedureList extends StatefulWidget {
   const ProcedureList({
     super.key,
     required this.tabState,
+    this.ambiente,
     this.onSelect,
     this.onOpenInNewTab,
     this.onClearFilters,
@@ -408,8 +410,28 @@ class _ProcedureListState extends State<ProcedureList>
 
         if (state.showFavoritesOnly && displayList.isEmpty) {
           if (state.cargandoFavoritos) {
-            return const Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Cargando favoritos...',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
             );
           }
           return Center(
@@ -491,6 +513,7 @@ class _ProcedureListState extends State<ProcedureList>
                   final proc = displayList[index];
                   final card = ProcedureCard(
                     procedimiento: proc,
+                    ambiente: widget.ambiente,
                     searchQuery: state.searchText,
                     onTap: () {
                       state.addToHistory(proc.cdProcedimiento);

@@ -26,6 +26,9 @@ enum YamlColumnFieldType {
   /// Lista separada por comas en 'columns: col1, col2'
   columnsList,
 
+  /// Lista separada por comas en 'pk_columns: col1, col2'
+  pkColumnsList,
+
   /// Lista en 'ignore_pk: col1, col2'
   ignorePkList,
 
@@ -43,6 +46,9 @@ enum YamlColumnFieldType {
 
   /// Clave de columna bajo 'set_columns:'
   setColumnsKey,
+
+  /// Lista de columnas en el valor de una entrada bajo 'columns_by_scope:'
+  columnsByScopeValue,
 
   /// 'order_by: col1 ASC, col2 DESC'
   orderBy,
@@ -136,10 +142,14 @@ class ReverseSqlYamlContextExtractor {
   ) {
     final trimmedLine = textBeforeCursor.trimLeft();
 
-    // Valores en línea: 'columns:', 'ignore_pk:', 'order_by:'
+    // Valores en línea: 'columns:', 'pk_columns:', 'ignore_pk:', 'order_by:'
     if (trimmedLine.startsWith('columns:') ||
         RegExp(r'^\s*columns:\s*').hasMatch(textBeforeCursor)) {
       return YamlColumnFieldType.columnsList;
+    }
+    if (trimmedLine.startsWith('pk_columns:') ||
+        RegExp(r'^\s*pk_columns:\s*').hasMatch(textBeforeCursor)) {
+      return YamlColumnFieldType.pkColumnsList;
     }
     if (trimmedLine.startsWith('ignore_pk:') ||
         RegExp(r'^\s*ignore_pk:\s*').hasMatch(textBeforeCursor)) {
@@ -151,22 +161,21 @@ class ReverseSqlYamlContextExtractor {
     }
 
     // Si la línea actual es clave o está indentada bajo una sección
-    // Rastrear hacia arriba la sección contenedora inmediata basándose en la indentación
+    // Rastrear hacia arriba la sección contenedora inmediata basándose en la indentación.
+    // Primero comprobar si existe un padre con menor indentación (por ejemplo `columns_by_scope:`
+    // conteniendo una entrada llamada `filters: "col_a"`).
     final currentIndent = _getIndent(lines[currentLineIdx]);
     String? currentSection;
-    for (int i = currentLineIdx; i >= 0; i--) {
+    for (int i = currentLineIdx - 1; i >= 0; i--) {
       final line = lines[i];
       if (_tableBlockRegex.hasMatch(line)) {
         break;
       }
 
       final trimmed = line.trim();
+      if (trimmed.isEmpty) continue;
       final lineIndent = _getIndent(line);
-      // Solo consideramos secciones contenedoras de nivel superior a la línea actual si estamos en una línea indentada,
-      // o la línea misma si estamos en ella
-      if (i < currentLineIdx &&
-          lineIndent >= currentIndent &&
-          trimmed.isNotEmpty) {
+      if (lineIndent >= currentIndent) {
         continue;
       }
 
@@ -186,8 +195,11 @@ class ReverseSqlYamlContextExtractor {
           trimmed.startsWith('set_columns:')) {
         currentSection = 'set_columns';
         break;
-      } else if (i < currentLineIdx &&
-          _topSectionRegex.hasMatch(trimmed) &&
+      } else if (trimmed == 'columns_by_scope:' ||
+          trimmed.startsWith('columns_by_scope:')) {
+        currentSection = 'columns_by_scope';
+        break;
+      } else if (_topSectionRegex.hasMatch(trimmed) &&
           !trimmed.startsWith('-')) {
         // Otra sección como sql:, limit:, pk_add:, columns:, etc.
         break;
@@ -196,8 +208,9 @@ class ReverseSqlYamlContextExtractor {
 
     if (currentSection != null) {
       // Verificar si en la línea actual estamos escribiendo el nombre de la columna (clave antes de ':')
-      // o un valor tras ':'
-      final hasColon = textBeforeCursor.contains(':');
+      // o un valor tras ':' (ignorando ':' dentro de comillas como `"in:cd_ramo=1": col_a`)
+      final sepIdx = _findUnquotedColon(textBeforeCursor);
+      final hasColon = sepIdx != -1;
       final isNewKey = !hasColon || textBeforeCursor.trim().endsWith(':');
 
       switch (currentSection) {
@@ -213,10 +226,30 @@ class ReverseSqlYamlContextExtractor {
           return isNewKey
               ? YamlColumnFieldType.setColumnsKey
               : YamlColumnFieldType.none;
+        case 'columns_by_scope':
+          return hasColon
+              ? YamlColumnFieldType.columnsByScopeValue
+              : YamlColumnFieldType.none;
       }
     }
 
     return YamlColumnFieldType.none;
+  }
+
+  static int _findUnquotedColon(String text) {
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = 0; i < text.length; i++) {
+      final ch = text[i];
+      if (ch == "'" && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == '"' && !inSingle) {
+        inDouble = !inDouble;
+      } else if (ch == ':' && !inSingle && !inDouble) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   static int _getIndent(String line) {
@@ -237,12 +270,13 @@ class ReverseSqlYamlContextExtractor {
     // Si estamos en una lista separada por comas (columns: a, b, c)
     if (textBeforeCursor.contains(',')) {
       final lastToken = textBeforeCursor.split(',').last;
-      return lastToken.trim();
+      return lastToken.trim().replaceAll('"', '').replaceAll("'", '');
     }
-    // Si estamos tras ':'
-    if (textBeforeCursor.contains(':')) {
-      final afterColon = textBeforeCursor.split(':').last;
-      return afterColon.trim();
+    // Si estamos tras ':' no entrecomillado
+    final sepIdx = _findUnquotedColon(textBeforeCursor);
+    if (sepIdx != -1) {
+      final afterColon = textBeforeCursor.substring(sepIdx + 1);
+      return afterColon.trim().replaceAll('"', '').replaceAll("'", '');
     }
     // Palabra al final
     final match = RegExp(r'([A-Za-z0-9_]+)$').firstMatch(textBeforeCursor);

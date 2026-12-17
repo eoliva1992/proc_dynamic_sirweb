@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -19,6 +20,7 @@ import 'package:proc_dynamic_sirweb/services/deploy_ticket_exporter_service.dart
 import 'package:proc_dynamic_sirweb/services/deploy_ticket_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_pases_views.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_card_menu.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_editor_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_order_tab.dart';
@@ -27,6 +29,7 @@ import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/git_auth_recovery_dial
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/push_hotfix_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/reverse_sql_config_dialog.dart';
 import 'package:proc_dynamic_sirweb/services/git_repository_config_service.dart';
+import 'package:proc_dynamic_sirweb/services/git_service.dart';
 
 void main() {
   setUp(() {
@@ -377,9 +380,17 @@ dbconfig:
       await tester.pumpAndSettle();
 
       // Inicialmente todos los 3 artefactos están seleccionados
+      final artifactCheckboxes = find.byWidgetPredicate(
+        (w) =>
+            w is Checkbox &&
+            w.key is ValueKey<String> &&
+            (w.key as ValueKey<String>).value.startsWith(
+              'push_artifact_checkbox_',
+            ),
+      );
       expect(find.text('Archivos / Scripts a subir (3/3):'), findsOneWidget);
-      expect(find.byType(Checkbox), findsNWidgets(3));
-      for (final cb in tester.widgetList<Checkbox>(find.byType(Checkbox))) {
+      expect(artifactCheckboxes, findsNWidgets(3));
+      for (final cb in tester.widgetList<Checkbox>(artifactCheckboxes)) {
         expect(cb.value, isTrue);
       }
 
@@ -388,7 +399,7 @@ dbconfig:
       await tester.pump();
 
       expect(find.text('Archivos / Scripts a subir (0/3):'), findsOneWidget);
-      for (final cb in tester.widgetList<Checkbox>(find.byType(Checkbox))) {
+      for (final cb in tester.widgetList<Checkbox>(artifactCheckboxes)) {
         expect(cb.value, isFalse);
       }
 
@@ -419,7 +430,7 @@ dbconfig:
       await tester.pump();
 
       expect(find.text('Archivos / Scripts a subir (3/3):'), findsOneWidget);
-      for (final cb in tester.widgetList<Checkbox>(find.byType(Checkbox))) {
+      for (final cb in tester.widgetList<Checkbox>(artifactCheckboxes)) {
         expect(cb.value, isTrue);
       }
     },
@@ -1282,11 +1293,13 @@ dbconfig:
         contains('https://dev.azure.com/org/proj/_git/global-repo'),
       );
 
-      // 2) Botón en la fila del ticket abre la raíz del repositorio específico del ticket (sin rama)
+      // 2) Menú contextual en la fila del ticket abre la raíz del repositorio específico del ticket (sin rama)
       launchedUrls.clear();
-      final rowRepoBtn = find.byTooltip('Ir al repositorio Git');
-      expect(rowRepoBtn, findsOneWidget);
-      await tester.tap(rowRepoBtn);
+      await tester.tap(find.byTooltip('Más acciones'));
+      await tester.pumpAndSettle();
+      final rowRepoItem = find.text('Ir al repositorio Git');
+      expect(rowRepoItem, findsOneWidget);
+      await tester.tap(rowRepoItem);
       await tester.pumpAndSettle();
       expect(
         launchedUrls,
@@ -1328,22 +1341,12 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      // Cambiar a vista Tarjetas (Cuadrícula) y probar botón y menú contextual
+      // Cambiar a vista Tarjetas (Cuadrícula) y probar menú contextual
       await tester.tap(find.byTooltip('Vista Tarjetas'));
       await tester.pumpAndSettle();
 
       launchedUrls.clear();
-      final gridRepoBtn = find.byTooltip('Ir al repositorio Git');
-      expect(gridRepoBtn, findsOneWidget);
-      await tester.tap(gridRepoBtn);
-      await tester.pumpAndSettle();
-      expect(
-        launchedUrls,
-        equals(['https://dev.azure.com/org/proj/_git/ticket-repo']),
-      );
-
-      launchedUrls.clear();
-      await tester.tap(find.byTooltip('Acciones de Git y Pase'));
+      await tester.tap(find.byTooltip('Más acciones'));
       await tester.pumpAndSettle();
       final menuRepoItem = find.text('Ir al repositorio Git');
       expect(menuRepoItem, findsOneWidget);
@@ -1947,6 +1950,238 @@ dbconfig:
   );
 
   testWidgets(
+    'DeployTicketsBrowserDialog cambia de proyecto DevOps, precarga solo tipos/estados del proyecto y persiste devOpsProject',
+    (tester) async {
+      tester.view.physicalSize = const Size(1800, 1000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-token',
+      );
+
+      final capturedTypesProjects = <String>[];
+      final capturedPasesProjects = <String?>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+                'items': const [],
+              },
+            }),
+            200,
+          );
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/auth-status') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'scheme': 'pat',
+                  'source': 'header',
+                  'displayName': 'Elvis Oliva',
+                  'email': 'eoliva@humano.com.do',
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/projects') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'id': '1', 'name': 'SirWeb'},
+                  {'id': '2', 'name': 'App_Intermediarios'},
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitem-types') {
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            capturedTypesProjects.add(project);
+            if (project == 'App_Intermediarios') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': [
+                    {
+                      'name': 'User Story',
+                      'project': 'App_Intermediarios',
+                      'states': [
+                        {'name': 'New', 'color': 'b2b2b2'},
+                        {'name': 'Active', 'color': '007acc'},
+                      ],
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'states': [
+                      {'name': 'Nuevo', 'color': 'b2b2b2'},
+                      {'name': 'Prueba', 'color': 'f2cb1d'},
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/pases-registrados') {
+            capturedPasesProjects.add(
+              req.url.queryParameters['projects'] ??
+                  req.url.queryParameters['project'],
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 0,
+                  'totalSinWorkItemId': 0,
+                  'items': const [],
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      // Cambiar a solo proyecto App_Intermediarios
+      final projectSelector = find.byKey(
+        const ValueKey('devops_project_selector'),
+      );
+      await tester.ensureVisible(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedTypesProjects, contains('App_Intermediarios'));
+
+      // Verificar selector de Estados: solo los de App_Intermediarios, sin los de SirWeb
+      final statesSelector = find.byKey(
+        const ValueKey('devops_states_selector'),
+      );
+      await tester.ensureVisible(statesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(statesSelector);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_state_option_new')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_active')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_nuevo')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_state_option_prueba')),
+        findsNothing,
+      );
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Verificar selector de Tipos: solo User Story, sin Product Backlog Item
+      final typesSelector = find.byKey(
+        const ValueKey('devops_work_item_types_selector'),
+      );
+      await tester.ensureVisible(typesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(typesSelector);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_type_option_user story')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_type_option_product backlog item')),
+        findsNothing,
+      );
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Verificar persistencia en SharedPreferences bajo 'devOpsProject'
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('deploy_tickets_browser_filters_v1');
+      expect(savedRaw, isNotNull);
+      final savedMap = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      expect(savedMap['devOpsProject'], 'App_Intermediarios');
+
+      // Reabrir diálogo y verificar que restaura App_Intermediarios
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      await tester.pumpAndSettle();
+      capturedTypesProjects.clear();
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(capturedTypesProjects, contains('App_Intermediarios'));
+      expect(capturedPasesProjects, contains('App_Intermediarios'));
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
     'DeployTicketsBrowserDialog preselecciona últimos 3 meses, permite cambiar a 30 días o Todo y envía fechaDesde/fechaHasta',
     (tester) async {
       tester.view.physicalSize = const Size(1440, 900);
@@ -2032,6 +2267,7 @@ dbconfig:
 
       final now = DateTime.now();
       final today = DateTime(now.year, now.month, now.day);
+      final tomorrow = DateTime(today.year, today.month, today.day + 1);
       final threeMonthsAgo = DateTime(today.year, today.month - 3, today.day);
       final thirtyDaysAgo = today.subtract(const Duration(days: 30));
 
@@ -2043,10 +2279,19 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      // 1) Sin preferencias previas, se preseleccionan últimos 3 meses
+      // 1) Sin preferencias previas, se preseleccionan últimos 3 meses.
+      // La UI muestra `today`, pero al API se envía `today + 1 día` para incluir
+      // el día seleccionado completo.
       expect(capturedLocalRequests, isNotEmpty);
       expect(capturedLocalRequests.first['fechaDesde'], fmt(threeMonthsAgo));
-      expect(capturedLocalRequests.first['fechaHasta'], fmt(today));
+      expect(capturedLocalRequests.first['fechaHasta'], fmt(tomorrow));
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('deploy_tickets_fecha_hasta_btn')),
+          matching: find.text(fmt(today)),
+        ),
+        findsOneWidget,
+      );
 
       // 2) Cambiar a preset "30 días" actualiza rango y reinicia pagina=1
       await tester.tap(
@@ -2055,10 +2300,10 @@ dbconfig:
       await tester.pumpAndSettle();
 
       expect(capturedLocalRequests.last['fechaDesde'], fmt(thirtyDaysAgo));
-      expect(capturedLocalRequests.last['fechaHasta'], fmt(today));
+      expect(capturedLocalRequests.last['fechaHasta'], fmt(tomorrow));
       expect(capturedLocalRequests.last['pagina'], '1');
 
-      // 3) Combinar con filtro DevOps envía fechaDesde/fechaHasta en pases-registrados
+      // 3) Combinar con filtro DevOps envía fechaDesde/fechaHasta (+1 día) en pases-registrados
       await tester.tap(
         find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
       );
@@ -2076,7 +2321,7 @@ dbconfig:
       expect(capturedPasesRequests, isNotEmpty);
       expect(capturedPasesRequests.last['estados'], 'Prueba');
       expect(capturedPasesRequests.last['fechaDesde'], fmt(thirtyDaysAgo));
-      expect(capturedPasesRequests.last['fechaHasta'], fmt(today));
+      expect(capturedPasesRequests.last['fechaHasta'], fmt(tomorrow));
       expect(capturedPasesRequests.last['pagina'], '1');
 
       // 4) Pulsar "Todo" omite fechaDesde y fechaHasta y reinicia pagina=1
@@ -2090,6 +2335,103 @@ dbconfig:
       expect(capturedPasesRequests.last['pagina'], '1');
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog envía fechaHasta + 1 día en rango personalizado de un solo día (incluyendo cambio de año) sin alterar UI ni persistencia',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        DeployTicketService.setHttpClientForTesting(null);
+        ConnectionStatusService.instance.stopHeartbeatForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({
+        'deploy_tickets_browser_filters_v1': jsonEncode({
+          'usuarioCrea': '',
+          'fechaDesde': '2026-12-31',
+          'fechaHasta': '2026-12-31',
+          'datePreset': 'custom',
+        }),
+      });
+
+      final capturedLocalRequests = <Map<String, String>>[];
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.url.path.contains('/tools/ticket-despliegue')) {
+            capturedLocalRequests.add(
+              Map<String, String>.from(request.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': const [],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedLocalRequests, isNotEmpty);
+      expect(capturedLocalRequests.first['fechaDesde'], '2026-12-31');
+      expect(capturedLocalRequests.first['fechaHasta'], '2027-01-01');
+
+      // La UI mantiene la fecha elegida por el usuario (2026-12-31), no el día siguiente
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('deploy_tickets_fecha_desde_btn')),
+          matching: find.text('2026-12-31'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('deploy_tickets_fecha_hasta_btn')),
+          matching: find.text('2026-12-31'),
+        ),
+        findsOneWidget,
+      );
+
+      // Refrescar no debe desplazar el valor guardado en SharedPreferences
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_refresh_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedLocalRequests.last['fechaDesde'], '2026-12-31');
+      expect(capturedLocalRequests.last['fechaHasta'], '2027-01-01');
+
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('deploy_tickets_browser_filters_v1');
+      expect(savedRaw, isNotNull);
+      final savedJson = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      final byProject =
+          savedJson['filtersByProject'] as Map<String, dynamic>? ?? {};
+      final sirwebFilters =
+          byProject['sirweb'] as Map<String, dynamic>? ?? savedJson;
+      expect(sirwebFilters['fechaDesde'], '2026-12-31');
+      expect(sirwebFilters['fechaHasta'], '2026-12-31');
     },
   );
 
@@ -2511,10 +2853,22 @@ dbconfig:
       );
       await tester.pumpAndSettle();
 
-      // 1) En la fila de la consulta aparecen Estado, Certificación y Comentarios
+      // 1) En la barra de acciones de la fila aparecen las acciones principales (sin Abrir enlace porque este mock no tiene URL)
       expect(find.byTooltip('Cambiar estado Work Item #45010'), findsOneWidget);
       expect(find.byTooltip('Certificación Work Item #45010'), findsOneWidget);
-      expect(find.byTooltip('Comentarios Work Item #45010'), findsOneWidget);
+      expect(find.byTooltip('Crear / Enlazar Hotfix en Git'), findsOneWidget);
+      expect(find.byTooltip('Abrir directorio raíz destino'), findsOneWidget);
+      expect(find.byTooltip('Editar ticket'), findsOneWidget);
+      // Comentarios ya no satura la fila: está en el menú "Más acciones"
+      expect(find.byTooltip('Comentarios Work Item #45010'), findsNothing);
+      await tester.tap(find.byTooltip('Más acciones'));
+      await tester.pumpAndSettle();
+      expect(find.text('Comentarios Work Item'), findsOneWidget);
+      expect(find.text('Sincronizar con Azure DevOps'), findsOneWidget);
+      expect(find.text('Eliminar ticket'), findsOneWidget);
+      // Cerrar menú antes de abrir el inspector
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
 
       // 2) Al abrir el modal lateral (Inspector), la barra superior muestra los 3 accesos rápidos
       await tester.tap(
@@ -2558,8 +2912,9 @@ dbconfig:
       });
 
       final today = DateTime.now();
-      final todayIso =
-          '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+      final tomorrow = DateTime(today.year, today.month, today.day + 1);
+      final tomorrowIso =
+          '${tomorrow.year.toString().padLeft(4, '0')}-${tomorrow.month.toString().padLeft(2, '0')}-${tomorrow.day.toString().padLeft(2, '0')}';
 
       // Simular un preset relativo guardado de hace 10 días (fechaHasta vieja)
       SharedPreferences.setMockInitialValues({
@@ -2622,8 +2977,9 @@ dbconfig:
       await tester.pumpAndSettle();
 
       // Al restaurar preset '3m' viejo, fechaHasta debe haberse actualizado a hoy
+      // (enviando hoy + 1 día al API para incluir el día de hoy completo)
       expect(capturedUris.length, 1);
-      expect(capturedUris.first.queryParameters['fechaHasta'], todayIso);
+      expect(capturedUris.first.queryParameters['fechaHasta'], tomorrowIso);
       expect(find.text('88001'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('deploy_tickets_last_updated_label')),
@@ -2699,7 +3055,7 @@ dbconfig:
       expect(find.text('88001'), findsOneWidget);
       expect(capturedUris.length, 2);
       expect(capturedUris.last.queryParameters['pagina'], '1');
-      expect(capturedUris.last.queryParameters['fechaHasta'], todayIso);
+      expect(capturedUris.last.queryParameters['fechaHasta'], tomorrowIso);
     },
   );
 
@@ -3649,6 +4005,2031 @@ dbconfig:
       );
       await tester.pumpAndSettle();
       expect(detailCalls, 3);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog persiste todos los filtros independientemente por proyecto DevOps y migra payloads legados',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+
+      // Simular payload legado (sin byProject) guardado previamente para SirWeb
+      SharedPreferences.setMockInitialValues({
+        'deploy_tickets_browser_filters_v1': jsonEncode({
+          'search': 'SOL-SIRWEB',
+          'autoriza': 'JEFE_SIRWEB',
+          'tipoSolicitud': 'Freshserver',
+          'devOpsProject': 'SirWeb',
+          'usuarioCrea': 'EOLIVA',
+          'selectedDb': 'DESA',
+          'selectedDbd': 'PROD',
+          'devOpsEstados': 'Prueba',
+          'devOpsWorkItemTypes': 'Product Backlog Item',
+          'datePreset': 'all',
+        }),
+      });
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-token',
+      );
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      final capturedPasesQueries = <Map<String, String>>[];
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+                'items': const [],
+              },
+            }),
+            200,
+          );
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/auth-status') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'scheme': 'pat',
+                  'source': 'header',
+                  'displayName': 'Edison Oliva',
+                  'email': 'eoliva@empresa.com',
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/projects') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'id': '1', 'name': 'SirWeb'},
+                  {'id': '2', 'name': 'App_Intermediarios'},
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitem-types') {
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            if (project == 'App_Intermediarios') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': [
+                    {
+                      'name': 'User Story',
+                      'project': 'App_Intermediarios',
+                      'states': [
+                        {'name': 'New', 'color': 'b2b2b2'},
+                        {'name': 'Active', 'color': '007acc'},
+                      ],
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'states': [
+                      {'name': 'Nuevo', 'color': 'b2b2b2'},
+                      {'name': 'Prueba', 'color': 'f2cb1d'},
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/pases-registrados') {
+            capturedPasesQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 0,
+                  'totalSinWorkItemId': 0,
+                  'items': const [],
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Verifica que restauró el payload legado para SirWeb
+      expect(find.text('SOL-SIRWEB'), findsOneWidget);
+
+      // Abrir panel de filtros avanzados y cambiar a App_Intermediarios
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      final projectSelector = find.byKey(
+        const ValueKey('devops_project_selector'),
+      );
+      await tester.ensureVisible(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(projectSelector);
+      await tester.pumpAndSettle();
+      // Multi-select: marcar App_Intermediarios y pulsar "Solo" para quedar solo en App_Intermediarios
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+
+      // Al ser primera vez en App_Intermediarios, el buscador se limpia (defaults limpios)
+      expect(find.text('SOL-SIRWEB'), findsNothing);
+
+      // Seleccionar estado 'Active' y tipo 'User Story' en App_Intermediarios
+      final statesSelector = find.byKey(
+        const ValueKey('devops_states_selector'),
+      );
+      await tester.ensureVisible(statesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(statesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_state_option_active')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      final typesSelector = find.byKey(
+        const ValueKey('devops_work_item_types_selector'),
+      );
+      await tester.ensureVisible(typesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(typesSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_type_option_user story')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Regresar a solo SirWeb y verificar que se restauran sus filtros previos
+      await tester.ensureVisible(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_sirweb')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_sirweb')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('SOL-SIRWEB'), findsOneWidget);
+      expect(capturedPasesQueries.last['projects'], 'SirWeb');
+      expect(capturedPasesQueries.last['estados'], 'Prueba');
+      expect(
+        capturedPasesQueries.last['workItemTypes'],
+        'Product Backlog Item',
+      );
+
+      // Volver a solo App_Intermediarios y verificar que también conservó sus filtros
+      await tester.ensureVisible(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(projectSelector);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('SOL-SIRWEB'), findsNothing);
+      expect(capturedPasesQueries.last['projects'], 'App_Intermediarios');
+      expect(capturedPasesQueries.last['estados'], 'Active');
+      expect(capturedPasesQueries.last['workItemTypes'], 'User Story');
+
+      // Verificar estructura persistida en SharedPreferences
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('deploy_tickets_browser_filters_v1');
+      expect(savedRaw, isNotNull);
+      final savedMap = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      expect(savedMap['devOpsProject'], 'App_Intermediarios');
+      expect(savedMap['devOpsProjects'], ['App_Intermediarios']);
+      final byProject = savedMap['byProject'] as Map<String, dynamic>;
+      expect(
+        (byProject['sirweb'] as Map<String, dynamic>)['search'],
+        'SOL-SIRWEB',
+      );
+      expect(
+        (byProject['sirweb'] as Map<String, dynamic>)['devOpsEstados'],
+        'Prueba',
+      );
+      expect(
+        (byProject['app_intermediarios']
+            as Map<String, dynamic>)['devOpsEstados'],
+        'Active',
+      );
+      expect(
+        (byProject['app_intermediarios']
+            as Map<String, dynamic>)['devOpsWorkItemTypes'],
+        'User Story',
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView persiste filtros por proyecto y deja estados/tipos vacíos en proyecto nuevo',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      final capturedQueries = <Map<String, String>>[];
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/projects') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'id': '1', 'name': 'SirWeb'},
+                  {'id': '2', 'name': 'App_Intermediarios'},
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitem-types') {
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            if (project == 'App_Intermediarios') {
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': [
+                    {
+                      'name': 'User Story',
+                      'project': 'App_Intermediarios',
+                      'states': [
+                        {'name': 'New', 'color': 'b2b2b2'},
+                        {'name': 'Active', 'color': '007acc'},
+                      ],
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'states': [
+                      {'name': 'Nuevo', 'color': 'b2b2b2'},
+                      {'name': 'Desarrollo', 'color': '007acc'},
+                      {'name': 'Prueba', 'color': 'f2cb1d'},
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({'success': true, 'data': const []}),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(body: AzureDevOpsCandidatesView()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // SirWeb inicia con estados por defecto y assignedTo del usuario actual
+      expect(capturedQueries.last['projects'], 'SirWeb');
+      expect(capturedQueries.last['estados'], 'Nuevo, Prueba, Desarrollo');
+      expect(capturedQueries.last['assignedTo'], 'eoliva@empresa.com');
+
+      // Personalizar filtros en SirWeb: quitar assignedTo con botón limpiar
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_assigned_to_clear_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(capturedQueries.last.containsKey('assignedTo'), isFalse);
+
+      // Cambiar a solo proyecto App_Intermediarios (proyecto nuevo)
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_project_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+
+      // Proyecto nuevo: sin estados ni tipos, pero precarga assignedTo del usuario actual
+      expect(capturedQueries.last['projects'], 'App_Intermediarios');
+      expect(capturedQueries.last.containsKey('estados'), isFalse);
+      expect(capturedQueries.last.containsKey('workItemTypes'), isFalse);
+      expect(capturedQueries.last['assignedTo'], 'eoliva@empresa.com');
+
+      // Seleccionar estado 'Active' en App_Intermediarios
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_states_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_state_option_active')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['estados'], 'Active');
+
+      // Regresar a solo SirWeb: restaura sus estados y assignedTo vacío
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_project_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_sirweb')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_sirweb')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['projects'], 'SirWeb');
+      expect(capturedQueries.last['estados'], 'Nuevo, Prueba, Desarrollo');
+      expect(capturedQueries.last.containsKey('assignedTo'), isFalse);
+
+      // Volver a solo App_Intermediarios y reabrir la vista para validar persistencia en disco
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_project_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_only_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['projects'], 'App_Intermediarios');
+      expect(capturedQueries.last['estados'], 'Active');
+      expect(capturedQueries.last['assignedTo'], 'eoliva@empresa.com');
+
+      // Reabrir vista desde cero y confirmar que mantiene App_Intermediarios y el mapa byProject
+      await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(body: AzureDevOpsCandidatesView()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['projects'], 'App_Intermediarios');
+      expect(capturedQueries.last['estados'], 'Active');
+      expect(capturedQueries.last['assignedTo'], 'eoliva@empresa.com');
+
+      final prefs = await SharedPreferences.getInstance();
+      final savedRaw = prefs.getString('azure_devops_candidates_filters_v1');
+      final savedMap = jsonDecode(savedRaw!) as Map<String, dynamic>;
+      final byProject = savedMap['byProject'] as Map<String, dynamic>;
+      expect((byProject['sirweb'] as Map<String, dynamic>)['assignedTo'], '');
+      expect(
+        (byProject['app_intermediarios'] as Map<String, dynamic>)['estados'],
+        'Active',
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView soporta selección multi-proyecto y Todos (*) y muestra el badge project en tarjetas',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      final capturedQueries = <Map<String, String>>[];
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/projects') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'id': '1', 'name': 'SirWeb'},
+                  {'id': '2', 'name': 'App_Intermediarios'},
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitem-types') {
+            final project = req.url.queryParameters['project'] ?? 'SirWeb';
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': project == 'App_Intermediarios'
+                        ? 'User Story'
+                        : 'Product Backlog Item',
+                    'project': project,
+                    'states': [
+                      {
+                        'name': project == 'App_Intermediarios'
+                            ? 'Active'
+                            : 'Nuevo',
+                        'color': '007acc',
+                      },
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 5001,
+                    'title': 'Historia en App_Intermediarios',
+                    'workItemType': 'User Story',
+                    'state': 'Active',
+                    'project': 'App_Intermediarios',
+                  },
+                  {
+                    'id': 5002,
+                    'title': 'PBI en SirWeb',
+                    'workItemType': 'Product Backlog Item',
+                    'state': 'Nuevo',
+                    'project': 'SirWeb',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(body: AzureDevOpsCandidatesView()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Badge de proyecto visible incluso con un solo proyecto seleccionado
+      expect(find.text('App_Intermediarios'), findsOneWidget);
+      expect(find.text('SirWeb'), findsWidgets);
+
+      // Seleccionar segundo proyecto (SirWeb + App_Intermediarios)
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_project_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('devops_project_option_app_intermediarios')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['projects'], 'SirWeb,App_Intermediarios');
+      expect(find.text('SirWeb +1'), findsOneWidget);
+
+      // Seleccionar "Todos los proyectos" (*)
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_project_selector')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('devops_project_option_all')));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['projects'], '*');
+      expect(find.text('Todos los proyectos'), findsOneWidget);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog no recarga Candidatos de Azure DevOps al minimizar/restaurar ni al cambiar de pestaña',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-token',
+      );
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      var candidatesFetchCalls = 0;
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'pagina': 1,
+                'top': 25,
+                'tieneSiguiente': false,
+                'tienePrevio': false,
+                'items': const [],
+              },
+            }),
+            200,
+          );
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/auth-status') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'scheme': 'pat',
+                  'source': 'header',
+                  'displayName': 'Edison Oliva',
+                  'email': 'eoliva@empresa.com',
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/projects') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {'id': '1', 'name': 'SirWeb'},
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitem-types') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'name': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'states': [
+                      {'name': 'Nuevo', 'color': 'b2b2b2'},
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/pases-registrados') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                  'totalVinculadosDevOps': 0,
+                  'totalSinWorkItemId': 0,
+                  'items': const [],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            candidatesFetchCalls++;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 7777,
+                    'title': 'Item persistente en memoria',
+                    'workItemType': 'Product Backlog Item',
+                    'state': 'Nuevo',
+                    'project': 'SirWeb',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: DeployTicketsBrowserDialog(
+              onClose: () {},
+              initialSection: DeployBrowserSection.devOpsCandidates,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(candidatesFetchCalls, 1);
+      expect(find.text('Item persistente en memoria'), findsOneWidget);
+
+      // Minimizar y restaurar
+      await tester.tap(find.byTooltip('Minimizar'));
+      await tester.pumpAndSettle();
+      expect(find.text('Tickets de Despliegue'), findsOneWidget);
+
+      await tester.tap(find.text('Tickets de Despliegue'));
+      await tester.pumpAndSettle();
+
+      expect(candidatesFetchCalls, 1);
+      expect(find.text('Item persistente en memoria'), findsOneWidget);
+
+      // Cambiar a Tickets y volver a Candidatos
+      await tester.tap(find.text('Tickets y Pases'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Candidatos (WIQL)'));
+      await tester.pumpAndSettle();
+
+      expect(candidatesFetchCalls, 1);
+      expect(find.text('Item persistente en memoria'), findsOneWidget);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog muestra barra segmentada con 6 acciones principales y menú Más acciones en Lista y Cuadrícula',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        DeployTicketService.setHttpClientForTesting(null);
+        AzureDevOpsService.setHttpClientForTesting(null);
+        AzureDevOpsService.instance.clearMetadataCacheForTesting();
+        ConnectionStatusService.instance.stopHeartbeatForTesting();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await AzureDevOpsAuthService.instance.saveCredentials(
+        mode: AzureDevOpsAuthMode.pat,
+        token: 'pat-test-token',
+      );
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path.contains('/tools/ticket-despliegue') &&
+              req.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'id': 'tk-bar-1',
+                      'version': 2,
+                      'tipoSolicitud': 'Solicitud Mesa Ayuda',
+                      'numeroSolicitud': '55010',
+                      'autoriza': 'JPEREZ',
+                      'usuarioCrea': 'EOLIVA',
+                      'database': 'DESA',
+                      'databaseDestino': 'QA',
+                      'url':
+                          'https://dev.azure.com/demo/SIRWEB/_workitems/edit/55010',
+                      'azureDevOpsWorkItemId': 55010,
+                      'rutaRepositorio':
+                          'https://dev.azure.com/demo/SIRWEB/_git/sirweb',
+                      'fechaCreacion': '2026-12-08T10:00:00Z',
+                      'reglasNegocio': ['PROC_TEST_1'],
+                    },
+                  ],
+                  'total': 1,
+                  'pagina': 1,
+                  'tamanoPagina': 20,
+                  'totalPaginas': 1,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path.contains('/tools/azure-devops/auth/estado')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'authenticated': true,
+                  'mode': 'pat',
+                  'organizationUrl': 'https://dev.azure.com/demo',
+                  'project': 'SIRWEB',
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.contains('/tools/azure-devops/pases-registrados')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'ticketDespliegueId': 'tk-bar-1',
+                      'workItemId': 55010,
+                      'estadoVinculo': 'Vinculado',
+                      'workItem': {
+                        'id': 55010,
+                        'rev': 4,
+                        'workItemType': 'Solicitud Mesa Ayuda',
+                        'title': 'Ajuste barra acciones',
+                        'state': 'Prueba',
+                        'url':
+                            'https://dev.azure.com/demo/SIRWEB/_workitems/edit/55010',
+                        'webUrl':
+                            'https://dev.azure.com/demo/SIRWEB/_workitems/edit/55010',
+                        'tags': ['SIRWEB'],
+                      },
+                    },
+                  ],
+                  'total': 1,
+                  'pagina': 1,
+                  'tamanoPagina': 20,
+                  'totalPaginas': 1,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path.endsWith('/workitems/55010/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'states': [
+                    {
+                      'name': 'Prueba',
+                      'color': '0078d4',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Custom.Certificacion',
+                      'name': 'Certificación',
+                      'type': 'html',
+                      'alwaysRequired': false,
+                      'allowedValues': [],
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': {}}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> verifyUnifiedBarAndMenu() async {
+        // Las 6 acciones principales están visibles directamente en la barra
+        expect(
+          find.byTooltip('Cambiar estado Work Item #55010'),
+          findsOneWidget,
+        );
+        expect(
+          find.byTooltip('Certificación Work Item #55010'),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('Abrir enlace del ticket (URL)'), findsOneWidget);
+        expect(find.byTooltip('Crear / Enlazar Hotfix en Git'), findsOneWidget);
+        expect(find.byTooltip('Abrir directorio raíz destino'), findsOneWidget);
+        expect(find.byTooltip('Editar ticket'), findsOneWidget);
+
+        // Las acciones secundarias NO saturan la barra principal
+        expect(find.byTooltip('Comentarios Work Item #55010'), findsNothing);
+        expect(find.byTooltip('Sincronizar con Azure DevOps'), findsNothing);
+        expect(find.byTooltip('Exportar pase de producción'), findsNothing);
+        expect(find.byTooltip('Copiar index.txt'), findsNothing);
+        expect(find.byTooltip('Eliminar ticket'), findsNothing);
+
+        // Abrir menú contextual "Más acciones" y verificar categorías e ítems
+        await tester.tap(find.byTooltip('Más acciones'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('AZURE DEVOPS'), findsOneWidget);
+        expect(find.text('GIT Y DESPLIEGUE'), findsOneWidget);
+        expect(find.text('PASE Y ARCHIVOS'), findsOneWidget);
+        expect(find.text('Comentarios Work Item'), findsOneWidget);
+        expect(find.text('Sincronizar con Azure DevOps'), findsOneWidget);
+        expect(find.text('Ir al repositorio Git'), findsOneWidget);
+        expect(find.text('Exportar Pase'), findsOneWidget);
+        expect(find.text('Crear directorio y archivos'), findsOneWidget);
+        expect(find.text('Copiar index.txt'), findsOneWidget);
+        expect(find.text('Eliminar ticket'), findsOneWidget);
+
+        // Cerrar menú
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+      }
+
+      // 1) Validar en vista Lista (cómoda)
+      await verifyUnifiedBarAndMenu();
+
+      // 2) Alternar a densidad compacta (1 línea) y verificar que sigue intacta y persiste
+      final densityToggle = find.byKey(
+        const ValueKey('deploy_tickets_density_toggle_btn'),
+      );
+      expect(densityToggle, findsOneWidget);
+      await tester.tap(densityToggle);
+      await tester.pumpAndSettle();
+      await verifyUnifiedBarAndMenu();
+
+      // 3) Click derecho sobre la fila abre el menú contextual en el cursor
+      final ticketRowCenter = tester.getCenter(
+        find.text('Ajuste barra acciones'),
+      );
+      await tester.tapAt(ticketRowCenter, buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      expect(find.text('AZURE DEVOPS'), findsOneWidget);
+      expect(find.text('Exportar Pase'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // 4) Cambiar a vista Tarjetas (Cuadrícula) y validar el mismo patrón sin overflow
+      await tester.tap(find.byTooltip('Vista Tarjetas'));
+      await tester.pumpAndSettle();
+      expect(densityToggle, findsNothing);
+      await verifyUnifiedBarAndMenu();
+
+      // 5) Chips de filtros activos: aplicar filtro en panel avanzado y removerlo desde el chip
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_more_filters_btn')),
+      );
+      await tester.pumpAndSettle();
+      final autorizaField = find.widgetWithText(TextField, 'Autoriza (AUT)...');
+      await tester.enterText(autorizaField, 'JPEREZ');
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pumpAndSettle();
+      // Cerrar panel avanzado
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_active_filter_chips_bar')),
+        findsOneWidget,
+      );
+      expect(find.text('Autoriza: JPEREZ'), findsOneWidget);
+
+      // Remover chip activo y confirmar que el chip de Autoriza desaparece
+      final autorizaChip = find.byKey(
+        const ValueKey('active_filter_chip_autoriza'),
+      );
+      await tester.tap(
+        find.descendant(
+          of: autorizaChip,
+          matching: find.byIcon(Icons.close_rounded),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(autorizaChip, findsNothing);
+
+      // 6) Volver a vista Lista, probar agrupación por estado DevOps y cabecera resumen del Inspector
+      await tester.tap(find.byTooltip('Vista Lista'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_groupby_btn')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_groupby_state')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('deploy_tickets_group_header_Prueba')),
+        findsOneWidget,
+      );
+
+      // Abrir inspector y verificar summary card + filtro de artefactos en 0
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_inspector_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inspector_overview_summary_card')),
+        findsOneWidget,
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('inspector_toggle_empty_artifacts_btn')),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey('inspector_overview_listview')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('RN: 1'), findsOneWidget);
+      expect(find.text('SQL: 0'), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('inspector_toggle_empty_artifacts_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('SQL: 0'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'DeployTicketOrderTab permite excluir e incluir scripts y partes split_file, renumera solo activos y filtra la Vista previa',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      const yamlConSplit = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_UNO
+    - dml: insert
+      name: TABLA_DOS
+      split_file: true
+''';
+
+      const ticket = DeployTicket(
+        id: 't-order-excl-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Matriz',
+        numeroSolicitud: '1801',
+        usuarioCrea: 'eoliva',
+        sql: [
+          DeployTicketScript(nombre: '01_base.sql', contenido: 'SELECT 1;'),
+        ],
+        reverseSql: [
+          DeployTicketScript(nombre: 'datos.yaml', contenido: yamlConSplit),
+        ],
+        procedimientos: ['PR_FINAL'],
+      );
+
+      var items = ticket.resolvedExecutionOrder();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(12),
+              child: StatefulBuilder(
+                builder: (context, setModalState) => DeployTicketOrderTab(
+                  items: items,
+                  isDark: false,
+                  ticket: ticket,
+                  onChanged: (next) => setModalState(() => items = next),
+                  onResetDefaultOrder: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('4 activos'), findsOneWidget);
+      expect(find.text('#4'), findsOneWidget);
+
+      // Excluir la parte P1 de datos.yaml
+      await tester.tap(
+        find.byKey(const ValueKey('order_item_checkbox_RSQL::datos#P1')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('3 activos · 1 excluidos'), findsOneWidget);
+      expect(find.text('Excluido'), findsOneWidget);
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('#3'), findsOneWidget);
+      expect(find.text('#4'), findsNothing);
+      expect(find.text('Vista previa (3 SQL)'), findsOneWidget);
+
+      final excludedP1 = items.firstWhere(
+        (e) => e.identityKey == 'RSQL::datos#P1',
+      );
+      expect(excludedP1.excluido, isTrue);
+      expect(excludedP1.nuOrden, 0);
+
+      // Abrir Vista previa -> solo aparecen los 3 activos en Excel y ! en index.txt
+      await tester.tap(find.text('Vista previa (3 SQL)'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('P2-'), findsOneWidget);
+      expect(find.text('SIR.PR_FINAL.sql'), findsOneWidget);
+
+      await tester.tap(find.text('index.txt (ORDEN)'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'ORDEN:SQL|01_base,!RSQL|datos.yaml#P1,RSQL|datos.yaml#P2,PROC|PR_FINAL',
+        ),
+        findsOneWidget,
+      );
+
+      // Pulsar "Incluir todos" vuelve a activar los 4 scripts
+      await tester.tap(
+        find.byKey(const ValueKey('order_tab_toggle_all_excluded_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('4 activos'), findsOneWidget);
+      expect(find.text('Excluido'), findsNothing);
+      expect(find.text('#4'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'PushHotfixDialog muestra cada parte split_file de RSQL, pre-deselecciona excluidos, muestra badge Excluido y checkbox de guardar exclusiones',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const yamlConSplit = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_A
+    - dml: insert
+      name: TABLA_B
+      split_file: true
+    - dml: update
+      name: TABLA_C
+      split_file: true
+''';
+
+      const ticket = DeployTicket(
+        id: 't-push-split-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55200',
+        usuarioCrea: 'EOLIVA',
+        reverseSql: [
+          DeployTicketScript(nombre: 'datos.yaml', contenido: yamlConSplit),
+        ],
+        procedimientos: ['PR_UNO'],
+        ordenEjecucion: [
+          DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 1,
+            splitPart: 1,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 0,
+            splitPart: 2,
+            excluido: true,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 2,
+            splitPart: 3,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'PROC',
+            nombre: 'PR_UNO',
+            nuOrden: 3,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: PushHotfixDialog(ticket: ticket)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Deben verse las 3 partes split de datos.yaml + PR_UNO = 4 ítems totales, 3 seleccionados (P2 excluida)
+      expect(find.text('Archivos / Scripts a subir (3/4):'), findsOneWidget);
+      expect(find.text('P1 · lote'), findsOneWidget);
+      expect(find.text('P2 · split_file'), findsOneWidget);
+      expect(find.text('P3 · split_file'), findsOneWidget);
+      expect(find.text('TABLA_A'), findsOneWidget);
+      expect(find.text('TABLA_B'), findsOneWidget);
+      expect(find.text('TABLA_C'), findsOneWidget);
+
+      // P2 pre-deseleccionada con badge Excluido; activos numerados #1, #2, #3
+      final p2Checkbox = tester.widget<Checkbox>(
+        find.byKey(const ValueKey('push_artifact_checkbox_RSQL::datos#P2')),
+      );
+      expect(p2Checkbox.value, isFalse);
+      expect(find.text('Excluido'), findsOneWidget);
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('#3'), findsOneWidget);
+      expect(find.text('#4'), findsNothing);
+
+      // Checkbox de guardar exclusiones al hacer push visible y desmarcado por defecto
+      final saveExclCb = tester.widget<Checkbox>(
+        find.byKey(const ValueKey('push_save_exclusions_checkbox')),
+      );
+      expect(saveExclCb.value, isFalse);
+      expect(
+        find.text('Guardar exclusiones en el ticket al hacer push'),
+        findsOneWidget,
+      );
+
+      // Re-incluir P2 actualiza conteo a 4/4 y desaparece badge Excluido
+      await tester.tap(
+        find.byKey(const ValueKey('push_artifact_checkbox_RSQL::datos#P2')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Archivos / Scripts a subir (4/4):'), findsOneWidget);
+      expect(find.text('Excluido'), findsNothing);
+      expect(find.text('#4'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'PushHotfixDialog muestra selector de ramas disponibles (excluyendo master/main), preselecciona la rama chequeada, permite Pull y Refresh',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const ticket = DeployTicket(
+        id: 't-push-branches-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55300',
+        usuarioCrea: 'EOLIVA',
+        procedimientos: ['PR_UNO'],
+      );
+
+      final fetchCalls = <bool>[];
+      final pulledBranches = <String>[];
+      var includeNewRemoteBranch = false;
+
+      Future<List<GitBranchOption>> mockBranchesLoader(
+        String localPath, {
+        bool fetchRemote = false,
+      }) async {
+        fetchCalls.add(fetchRemote);
+        if (fetchRemote) {
+          includeNewRemoteBranch = true;
+        }
+        return [
+          const GitBranchOption(name: 'master', isLocal: true, isRemote: true),
+          const GitBranchOption(
+            name: 'hf_activa_local',
+            isLocal: true,
+            isRemote: true,
+            isCurrent: true,
+          ),
+          const GitBranchOption(
+            name: 'hf_otra_remota',
+            isLocal: false,
+            isRemote: true,
+          ),
+          if (includeNewRemoteBranch)
+            const GitBranchOption(
+              name: 'hf_nueva_fetch',
+              isLocal: false,
+              isRemote: true,
+            ),
+        ];
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: PushHotfixDialog(
+              ticket: ticket,
+              branchesLoader: mockBranchesLoader,
+              branchPuller: (localPath, branchName) async {
+                pulledBranches.add(branchName);
+                return const GitCommandResult(
+                  exitCode: 0,
+                  stdout: 'Already up to date.',
+                  stderr: '',
+                  command: 'git pull origin',
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Preselecciona por defecto la rama chequeada (hf_activa_local) y excluye master
+      expect(fetchCalls, equals([false]));
+      expect(
+        find.text('Rama: hf_activa_local | Ticket #55300'),
+        findsOneWidget,
+      );
+      expect(find.text('(2 disponibles)'), findsOneWidget);
+
+      // 2) Abrir selector con buscador: aparecen hf_activa_local y hf_otra_remota, pero NO master
+      await tester.tap(find.byKey(const ValueKey('push_branch_dropdown')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('push_branch_search_input')),
+        findsOneWidget,
+      );
+      expect(find.text('master'), findsNothing);
+      expect(find.text('hf_otra_remota'), findsOneWidget);
+
+      // Filtrar por texto en el buscador
+      await tester.enterText(
+        find.byKey(const ValueKey('push_branch_search_input')),
+        'otra_remota',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('push_branch_option_hf_activa_local')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('push_branch_option_hf_otra_remota')),
+        findsOneWidget,
+      );
+
+      // Cambiar selección a hf_otra_remota
+      await tester.tap(
+        find.byKey(const ValueKey('push_branch_option_hf_otra_remota')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Rama: hf_otra_remota | Ticket #55300'), findsOneWidget);
+
+      // 3) Pulsar botón Pull ejecuta branchPuller sobre la rama seleccionada
+      await tester.tap(find.byKey(const ValueKey('push_pull_branch_btn')));
+      await tester.pumpAndSettle();
+      expect(pulledBranches, equals(['hf_otra_remota']));
+
+      // 4) Pulsar botón Refresh invoca branchesLoader con fetchRemote: true y muestra la nueva rama
+      await tester.tap(find.byKey(const ValueKey('push_refresh_branches_btn')));
+      await tester.pumpAndSettle();
+      expect(fetchCalls.contains(true), isTrue);
+      expect(find.text('(3 disponibles)'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'PushHotfixDialog deshabilita Push y Pull cuando el clon está en master y no hay rama destino seleccionada',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const ticket = DeployTicket(
+        id: 't-push-master-guard-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55400',
+        usuarioCrea: 'EOLIVA',
+        procedimientos: ['PR_UNO'],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: PushHotfixDialog(
+              ticket: ticket,
+              branchesLoader: (localPath, {bool fetchRemote = false}) async => [
+                const GitBranchOption(
+                  name: 'master',
+                  isLocal: true,
+                  isRemote: true,
+                  isCurrent: true,
+                ),
+                const GitBranchOption(
+                  name: 'hf_disponible',
+                  isLocal: true,
+                  isRemote: true,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Como el clon está en master (protegida) y la sugerida no existe, inicia sin selección
+      expect(
+        find.text('Rama: (sin seleccionar) | Ticket #55400'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(
+          'El clon está en "master" (excluida por seguridad)',
+        ),
+        findsOneWidget,
+      );
+
+      ButtonStyleButton getPushBtn() => tester.widget<ButtonStyleButton>(
+        find.ancestor(
+          of: find.text('Generar Scripts y Hacer Push'),
+          matching: find.bySubtype<ButtonStyleButton>(),
+        ),
+      );
+
+      ButtonStyleButton getPullBtn() => tester.widget<ButtonStyleButton>(
+        find.byKey(const ValueKey('push_pull_branch_btn')),
+      );
+
+      expect(getPushBtn().onPressed, isNull);
+      expect(getPullBtn().onPressed, isNull);
+
+      // Al seleccionar hf_disponible, se habilitan Push y Pull
+      await tester.tap(find.byKey(const ValueKey('push_branch_dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('hf_disponible').last);
+      await tester.pumpAndSettle();
+
+      expect(getPushBtn().onPressed, isNotNull);
+      expect(getPullBtn().onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'PushHotfixDialog permanece abierto al finalizar, muestra banner de éxito y botón Listo que retorna el ticket',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const ticket = DeployTicket(
+        id: 't-push-stay-open-1',
+        version: 2,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55401',
+        usuarioCrea: 'EOLIVA',
+        procedimientos: ['PR_UNO'],
+      );
+
+      DeployTicket? closedResult;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: PushHotfixDialog(
+              ticket: ticket,
+              initiallyCompleted: true,
+              onClose: ([res]) => closedResult = res,
+              branchesLoader: (localPath, {bool fetchRemote = false}) async => [
+                const GitBranchOption(
+                  name: 'hf_55401',
+                  isLocal: true,
+                  isRemote: true,
+                  isCurrent: true,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Permanece abierto mostrando banner de éxito, botón Abrir publish/ y botón Listo en lugar de Cancelar
+      expect(find.byKey(const ValueKey('push_success_banner')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('push_open_publish_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('push_open_publish_header_btn')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('push_done_btn')), findsOneWidget);
+      expect(find.text('Listo'), findsOneWidget);
+      expect(find.text('Cancelar'), findsNothing);
+      expect(closedResult, isNull);
+
+      // Al pulsar Listo se cierra manualmente retornando el ticket persistido
+      await tester.tap(find.byKey(const ValueKey('push_done_btn')));
+      await tester.pumpAndSettle();
+
+      expect(closedResult, isNotNull);
+      expect(closedResult!.id, equals('t-push-stay-open-1'));
+    },
+  );
+
+  testWidgets(
+    'PushHotfixDialog permite cancelar y cerrar incluso mientras una operación está en curso o tras un error',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await GitRepositoryConfigService().saveConfig(
+        rutaRepositorio: 'https://dev.azure.com/org/proj/_git/sirweb',
+        rutaDirectorioLocal: r'C:\GitClones\SirwebRepo',
+        authType: GitAuthType.system,
+        personalAccessToken: '',
+      );
+
+      const ticket = DeployTicket(
+        id: 't-push-cancel-busy-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55402',
+        usuarioCrea: 'EOLIVA',
+        procedimientos: ['PR_UNO'],
+      );
+
+      final pullCompleter = Completer<GitCommandResult>();
+      var closeCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(
+            body: PushHotfixDialog(
+              ticket: ticket,
+              onClose: ([res]) => closeCount++,
+              branchesLoader: (localPath, {bool fetchRemote = false}) async => [
+                const GitBranchOption(
+                  name: 'hf_55402',
+                  isLocal: true,
+                  isRemote: true,
+                  isCurrent: true,
+                ),
+              ],
+              branchPuller: (localPath, branchName) => pullCompleter.future,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Iniciar pull que queda colgado (simula operación bloqueada)
+      await tester.tap(find.byKey(const ValueKey('push_pull_branch_btn')));
+      await tester.pump();
+
+      // El botón cambia a "Cancelar operación" y sigue habilitado
+      final cancelBusyFinder = find.text('Cancelar operación');
+      expect(cancelBusyFinder, findsOneWidget);
+
+      final cancelBtn = tester.widget<OutlinedButton>(
+        find.ancestor(
+          of: cancelBusyFinder,
+          matching: find.byType(OutlinedButton),
+        ),
+      );
+      expect(cancelBtn.onPressed, isNotNull);
+
+      // Pulsar Cancelar operación debe cerrar el modal inmediatamente
+      await tester.tap(cancelBusyFinder);
+      await tester.pump();
+
+      expect(closeCount, equals(1));
+
+      // Completar el futuro pendiente después de cerrar no debe lanzar excepciones
+      pullCompleter.complete(
+        const GitCommandResult(
+          exitCode: -1,
+          stdout: '',
+          stderr: 'Operación Git cancelada por el usuario.',
+          command: 'git pull origin hf_55402',
+        ),
+      );
+      await tester.pumpAndSettle();
+    },
+  );
+
+  test(
+    'PushHotfixDialog.buildRsqlPreviewYaml y matchesExportedRsqlFile resuelven correctamente partes split_file',
+    () {
+      const multiPartYaml = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_A
+      pk_add: true
+    - dml: merge
+      name: TABLA_B
+      pk_add: true
+      split_file: true
+    - dml: insert
+      name: TABLA_C
+      pk_add: false
+''';
+
+      // Sin splitPart retorna el YAML íntegro
+      expect(
+        PushHotfixDialog.buildRsqlPreviewYaml(multiPartYaml),
+        equals(multiPartYaml),
+      );
+
+      // Parte 1 solo contiene TABLA_A
+      final p1 = PushHotfixDialog.buildRsqlPreviewYaml(
+        multiPartYaml,
+        splitPart: 1,
+      );
+      expect(p1, contains('TABLA_A'));
+      expect(p1, isNot(contains('TABLA_B')));
+      expect(p1, isNot(contains('TABLA_C')));
+
+      // Parte 2 (split_file) solo contiene TABLA_B
+      final p2 = PushHotfixDialog.buildRsqlPreviewYaml(
+        multiPartYaml,
+        splitPart: 2,
+      );
+      expect(p2, contains('TABLA_B'));
+      expect(p2, isNot(contains('TABLA_A')));
+      expect(p2, isNot(contains('TABLA_C')));
+
+      // Parte 3 solo contiene TABLA_C
+      final p3 = PushHotfixDialog.buildRsqlPreviewYaml(
+        multiPartYaml,
+        splitPart: 3,
+      );
+      expect(p3, contains('TABLA_C'));
+      expect(p3, isNot(contains('TABLA_A')));
+      expect(p3, isNot(contains('TABLA_B')));
+
+      // Matching estricto de archivos .sql exportados por parte
+      expect(
+        PushHotfixDialog.matchesExportedRsqlFile(
+          '01-EOLIVA-datosReverse15122026-20261215-V1.sql',
+          artifactName: 'datos.yaml',
+          splitPart: 1,
+        ),
+        isTrue,
+      );
+      expect(
+        PushHotfixDialog.matchesExportedRsqlFile(
+          '02-EOLIVA-datosReverse15122026P2-20261215-V1.sql',
+          artifactName: 'datos.yaml',
+          splitPart: 1,
+        ),
+        isFalse,
+      );
+      expect(
+        PushHotfixDialog.matchesExportedRsqlFile(
+          '02-EOLIVA-datosReverse15122026P2-20261215-V1.sql',
+          artifactName: 'datos.yaml',
+          splitPart: 2,
+        ),
+        isTrue,
+      );
+      expect(
+        PushHotfixDialog.matchesExportedRsqlFile(
+          '03-EOLIVA-otroReverse15122026P2-20261215-V1.sql',
+          artifactName: 'datos.yaml',
+          splitPart: 2,
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  testWidgets(
+    'DeployTicketCardMenu muestra Regenerar Excel en publish/ habilitado solo cuando hay publicación previa',
+    (tester) async {
+      const ticket = DeployTicket(
+        id: 't-menu-regen-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Hotfix',
+        numeroSolicitud: '55900',
+        usuarioCrea: 'EOLIVA',
+      );
+
+      var regenCalls = 0;
+
+      // 1) Sin publicación previa: aparece deshabilitado y no dispara el callback
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: DeployTicketCardMenu(
+                ticket: ticket,
+                onPushHotfix: () {},
+                onExport: () {},
+                onRegeneratePublishExcel: () => regenCalls++,
+                hasLastPublish: false,
+                onCreateFolder: () {},
+                onCopyIndex: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byTooltip('Más acciones'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Regenerar Excel en publish/ (sin publicación previa)'),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.text('Regenerar Excel en publish/ (sin publicación previa)'),
+      );
+      await tester.pumpAndSettle();
+      expect(regenCalls, 0);
+
+      // Cerrar menú anterior tocando fuera antes de re-montar con hasLastPublish: true
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+
+      // 2) Con publicación previa: aparece habilitado y dispara onRegeneratePublishExcel
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: DeployTicketCardMenu(
+                key: const ValueKey('menu_with_publish'),
+                ticket: ticket,
+                onPushHotfix: () {},
+                onExport: () {},
+                onRegeneratePublishExcel: () => regenCalls++,
+                hasLastPublish: true,
+                onCreateFolder: () {},
+                onCopyIndex: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byTooltip('Más acciones'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Regenerar Excel en publish/'), findsOneWidget);
+      await tester.tap(find.text('Regenerar Excel en publish/'));
+      await tester.pumpAndSettle();
+      expect(regenCalls, 1);
+    },
+  );
+
+  testWidgets(
+    'DevOpsLinkStatusBadge copia solo el ID numérico al hacer clic y no copia en estados sin ID',
+    (tester) async {
+      String? copiedText;
+      var copyCalls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copyCalls++;
+              final args = call.arguments as Map<dynamic, dynamic>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(
+            body: Column(
+              children: [
+                DevOpsLinkStatusBadge(
+                  estadoVinculo: 'Vinculado',
+                  workItemId: 347025,
+                ),
+                DevOpsLinkStatusBadge(estadoVinculo: 'SinWorkItem'),
+                DevOpsLinkStatusBadge(estadoVinculo: 'NoEncontradoEnDevOps'),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      // Estados sin ID no copian al portapapeles
+      await tester.tap(find.text('Sin WorkItem'));
+      await tester.pump();
+      await tester.tap(find.text('No encontrado'));
+      await tester.pump();
+      expect(copyCalls, 0);
+      expect(copiedText, isNull);
+
+      // Estado vinculado con workItemId copia solo el valor numérico
+      expect(find.text('WI #347025'), findsOneWidget);
+      expect(
+        find.byTooltip('Clic para copiar ID de Work Item (347025)'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('WI #347025'));
+      await tester.pump();
+
+      expect(copyCalls, 1);
+      expect(copiedText, '347025');
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog copia ID numérico al hacer clic en chip WI #ID sin abrir el inspector',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<dynamic, dynamic>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      NoteService.setHttpClientForTesting(
+        MockClient(
+          (_) async => http.Response(
+            jsonEncode({'success': true, 'data': []}),
+            200,
+            headers: {'content-type': 'application/json'},
+          ),
+        ),
+      );
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'id': 't-browser-wi-chip-1',
+                      'version': 1,
+                      'autoriza': 'ARTORRES',
+                      'tipoSolicitud': 'Normal',
+                      'numeroSolicitud': 'SR-347025',
+                      'url':
+                          'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025',
+                      'usuarioCrea': 'EOLIVA',
+                    },
+                  ],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+
+      final wiChipFinder = find.descendant(
+        of: find.byType(ListTile),
+        matching: find.text('WI #347025'),
+      );
+      expect(wiChipFinder, findsOneWidget);
+
+      await tester.tap(wiChipFinder);
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(copiedText, '347025');
+      expect(
+        find.byKey(const ValueKey('inspector_overview_listview')),
+        findsNothing,
+      );
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },

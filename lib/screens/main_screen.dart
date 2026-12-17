@@ -17,6 +17,7 @@ import '../services/schema_service.dart';
 import '../services/session_service.dart';
 import '../services/single_instance_service.dart';
 import '../services/sirweb_service.dart';
+import '../services/tour_service.dart';
 import '../widgets/ambiente_selector.dart';
 import '../widgets/app_tab.dart';
 import '../widgets/code_editor_panel.dart';
@@ -25,6 +26,10 @@ import '../widgets/connection_alert.dart';
 import '../widgets/connection_indicator.dart';
 import '../widgets/constellation_background.dart';
 import '../widgets/_editor_themes.dart';
+import '../widgets/guided_tour/tour_catalog.dart';
+import '../widgets/guided_tour/tour_host.dart';
+import '../widgets/guided_tour/tour_overlay_scope.dart';
+import '../widgets/guided_tour/tour_tooltip_card.dart';
 import '../widgets/new_object_dialog.dart';
 import '../widgets/new_procedure_dialog.dart';
 import '../widgets/notes/note_editor_window.dart';
@@ -37,6 +42,7 @@ import '../widgets/schema_sidebar.dart';
 import '../widgets/schema_status_overlay.dart';
 import '../widgets/app_console.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/dynamic_backup_dialog.dart';
 import '../widgets/procedure_env_status_dialog.dart';
 import '../widgets/search_tab_view.dart';
 import '../widgets/simple_text_editor_page.dart';
@@ -84,6 +90,34 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
   final Set<int> _togglingTabs = {};
   // Tabs whose editor is suspended (WebView2 removed) during diff navigation
   final Set<int> _suspendedTabs = {};
+
+  // Claves de Showcase del shell principal (bienvenida + un paso por control)
+  // y registro de starters por tabId.
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourConnectionKey = GlobalKey();
+  final GlobalKey _tourSchemaTreeKey = GlobalKey();
+  final GlobalKey _tourSchemaQuickSearchKey = GlobalKey();
+  final GlobalKey _tourDocumentMenuKey = GlobalKey();
+  final GlobalKey _tourNewObjectWizardKey = GlobalKey();
+  final GlobalKey _tourExecutePlsqlKey = GlobalKey();
+  final GlobalKey _tourSqlExecutorKey = GlobalKey();
+  final GlobalKey _tourBatchTransferKey = GlobalKey();
+  final GlobalKey _tourBulkBackupKey = GlobalKey();
+  final GlobalKey _tourPasteDiffKey = GlobalKey();
+  final GlobalKey _tourDeployTicketsKey = GlobalKey();
+  final GlobalKey _tourTemplatesCatalogKey = GlobalKey();
+  final GlobalKey _tourNotesKey = GlobalKey();
+  final GlobalKey _tourNotificationsKey = GlobalKey();
+  final GlobalKey _tourAppConsoleKey = GlobalKey();
+  final GlobalKey _tourUserKey = GlobalKey();
+  final GlobalKey _tourSessionRestoreKey = GlobalKey();
+  final GlobalKey _tourThemeSelectorKey = GlobalKey();
+  final GlobalKey _tourServerConfigKey = GlobalKey();
+  final GlobalKey _tourGitConfigKey = GlobalKey();
+  final GlobalKey _tourShortcutsKey = GlobalKey();
+  final GlobalKey _tourHelpKey = GlobalKey();
+  final GlobalKey _tourTabBarKey = GlobalKey();
+  final Map<int, VoidCallback> _tabTourStarters = {};
 
   // LRU list of tab IDs kept alive in the IndexedStack (search tabs only)
   final List<int> _lruTabIds = [];
@@ -145,6 +179,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     SourceTabController.registerGlobal(_addSourceTab);
     DynamicProcedureTabController.registerGlobal(_openDynamicProcedureTab);
     _markTabLive(0);
+    // Cargar estado de recorridos guiados y disparar el tour inicial si aplica
+    unawaited(_initGuidedTours());
     // Restaurar sesión de pestañas previa estilo Notepad++
     unawaited(_restoreSavedSession());
     final initialFilePath = widget.initialFilePath;
@@ -347,9 +383,71 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     exit(0);
   }
 
+  Future<void> _initGuidedTours() async {
+    await TourService.instance.load();
+    if (!mounted) return;
+    if (!TourService.instance.shouldAutoStart(TourScope.mainShell)) return;
+    // Esperar brevemente a que la barra y pestañas iniciales terminen su layout.
+    Future.delayed(const Duration(milliseconds: 650), () {
+      if (!mounted) return;
+      _startMainShellTour(isAuto: true);
+    });
+  }
+
+  void _startMainShellTour({bool isAuto = false}) {
+    if (!mounted) return;
+    TourService.instance.startTour(
+      scope: TourScope.mainShell,
+      keys: [
+        _tourWelcomeKey,
+        _tourConnectionKey,
+        _tourSchemaTreeKey,
+        _tourSchemaQuickSearchKey,
+        _tourDocumentMenuKey,
+        _tourNewObjectWizardKey,
+        _tourExecutePlsqlKey,
+        _tourSqlExecutorKey,
+        _tourBatchTransferKey,
+        _tourBulkBackupKey,
+        _tourPasteDiffKey,
+        _tourDeployTicketsKey,
+        _tourTemplatesCatalogKey,
+        _tourNotesKey,
+        _tourNotificationsKey,
+        _tourAppConsoleKey,
+        _tourUserKey,
+        _tourSessionRestoreKey,
+        _tourThemeSelectorKey,
+        _tourServerConfigKey,
+        _tourGitConfigKey,
+        _tourShortcutsKey,
+        _tourHelpKey,
+        _tourTabBarKey,
+      ],
+      isAuto: isAuto,
+    );
+  }
+
   // Global shortcut handler — fires even when Monaco/WebView2 has focus
   bool _handleGlobalKey(KeyEvent event) {
     if (event is! KeyDownEvent || !mounted) return false;
+    // Si hay un tour activo, Esc cierra el recorrido y las flechas navegan.
+    if (TourService.instance.isTourActive) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        TourService.instance.dismissTour();
+        return true;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowRight ||
+          event.logicalKey == LogicalKeyboardKey.enter) {
+        TourService.instance.nextStep();
+        return true;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+        TourService.instance.previousStep();
+        return true;
+      }
+      return false;
+    }
     final kb = HardwareKeyboard.instance;
     final ctrl = kb.isControlPressed;
     final shift = kb.isShiftPressed;
@@ -423,8 +521,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0078D4),
-                foregroundColor: Colors.white,
+                backgroundColor: Theme.of(ctx).colorScheme.primary,
+                foregroundColor: Theme.of(ctx).colorScheme.onPrimary,
               ),
               onPressed: () => Navigator.of(ctx).pop('save'),
               child: const Text('Guardar y salir'),
@@ -661,8 +759,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0078D4),
-                foregroundColor: Colors.white,
+                backgroundColor: Theme.of(ctx).colorScheme.primary,
+                foregroundColor: Theme.of(ctx).colorScheme.onPrimary,
               ),
               onPressed: () => Navigator.of(ctx).pop('save'),
               child: const Text('Guardar y cerrar'),
@@ -720,8 +818,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0078D4),
-                foregroundColor: Colors.white,
+                backgroundColor: Theme.of(ctx).colorScheme.primary,
+                foregroundColor: Theme.of(ctx).colorScheme.onPrimary,
               ),
               onPressed: () => Navigator.of(ctx).pop('save'),
               child: const Text('Guardar y cerrar'),
@@ -1161,8 +1259,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0078D4),
-                foregroundColor: Colors.white,
+                backgroundColor: Theme.of(ctx).colorScheme.primary,
+                foregroundColor: Theme.of(ctx).colorScheme.onPrimary,
               ),
               onPressed: () => Navigator.of(ctx).pop('save'),
               child: const Text('Guardar y cambiar'),
@@ -1467,162 +1565,196 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
 
   @override
   Widget build(BuildContext context) {
-    return SourceTabController(
-      openTab: _addSourceTab,
-      child: CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.keyT, control: true):
-              _addSearchTab,
-          const SingleActivator(LogicalKeyboardKey.keyW, control: true): () =>
-              _closeTab(_activeTab),
-          const SingleActivator(LogicalKeyboardKey.tab, control: true): () =>
-              _cycleTab(1),
-          const SingleActivator(
-            LogicalKeyboardKey.tab,
-            control: true,
-            shift: true,
-          ): () =>
-              _cycleTab(-1),
-          const SingleActivator(LogicalKeyboardKey.f1): () =>
-              _showShortcutsHelp(context),
-          // Invocación libre de objetos PL/SQL (procedure/function/package).
-          const SingleActivator(
-            LogicalKeyboardKey.keyE,
-            control: true,
-            shift: true,
-          ): () =>
-              _showEjecutarLlamada(context),
-          // Consola de la aplicación (log de compilaciones y errores).
-          const SingleActivator(
-            LogicalKeyboardKey.keyL,
-            control: true,
-            shift: true,
-          ): () =>
-              showAppConsole(context),
-          // Ejecutor SQL/PL-SQL en un tab nuevo.
-          const SingleActivator(
-            LogicalKeyboardKey.keyQ,
-            control: true,
-            shift: true,
-          ): _addSqlExecutorTab,
-          // Nueva nota adhesiva flotante desde cualquier parte
-          SingleActivator(
-            LogicalKeyboardKey.keyN,
-            control: true,
-            shift: true,
-          ): () =>
-              showNewNoteWindow(context),
-        },
-        child: Focus(
-          autofocus: true,
-          child: Stack(
-            children: [
-              // Fondo de constelación: escala con el tamaño de la ventana.
-              // Las estrellas se tiñen con los acentos del tema activo.
-              const Positioned.fill(
-                child: ConstellationBackground(
-                  density: 1.1,
-                  scale: 1.0,
-                  intensity: 1.2,
-                ),
-              ),
-              Scaffold(
-                backgroundColor: Colors.transparent,
-                appBar: _buildAppBar(context),
-                body: ConnectionAlert(
-                  child: Row(
-                    children: [
-                      SchemaSidebar(
-                        isOpen: _schemaSidebarOpen,
-                        onToggle: () => setState(
-                          () => _schemaSidebarOpen = !_schemaSidebarOpen,
-                        ),
-                        ambiente: _tabs[_activeTab].ambiente,
-                        width: _sidebarWidth,
-                      ),
-                      // Drag handle — visible only when sidebar is open
-                      if (_schemaSidebarOpen)
-                        GestureDetector(
-                          onHorizontalDragUpdate: (d) {
-                            setState(() {
-                              _sidebarWidth = (_sidebarWidth + d.delta.dx)
-                                  .clamp(_minSidebarW, _maxSidebarW);
-                            });
-                          },
-                          child: MouseRegion(
-                            cursor: SystemMouseCursors.resizeColumn,
-                            child: Container(
-                              width: 5,
-                              color: Colors.transparent,
-                              child: Center(
+    return TourOverlayScope(
+      onStart: (index, key) => TourService.instance.handleStepStart(index, key),
+      onFinish: () => TourService.instance.handleTourFinished(),
+      builder: (showcaseContext) {
+        TourService.instance.attachShowcaseContext(showcaseContext);
+        return SourceTabController(
+          openTab: _addSourceTab,
+          child: CallbackShortcuts(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.keyT, control: true):
+                  _addSearchTab,
+              const SingleActivator(
+                LogicalKeyboardKey.keyW,
+                control: true,
+              ): () =>
+                  _closeTab(_activeTab),
+              const SingleActivator(
+                LogicalKeyboardKey.tab,
+                control: true,
+              ): () =>
+                  _cycleTab(1),
+              const SingleActivator(
+                LogicalKeyboardKey.tab,
+                control: true,
+                shift: true,
+              ): () =>
+                  _cycleTab(-1),
+              const SingleActivator(LogicalKeyboardKey.f1): () =>
+                  _showShortcutsHelp(context),
+              // Invocación libre de objetos PL/SQL (procedure/function/package).
+              const SingleActivator(
+                LogicalKeyboardKey.keyE,
+                control: true,
+                shift: true,
+              ): () =>
+                  _showEjecutarLlamada(context),
+              // Consola de la aplicación (log de compilaciones y errores).
+              const SingleActivator(
+                LogicalKeyboardKey.keyL,
+                control: true,
+                shift: true,
+              ): () =>
+                  showAppConsole(context),
+              // Ejecutor SQL/PL-SQL en un tab nuevo.
+              const SingleActivator(
+                LogicalKeyboardKey.keyQ,
+                control: true,
+                shift: true,
+              ): _addSqlExecutorTab,
+              // Nueva nota adhesiva flotante desde cualquier parte
+              SingleActivator(
+                LogicalKeyboardKey.keyN,
+                control: true,
+                shift: true,
+              ): () =>
+                  showNewNoteWindow(context),
+            },
+            child: Focus(
+              autofocus: true,
+              child: Stack(
+                children: [
+                  TourWelcomeAnchor(
+                    showcaseKey: _tourWelcomeKey,
+                    step: TourCatalog.welcomeMainShell,
+                  ),
+                  // Fondo de constelación: escala con el tamaño de la ventana.
+                  // Las estrellas se tiñen con los acentos del tema activo.
+                  const Positioned.fill(
+                    child: ConstellationBackground(
+                      density: 1.1,
+                      scale: 1.0,
+                      intensity: 1.2,
+                    ),
+                  ),
+                  Scaffold(
+                    backgroundColor: Colors.transparent,
+                    appBar: _buildAppBar(context),
+                    body: ConnectionAlert(
+                      child: Row(
+                        children: [
+                          SchemaSidebar(
+                            isOpen: _schemaSidebarOpen,
+                            onToggle: () => setState(
+                              () => _schemaSidebarOpen = !_schemaSidebarOpen,
+                            ),
+                            ambiente: _tabs[_activeTab].ambiente,
+                            width: _sidebarWidth,
+                          ),
+                          // Drag handle — visible only when sidebar is open
+                          if (_schemaSidebarOpen)
+                            GestureDetector(
+                              onHorizontalDragUpdate: (d) {
+                                setState(() {
+                                  _sidebarWidth = (_sidebarWidth + d.delta.dx)
+                                      .clamp(_minSidebarW, _maxSidebarW);
+                                });
+                              },
+                              child: MouseRegion(
+                                cursor: SystemMouseCursors.resizeColumn,
                                 child: Container(
-                                  width: 1,
-                                  color: Theme.of(context).dividerColor,
+                                  width: 5,
+                                  color: Colors.transparent,
+                                  child: Center(
+                                    child: Container(
+                                      width: 1,
+                                      color: Theme.of(context).dividerColor,
+                                    ),
+                                  ),
                                 ),
                               ),
+                            )
+                          else
+                            SchemaSidebarToggle(
+                              onToggle: () =>
+                                  setState(() => _schemaSidebarOpen = true),
                             ),
-                          ),
-                        )
-                      else
-                        SchemaSidebarToggle(
-                          onToggle: () =>
-                              setState(() => _schemaSidebarOpen = true),
-                        ),
-                      Expanded(
-                        child: Stack(
-                          children: [
-                            Column(
+                          Expanded(
+                            child: Stack(
                               children: [
-                                _MainTabBar(
-                                  tabs: _tabs,
-                                  activeTab: _activeTab,
-                                  onActivate: _activateTab,
-                                  onClose: _closeTab,
-                                  onAdd: _addSearchTab,
-                                  canAdd: _canAddTab,
-                                  maxTabs: _maxTabs,
-                                  onReorder: _onTabReorder,
+                                Column(
+                                  children: [
+                                    GuidedShowcase(
+                                      showcaseKey: _tourTabBarKey,
+                                      step: TourCatalog.mainTabBar,
+                                      targetPadding: EdgeInsets.zero,
+                                      child: _MainTabBar(
+                                        tabs: _tabs,
+                                        activeTab: _activeTab,
+                                        onActivate: _activateTab,
+                                        onClose: _closeTab,
+                                        onAdd: _addSearchTab,
+                                        canAdd: _canAddTab,
+                                        maxTabs: _maxTabs,
+                                        onReorder: _onTabReorder,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: IndexedStack(
+                                        index: _activeTab,
+                                        children: [
+                                          for (final tab in _tabs)
+                                            _TabFadeIn(
+                                              key: ValueKey(tab.tabId),
+                                              child: _isLive(tab)
+                                                  ? _buildTabContent(tab)
+                                                  : SizedBox.shrink(
+                                                      key: ValueKey(
+                                                        'dead_${tab.tabId}',
+                                                      ),
+                                                    ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                Expanded(
-                                  child: IndexedStack(
-                                    index: _activeTab,
-                                    children: [
-                                      for (final tab in _tabs)
-                                        _TabFadeIn(
-                                          key: ValueKey(tab.tabId),
-                                          child: _isLive(tab)
-                                              ? _buildTabContent(tab)
-                                              : SizedBox.shrink(
-                                                  key: ValueKey(
-                                                    'dead_${tab.tabId}',
-                                                  ),
-                                                ),
-                                        ),
-                                    ],
-                                  ),
+                                const Positioned(
+                                  left: 12,
+                                  bottom: 12,
+                                  child: SchemaStatusOverlay(),
                                 ),
                               ],
                             ),
-                            const Positioned(
-                              left: 12,
-                              bottom: 12,
-                              child: SchemaStatusOverlay(),
-                            ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
-                ),
+                ],
               ),
-            ],
-          ),
-        ), // Focus
-      ), // CallbackShortcuts
-    ); // SourceTabController
+            ), // Focus
+          ), // CallbackShortcuts
+        ); // SourceTabController
+      },
+    ); // ShowCaseWidget
   }
 
   Widget _buildTabContent(AppTab tab) {
+    final isActive =
+        _activeTab >= 0 &&
+        _activeTab < _tabs.length &&
+        _tabs[_activeTab].tabId == tab.tabId;
+    void registerTour(VoidCallback? starter) {
+      if (starter == null) {
+        _tabTourStarters.remove(tab.tabId);
+      } else {
+        _tabTourStarters[tab.tabId] = starter;
+      }
+    }
+
     // ── Ejecutor SQL/PL-SQL ──────────────────────────────────────────────────
     if (tab.inSqlExecutorMode) {
       final initialSnippet = tab.initialSnippet;
@@ -1634,6 +1766,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
         initialSql: tab.currentEditorCode ?? '',
         initialSnippet: initialSnippet,
         initialFilePath: tab.localFilePath,
+        isActiveTab: isActive,
+        onRegisterTourStarter: registerTour,
         onCodeChanged: (code) {
           tab.currentEditorCode = code;
           _scheduleSaveSession();
@@ -1692,6 +1826,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
         key: ValueKey('s_${tab.tabId}'),
         state: tab.searchState,
         ambiente: tab.ambiente,
+        isActiveTab: isActive,
+        onRegisterTourStarter: registerTour,
         onAmbienteChanged: (v) => _onTabAmbienteChanged(tab, v),
         onNewProcedure: () => _showNewProcedureDialog(context),
         onOpenBlank: () => _openBlankDocumentTab(extension: 'txt'),
@@ -1797,8 +1933,10 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
           // de Monaco y a repetir todo el arranque de `_onReady`.
           Expanded(
             child: _suspendedTabs.contains(tab.tabId)
-                ? const Center(
-                    child: CircularProgressIndicator(color: Color(0xFF0078D4)),
+                ? Center(
+                    child: CircularProgressIndicator(
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
                   )
                 : Stack(
                     fit: StackFit.expand,
@@ -1833,6 +1971,8 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
                           procedimiento: tab.procedimiento!,
                           ambiente: tab.ambiente,
                           currentFilePath: tab.localFilePath,
+                          isActiveTab: isActive,
+                          onRegisterTourStarter: registerTour,
                           onDirtyChanged: (dirty) {
                             if (tab.isDirty != dirty) {
                               setState(() => tab.isDirty = dirty);
@@ -2362,122 +2502,12 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     final effectiveProc = proc.copyWith(
       deTexto: tab.currentEditorCode ?? proc.deTexto,
     );
-    var selectedMode = DynamicScriptMode.merge;
-
-    final choice = await showDialog<({bool copyOnly, DynamicScriptMode mode})>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final cs = Theme.of(ctx).colorScheme;
-          return AlertDialog(
-            titlePadding: EdgeInsets.zero,
-            title: const ConstellationDialogTitle(
-              child: Text('Generar script de regla de negocio'),
-            ),
-            content: SizedBox(
-              width: 420,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${effectiveProc.cdProcedimiento} (${tab.ambiente.toUpperCase()})',
-                    style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Elegí el tipo de sentencia SQL sobre SIR.PROCEDIMIENTODINAMICO:',
-                    style: Theme.of(
-                      ctx,
-                    ).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                  const SizedBox(height: 14),
-                  SizedBox(
-                    width: double.infinity,
-                    child: SegmentedButton<DynamicScriptMode>(
-                      segments: const [
-                        ButtonSegment(
-                          value: DynamicScriptMode.merge,
-                          label: Text('MERGE'),
-                          icon: Icon(Icons.merge_type, size: 16),
-                        ),
-                        ButtonSegment(
-                          value: DynamicScriptMode.insert,
-                          label: Text('INSERT'),
-                          icon: Icon(Icons.add_circle_outline, size: 16),
-                        ),
-                        ButtonSegment(
-                          value: DynamicScriptMode.update,
-                          label: Text('UPDATE'),
-                          icon: Icon(Icons.edit_outlined, size: 16),
-                        ),
-                      ],
-                      selected: {selectedMode},
-                      onSelectionChanged: (selection) {
-                        setDialogState(() => selectedMode = selection.first);
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Cancelar'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () =>
-                    Navigator.of(ctx).pop((copyOnly: true, mode: selectedMode)),
-                icon: const Icon(Icons.copy, size: 16),
-                label: const Text('Copiar script'),
-              ),
-              FilledButton.icon(
-                onPressed: () => Navigator.of(
-                  ctx,
-                ).pop((copyOnly: false, mode: selectedMode)),
-                icon: const Icon(Icons.save_alt, size: 16),
-                label: const Text('Guardar .sql'),
-              ),
-            ],
-          );
-        },
-      ),
+    await showDynamicBackupDialog(
+      context,
+      procedimiento: effectiveProc,
+      ambiente: tab.ambiente,
+      cdUsuario: procedimientosProvider.cdUsuario,
     );
-
-    if (choice == null || !mounted) return;
-
-    if (choice.copyOnly) {
-      final script = BackupService.buildDynamicScript(
-        effectiveProc,
-        tab.ambiente,
-        procedimientosProvider.cdUsuario,
-        mode: choice.mode,
-      );
-      await Clipboard.setData(ClipboardData(text: script));
-      if (mounted) {
-        AppToast.success('Script ${choice.mode.label} copiado al portapapeles');
-      }
-      return;
-    }
-
-    final savedPath = await BackupService.exportar(
-      effectiveProc,
-      tab.ambiente,
-      procedimientosProvider.cdUsuario,
-      mode: choice.mode,
-    );
-    if (savedPath != null && mounted) {
-      AppToast.successWithAction(
-        'Backup ${choice.mode.label} exportado correctamente',
-        detail: savedPath,
-        actionLabel: 'Abrir ubicación',
-        onAction: () => unawaited(BackupService.revealInExplorer(savedPath)),
-      );
-    }
   }
 
   void _openPasteDiff() {
@@ -2678,285 +2708,507 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
         ),
       ),
       actions: [
-        ConnectionIndicator(onlineLabelColor: barFgSoft),
+        GuidedShowcase(
+          showcaseKey: _tourConnectionKey,
+          step: TourCatalog.mainConnection,
+          targetPadding: const EdgeInsets.all(4),
+          child: ConnectionIndicator(onlineLabelColor: barFgSoft),
+        ),
         const SizedBox(width: 4),
 
         // --- Grupo 1: Explorador de Esquema & Búsqueda ---
-        _AppBarActionBtn(
-          tooltip: _schemaSidebarOpen
-              ? 'Cerrar explorador de esquema'
-              : 'Explorador de esquema (árbol de objetos)',
-          icon: _schemaSidebarOpen
-              ? Icons.menu_open_rounded
-              : Icons.account_tree_outlined,
-          isActive: _schemaSidebarOpen,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () =>
-              setState(() => _schemaSidebarOpen = !_schemaSidebarOpen),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Búsqueda rápida de esquema',
-          shortcutText: 'Ctrl+K',
-          icon: Icons.manage_search_rounded,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => _showSchemaCommandPalette(context),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GuidedShowcase(
+              showcaseKey: _tourSchemaTreeKey,
+              step: TourCatalog.mainSchemaTree,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: _schemaSidebarOpen
+                    ? 'Cerrar explorador de esquema'
+                    : 'Explorador de esquema (árbol de objetos)',
+                icon: _schemaSidebarOpen
+                    ? Icons.menu_open_rounded
+                    : Icons.account_tree_outlined,
+                isActive: _schemaSidebarOpen,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () =>
+                    setState(() => _schemaSidebarOpen = !_schemaSidebarOpen),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourSchemaQuickSearchKey,
+              step: TourCatalog.mainSchemaQuickSearch,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Búsqueda rápida de esquema',
+                shortcutText: 'Ctrl+K',
+                icon: Icons.manage_search_rounded,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => _showSchemaCommandPalette(context),
+              ),
+            ),
+          ],
         ),
 
         _AppBarDivider(color: barFg),
 
         // --- Grupo 2: Herramientas de Base de Datos y Código ---
-        _DocumentActionMenu(
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onOpenWizard: _openNewObjectWizard,
-          onOpenDynamicProcedure: () => _showNewProcedureDialog(context),
-          onOpenBlank: (ext) => _openBlankDocumentTab(extension: ext),
-          onOpenSqlSheet: _addSqlExecutorTab,
-          onOpenFile: () => unawaited(_pickAndOpenLocalFile()),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Nuevo objeto o plantilla Oracle / SQL',
-          icon: Icons.library_add_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => unawaited(_openNewObjectWizard()),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Ejecutar objeto PL/SQL',
-          shortcutText: 'Ctrl+Shift+E',
-          icon: Icons.play_circle_outline_rounded,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => _showEjecutarLlamada(context),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Ejecutor de sentencias SQL / PL-SQL',
-          icon: Icons.dataset_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: _addSqlExecutorTab,
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Transferencia por lote a uno o varios ambientes',
-          icon: Icons.sync_alt_rounded,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => showBatchTransferWindow(
-            context,
-            ambiente: _tabs[_activeTab].ambiente,
-          ),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Backup masivo de objetos',
-          icon: Icons.cloud_download_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => showBulkBackupWindow(
-            context,
-            ambiente: _tabs[_activeTab].ambiente,
-          ),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Comparar texto de origen y destino (Paste Diff)',
-          icon: Icons.difference_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: _openPasteDiff,
-        ),
-        _AppBarActionBtn(
-          tooltip:
-              'Mantenimiento de tickets de pase / despliegue (Git index.txt)',
-          icon: Icons.confirmation_number_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => showDeployTicketsBrowser(context),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Catálogo de plantillas de código predefinidas',
-          icon: Icons.auto_awesome_motion_rounded,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => showPlantillasBrowser(context),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GuidedShowcase(
+              showcaseKey: _tourDocumentMenuKey,
+              step: TourCatalog.mainDocumentMenu,
+              targetPadding: const EdgeInsets.all(4),
+              child: _DocumentActionMenu(
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onOpenWizard: _openNewObjectWizard,
+                onOpenDynamicProcedure: () => _showNewProcedureDialog(context),
+                onOpenBlank: (ext) => _openBlankDocumentTab(extension: ext),
+                onOpenSqlSheet: _addSqlExecutorTab,
+                onOpenFile: () => unawaited(_pickAndOpenLocalFile()),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourNewObjectWizardKey,
+              step: TourCatalog.mainNewObjectWizard,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Nuevo objeto o plantilla Oracle / SQL',
+                icon: Icons.library_add_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => unawaited(_openNewObjectWizard()),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourExecutePlsqlKey,
+              step: TourCatalog.mainExecutePlsql,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Ejecutar objeto PL/SQL',
+                shortcutText: 'Ctrl+Shift+E',
+                icon: Icons.play_circle_outline_rounded,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => _showEjecutarLlamada(context),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourSqlExecutorKey,
+              step: TourCatalog.mainSqlExecutor,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Ejecutor de sentencias SQL / PL-SQL',
+                icon: Icons.dataset_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: _addSqlExecutorTab,
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourBatchTransferKey,
+              step: TourCatalog.mainBatchTransfer,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Transferencia por lote a uno o varios ambientes',
+                icon: Icons.sync_alt_rounded,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => showBatchTransferWindow(
+                  context,
+                  ambiente: _tabs[_activeTab].ambiente,
+                ),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourBulkBackupKey,
+              step: TourCatalog.mainBulkBackup,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Backup masivo de objetos',
+                icon: Icons.cloud_download_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => showBulkBackupWindow(
+                  context,
+                  ambiente: _tabs[_activeTab].ambiente,
+                ),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourPasteDiffKey,
+              step: TourCatalog.mainPasteDiff,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Comparar texto de origen y destino (Paste Diff)',
+                icon: Icons.difference_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: _openPasteDiff,
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourDeployTicketsKey,
+              step: TourCatalog.mainDeployTickets,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip:
+                    'Mantenimiento de tickets de pase / despliegue (Git index.txt)',
+                icon: Icons.confirmation_number_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => showDeployTicketsBrowser(context),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourTemplatesCatalogKey,
+              step: TourCatalog.mainTemplatesCatalog,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Catálogo de plantillas de código predefinidas',
+                icon: Icons.auto_awesome_motion_rounded,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => showPlantillasBrowser(context),
+              ),
+            ),
+          ],
         ),
 
         _AppBarDivider(color: barFg),
 
         // --- Grupo 3: Colaboración y Diagnóstico ---
-        _AppBarActionBtn(
-          tooltip: 'Notas y documentación markdown',
-          shortcutText: 'Ctrl+Shift+N',
-          icon: Icons.sticky_note_2_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => showNotesManager(context),
-        ),
-        _AppBarWrapper(child: NotificationsMenuButton(color: barFgSoft)),
-        _AppBarWrapper(child: AppConsoleButton(color: barFgSoft)),
-        const SizedBox(width: 4),
-        Observer(
-          builder: (_) => _UsuarioButton(
-            cdUsuario: procedimientosProvider.cdUsuario,
-            onTap: () => _showUsuarioDialog(context),
-            foreground: barFg,
-          ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GuidedShowcase(
+              showcaseKey: _tourNotesKey,
+              step: TourCatalog.mainNotes,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Notas y documentación markdown',
+                shortcutText: 'Ctrl+Shift+N',
+                icon: Icons.sticky_note_2_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => showNotesManager(context),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourNotificationsKey,
+              step: TourCatalog.mainNotifications,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarWrapper(
+                child: NotificationsMenuButton(color: barFgSoft),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourAppConsoleKey,
+              step: TourCatalog.mainAppConsole,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarWrapper(child: AppConsoleButton(color: barFgSoft)),
+            ),
+            const SizedBox(width: 4),
+            GuidedShowcase(
+              showcaseKey: _tourUserKey,
+              step: TourCatalog.mainUser,
+              targetPadding: const EdgeInsets.all(4),
+              child: Observer(
+                builder: (_) => _UsuarioButton(
+                  cdUsuario: procedimientosProvider.cdUsuario,
+                  onTap: () => _showUsuarioDialog(context),
+                  foreground: barFg,
+                ),
+              ),
+            ),
+          ],
         ),
 
         _AppBarDivider(color: barFg),
 
         // --- Grupo 4: Sistema, Sesión & Configuración ---
-        FutureBuilder<bool>(
-          future: SessionService.isRestoreEnabled(),
-          builder: (context, snapshot) {
-            final restoreOn = snapshot.data ?? true;
-            return _AppBarActionBtn(
-              tooltip: restoreOn
-                  ? 'Restaurar pestañas al iniciar: Activado'
-                  : 'Restaurar pestañas al iniciar: Desactivado',
-              icon: restoreOn
-                  ? Icons.tab_rounded
-                  : Icons.tab_unselected_rounded,
-              isActive: restoreOn,
-              activeColor: const Color(0xFF0078D4),
-              fgColor: barFg,
-              fgSoftColor: barFgSoft,
-              onPressed: () async {
-                final newValue = !restoreOn;
-                await SessionService.setRestoreEnabled(newValue);
-                if (newValue) {
-                  await SessionService.saveSession(
-                    tabs: _tabs,
-                    activeTab: _activeTab,
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GuidedShowcase(
+              showcaseKey: _tourSessionRestoreKey,
+              step: TourCatalog.mainSessionRestore,
+              targetPadding: const EdgeInsets.all(4),
+              child: FutureBuilder<bool>(
+                future: SessionService.isRestoreEnabled(),
+                builder: (context, snapshot) {
+                  final restoreOn = snapshot.data ?? true;
+                  return _AppBarActionBtn(
+                    tooltip: restoreOn
+                        ? 'Restaurar pestañas al iniciar: Activado'
+                        : 'Restaurar pestañas al iniciar: Desactivado',
+                    icon: restoreOn
+                        ? Icons.tab_rounded
+                        : Icons.tab_unselected_rounded,
+                    isActive: restoreOn,
+                    activeColor: Theme.of(context).colorScheme.primary,
+                    fgColor: barFg,
+                    fgSoftColor: barFgSoft,
+                    onPressed: () async {
+                      final newValue = !restoreOn;
+                      await SessionService.setRestoreEnabled(newValue);
+                      if (newValue) {
+                        await SessionService.saveSession(
+                          tabs: _tabs,
+                          activeTab: _activeTab,
+                        );
+                        AppToast.success(
+                          'Restauración de sesión activada (las pestañas se conservarán al salir)',
+                          duration: const Duration(seconds: 3),
+                        );
+                      } else {
+                        AppToast.info(
+                          'Restauración de sesión desactivada',
+                          duration: const Duration(seconds: 3),
+                        );
+                      }
+                      if (mounted) setState(() {});
+                    },
                   );
-                  AppToast.success(
-                    'Restauración de sesión activada (las pestañas se conservarán al salir)',
-                    duration: const Duration(seconds: 3),
-                  );
-                } else {
-                  AppToast.info(
-                    'Restauración de sesión desactivada',
-                    duration: const Duration(seconds: 3),
-                  );
-                }
-                if (mounted) setState(() {});
-              },
-            );
-          },
-        ),
-        ListenableBuilder(
-          listenable: editorThemeStore,
-          builder: (context, _) {
-            final meta = editorThemeStore.currentMeta;
-            String? cat;
-            final items = <PopupMenuEntry<String>>[];
-            for (final t in kEditorThemes) {
-              if (t.category != cat) {
-                if (cat != null) items.add(const PopupMenuDivider(height: 6));
-                items.add(
-                  PopupMenuItem<String>(
-                    enabled: false,
-                    height: 26,
-                    child: Text(
-                      t.category.toUpperCase(),
-                      style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.8,
+                },
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourThemeSelectorKey,
+              step: TourCatalog.mainThemeSelector,
+              targetPadding: const EdgeInsets.all(4),
+              child: ListenableBuilder(
+                listenable: editorThemeStore,
+                builder: (context, _) {
+                  final meta = editorThemeStore.currentMeta;
+                  String? cat;
+                  final items = <PopupMenuEntry<String>>[];
+                  for (final t in kEditorThemes) {
+                    if (t.category != cat) {
+                      if (cat != null) {
+                        items.add(const PopupMenuDivider(height: 6));
+                      }
+                      items.add(
+                        PopupMenuItem<String>(
+                          enabled: false,
+                          height: 26,
+                          child: Text(
+                            t.category.toUpperCase(),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.8,
+                            ),
+                          ),
+                        ),
+                      );
+                      cat = t.category;
+                    }
+                    final active = editorThemeStore.themeId == t.id;
+                    items.add(
+                      PopupMenuItem<String>(
+                        value: t.id,
+                        height: 36,
+                        child: Row(
+                          children: [
+                            ThemeSwatch(
+                              bg: t.swatch,
+                              accent: t.accent,
+                              size: 14,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(t.name, style: const TextStyle(fontSize: 13)),
+                            if (active) ...[
+                              const Spacer(),
+                              const Icon(Icons.check, size: 14),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  }
+                  return _AppBarActionWrapper(
+                    tooltip: 'Tema de editor: ${meta.name}',
+                    child: PopupMenuButton<String>(
+                      tooltip: '',
+                      padding: EdgeInsets.zero,
+                      offset: const Offset(0, 36),
+                      constraints: const BoxConstraints(
+                        minWidth: 220,
+                        maxWidth: 280,
+                        maxHeight: 520,
+                      ),
+                      onSelected: editorThemeStore.setTheme,
+                      itemBuilder: (_) => items,
+                      child: Center(
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Icon(
+                              Icons.palette_outlined,
+                              color: barFgSoft,
+                              size: 17,
+                            ),
+                            Positioned(
+                              right: -2,
+                              bottom: -2,
+                              child: Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: meta.swatch,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: barFg, width: 1),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                );
-                cat = t.category;
-              }
-              final active = editorThemeStore.themeId == t.id;
-              items.add(
+                  );
+                },
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourServerConfigKey,
+              step: TourCatalog.mainServerConfig,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Configurar servidor y ambientes Oracle',
+                icon: Icons.dns_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => ServerConfigDialog.show(
+                  context,
+                  onServerConfigChanged: () {
+                    AppToast.info('Dirección del servidor actualizada');
+                  },
+                ),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourGitConfigKey,
+              step: TourCatalog.mainGitConfig,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Configurar repositorio Git',
+                icon: Icons.source_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => GitRepositoryConfigDialog.show(
+                  context,
+                  onConfigChanged: () {
+                    AppToast.info(
+                      'Configuración de repositorio Git actualizada',
+                    );
+                  },
+                ),
+              ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourShortcutsKey,
+              step: TourCatalog.mainShortcuts,
+              targetPadding: const EdgeInsets.all(4),
+              child: _AppBarActionBtn(
+                tooltip: 'Atajos de teclado',
+                shortcutText: 'F1',
+                icon: Icons.keyboard_outlined,
+                fgColor: barFg,
+                fgSoftColor: barFgSoft,
+                onPressed: () => _showShortcutsHelp(context),
+              ),
+            ),
+          ],
+        ),
+        GuidedShowcase(
+          showcaseKey: _tourHelpKey,
+          step: TourCatalog.mainHelpButton,
+          targetPadding: const EdgeInsets.all(4),
+          child: _AppBarActionWrapper(
+            tooltip: 'Ayuda guiada de la barra principal',
+            child: PopupMenuButton<String>(
+              tooltip: '',
+              padding: EdgeInsets.zero,
+              offset: const Offset(0, 36),
+              onSelected: (value) async {
+                switch (value) {
+                  case 'main':
+                    _startMainShellTour(isAuto: false);
+                    break;
+                  case 'reset':
+                    await TourService.instance.resetAll();
+                    if (mounted) {
+                      AppToast.info(
+                        'Guías reiniciadas. Se mostrarán nuevamente al abrir cada pantalla o módulo.',
+                      );
+                    }
+                    break;
+                  case 'shortcuts':
+                    _showShortcutsHelp(context);
+                    break;
+                }
+              },
+              itemBuilder: (_) => const [
                 PopupMenuItem<String>(
-                  value: t.id,
+                  value: 'main',
                   height: 36,
                   child: Row(
                     children: [
-                      ThemeSwatch(bg: t.swatch, accent: t.accent, size: 14),
-                      const SizedBox(width: 8),
-                      Text(t.name, style: const TextStyle(fontSize: 13)),
-                      if (active) ...[
-                        const Spacer(),
-                        const Icon(Icons.check, size: 14),
-                      ],
-                    ],
-                  ),
-                ),
-              );
-            }
-            return _AppBarActionWrapper(
-              tooltip: 'Tema de editor: ${meta.name}',
-              child: PopupMenuButton<String>(
-                tooltip: '',
-                padding: EdgeInsets.zero,
-                offset: const Offset(0, 36),
-                constraints: const BoxConstraints(
-                  minWidth: 220,
-                  maxWidth: 280,
-                  maxHeight: 520,
-                ),
-                onSelected: editorThemeStore.setTheme,
-                itemBuilder: (_) => items,
-                child: Center(
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Icon(Icons.palette_outlined, color: barFgSoft, size: 17),
-                      Positioned(
-                        right: -2,
-                        bottom: -2,
-                        child: Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: meta.swatch,
-                            shape: BoxShape.circle,
-                            border: Border.all(color: barFg, width: 1),
-                          ),
-                        ),
+                      Icon(Icons.play_lesson_outlined, size: 16),
+                      SizedBox(width: 8),
+                      Text(
+                        'Guía de la barra principal',
+                        style: TextStyle(fontSize: 13),
                       ),
                     ],
                   ),
                 ),
+                PopupMenuDivider(height: 6),
+                PopupMenuItem<String>(
+                  value: 'reset',
+                  height: 36,
+                  child: Row(
+                    children: [
+                      Icon(Icons.restart_alt_rounded, size: 16),
+                      SizedBox(width: 8),
+                      Text(
+                        'Reiniciar todas las guías',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+                PopupMenuItem<String>(
+                  value: 'shortcuts',
+                  height: 36,
+                  child: Row(
+                    children: [
+                      Icon(Icons.keyboard_outlined, size: 16),
+                      SizedBox(width: 8),
+                      Text(
+                        'Atajos de teclado (F1)',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              child: Center(
+                child: Icon(
+                  Icons.help_outline_rounded,
+                  color: barFgSoft,
+                  size: 17,
+                ),
               ),
-            );
-          },
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Configurar servidor y ambientes Oracle',
-          icon: Icons.dns_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => ServerConfigDialog.show(
-            context,
-            onServerConfigChanged: () {
-              AppToast.info('Dirección del servidor actualizada');
-            },
+            ),
           ),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Configurar repositorio Git',
-          icon: Icons.source_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => GitRepositoryConfigDialog.show(
-            context,
-            onConfigChanged: () {
-              AppToast.info('Configuración de repositorio Git actualizada');
-            },
-          ),
-        ),
-        _AppBarActionBtn(
-          tooltip: 'Atajos de teclado',
-          shortcutText: 'F1',
-          icon: Icons.keyboard_outlined,
-          fgColor: barFg,
-          fgSoftColor: barFgSoft,
-          onPressed: () => _showShortcutsHelp(context),
         ),
         const SizedBox(width: 6),
       ],
@@ -3382,11 +3634,11 @@ class _DocumentActionMenu extends StatelessWidget {
               subtitle: 'Procedimiento almacenado estándar',
             ),
           ),
-          const PopupMenuItem(
+          PopupMenuItem(
             value: _DocMenuAction.newDynamicProcedure,
             child: _MenuRow(
               icon: Icons.flash_on_rounded,
-              iconColor: Color(0xFF0078D4),
+              iconColor: Theme.of(context).colorScheme.primary,
               label: 'Nuevo Procedimiento Dinámico',
               subtitle: 'Regla de negocio o cálculo SirWeb',
             ),

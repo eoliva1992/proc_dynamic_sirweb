@@ -5,9 +5,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/plantilla.dart';
 import '../../services/plantilla_service.dart';
+import '../../services/tour_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_host.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 import 'plantilla_editor_window.dart';
 
 /// Abre la estación de trabajo y catálogo de plantillas de código predefinidas.
@@ -513,6 +517,69 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
     }
   }
 
+  final GlobalKey _tourToolbarKey = GlobalKey();
+  final GlobalKey _tourNewBtnKey = GlobalKey();
+  final GlobalKey _tourInspectorBtnKey = GlobalKey();
+  final GlobalKey _tourSidebarKey = GlobalKey();
+  final GlobalKey _tourListKey = GlobalKey();
+  final GlobalKey _tourInspectorPanelKey = GlobalKey();
+  bool _tourActive = false;
+  bool? _sidebarOpenBeforeTour;
+  bool? _inspectorOpenBeforeTour;
+  VoidCallback? _startTourCallback;
+
+  void _handleTourBeforeStart() {
+    _sidebarOpenBeforeTour = _sidebarOpen;
+    _inspectorOpenBeforeTour = _inspectorOpen;
+    setState(() {
+      _tourActive = true;
+      _sidebarOpen = false;
+      if (_selectedPlantilla != null) {
+        _inspectorOpen = true;
+      }
+    });
+  }
+
+  void _handleTourStepChanged(int index, GlobalKey key) {
+    final wantSidebar = key == _tourSidebarKey;
+    final wantInspector =
+        key == _tourInspectorPanelKey ||
+        (_selectedPlantilla != null && (_inspectorOpenBeforeTour ?? false));
+    if (_sidebarOpen != wantSidebar || _inspectorOpen != wantInspector) {
+      setState(() {
+        _sidebarOpen = wantSidebar;
+        if (_selectedPlantilla != null) {
+          _inspectorOpen = wantInspector;
+        }
+      });
+    }
+  }
+
+  void _restoreAfterTour() {
+    final prevSidebar = _sidebarOpenBeforeTour;
+    final prevInspector = _inspectorOpenBeforeTour;
+    _sidebarOpenBeforeTour = null;
+    _inspectorOpenBeforeTour = null;
+    if (!mounted) return;
+    setState(() {
+      _tourActive = false;
+      if (prevSidebar != null) _sidebarOpen = prevSidebar;
+      if (prevInspector != null) _inspectorOpen = prevInspector;
+    });
+  }
+
+  List<GlobalKey> _buildTourKeys() {
+    final candidates = <GlobalKey>[
+      _tourNewBtnKey,
+      _tourInspectorBtnKey,
+      _tourToolbarKey,
+      _tourSidebarKey,
+      _tourListKey,
+      if (_selectedPlantilla != null) _tourInspectorPanelKey,
+    ];
+    return candidates.where((k) => k.currentContext != null).toList();
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -527,142 +594,195 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
 
     final displayItems = _filteredAndSortedItems;
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true):
-            _nuevaPlantilla,
-        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () =>
-            setState(() => _sidebarOpen = !_sidebarOpen),
-        const SingleActivator(LogicalKeyboardKey.keyI, control: true): () {
-          setState(() {
-            _inspectorOpen = !_inspectorOpen;
-            _savePreference(_prefKeyInspectorOpen, _inspectorOpen);
-          });
-        },
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
-          _searchFocus.requestFocus();
-          _searchCtrl.selection = TextSelection(
-            baseOffset: 0,
-            extentOffset: _searchCtrl.text.length,
-          );
-        },
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_sidebarOpen) {
-            setState(() => _sidebarOpen = false);
-          } else {
-            widget.close();
-          }
-        },
-      },
-      child: Center(
-        child: Material(
-          color: Colors.transparent,
-          child: Container(
-            width: dialogW,
-            height: dialogH,
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: cs.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.6),
-                width: 1.0,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
-                  blurRadius: 28,
-                  offset: const Offset(0, 10),
+    return TourHost(
+      scope: TourScope.plantillasBrowser,
+      welcomeStep: TourCatalog.welcomePlantillas,
+      onBeforeStart: _handleTourBeforeStart,
+      onStepChanged: _handleTourStepChanged,
+      onTourFinished: _restoreAfterTour,
+      onTourDismissed: _restoreAfterTour,
+      keysProvider: _buildTourKeys,
+      builder: (showcaseCtx, startTour) {
+        _startTourCallback = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true):
+                _nuevaPlantilla,
+            const SingleActivator(LogicalKeyboardKey.keyB, control: true): () =>
+                setState(() => _sidebarOpen = !_sidebarOpen),
+            const SingleActivator(LogicalKeyboardKey.keyI, control: true): () {
+              setState(() {
+                _inspectorOpen = !_inspectorOpen;
+                _savePreference(_prefKeyInspectorOpen, _inspectorOpen);
+              });
+            },
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+              _searchFocus.requestFocus();
+              _searchCtrl.selection = TextSelection(
+                baseOffset: 0,
+                extentOffset: _searchCtrl.text.length,
+              );
+            },
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_sidebarOpen) {
+                setState(() => _sidebarOpen = false);
+              } else {
+                widget.close();
+              }
+            },
+          },
+          child: Center(
+            child: Material(
+              color: Colors.transparent,
+              child: Container(
+                width: dialogW,
+                height: dialogH,
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(
+                      alpha: isDark ? 0.35 : 0.6,
+                    ),
+                    width: 1.0,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(
+                        alpha: isDark ? 0.45 : 0.12,
+                      ),
+                      blurRadius: 28,
+                      offset: const Offset(0, 10),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: Column(
-                    children: [
-                      _buildHeader(cs, divColor, isDark),
-                      _buildToolbar(cs, divColor, displayItems.length),
-                      if (_error != null) _buildErrorBanner(cs),
-                      Expanded(
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              child: _loading
-                                  ? Center(
-                                      child: SizedBox(
-                                        width: 26,
-                                        height: 26,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: cs.primary,
+                clipBehavior: Clip.antiAlias,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: Column(
+                        children: [
+                          _buildHeader(cs, divColor, isDark),
+                          GuidedShowcase(
+                            showcaseKey: _tourToolbarKey,
+                            step: TourCatalog.plantillasFilters,
+                            targetPadding: EdgeInsets.zero,
+                            child: _buildToolbar(
+                              cs,
+                              divColor,
+                              displayItems.length,
+                            ),
+                          ),
+                          if (_error != null) _buildErrorBanner(cs),
+                          Expanded(
+                            child: GuidedShowcase(
+                              showcaseKey: _tourListKey,
+                              step: TourCatalog.plantillasList,
+                              targetPadding: EdgeInsets.zero,
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    child: _loading
+                                        ? Center(
+                                            child: SizedBox(
+                                              width: 26,
+                                              height: 26,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: cs.primary,
+                                              ),
+                                            ),
+                                          )
+                                        : displayItems.isEmpty
+                                        ? _buildEmptyState(cs)
+                                        : _viewMode == PlantillaViewMode.grid
+                                        ? _buildGridView(
+                                            displayItems,
+                                            cs,
+                                            divColor,
+                                          )
+                                        : _buildListView(
+                                            displayItems,
+                                            cs,
+                                            divColor,
+                                          ),
+                                  ),
+                                  if (_inspectorOpen &&
+                                      _selectedPlantilla != null)
+                                    Container(width: 0.5, color: divColor),
+                                  if (_inspectorOpen &&
+                                      _selectedPlantilla != null)
+                                    SizedBox(
+                                      width: _inspectorWidth,
+                                      child: GuidedShowcase(
+                                        showcaseKey: _tourInspectorPanelKey,
+                                        step: TourCatalog
+                                            .plantillasInspectorPanel,
+                                        targetPadding: EdgeInsets.zero,
+                                        child: _buildInspector(
+                                          _selectedPlantilla!,
+                                          cs,
+                                          divColor,
+                                          isDark,
                                         ),
                                       ),
-                                    )
-                                  : displayItems.isEmpty
-                                  ? _buildEmptyState(cs)
-                                  : _viewMode == PlantillaViewMode.grid
-                                  ? _buildGridView(displayItems, cs, divColor)
-                                  : _buildListView(displayItems, cs, divColor),
-                            ),
-                            if (_inspectorOpen && _selectedPlantilla != null)
-                              Container(width: 0.5, color: divColor),
-                            if (_inspectorOpen && _selectedPlantilla != null)
-                              SizedBox(
-                                width: _inspectorWidth,
-                                child: _buildInspector(
-                                  _selectedPlantilla!,
-                                  cs,
-                                  divColor,
-                                  isDark,
-                                ),
+                                    ),
+                                ],
                               ),
-                          ],
-                        ),
-                      ),
-                      _buildFooter(cs, divColor, displayItems.length),
-                    ],
-                  ),
-                ),
-                // Overlay backdrop para el sidebar
-                if (_sidebarOpen)
-                  Positioned.fill(
-                    child: GestureDetector(
-                      onTap: () => setState(() => _sidebarOpen = false),
-                      child: Container(
-                        color: Colors.black.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          _buildFooter(cs, divColor, displayItems.length),
+                        ],
                       ),
                     ),
-                  ),
-                // Sidebar flotante con drawer animado
-                AnimatedPositioned(
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                  left: _sidebarOpen ? 0 : -_sidebarWidth,
-                  top: 50,
-                  bottom: 0,
-                  width: _sidebarWidth,
-                  child: Material(
-                    elevation: 12,
-                    color: isDark
-                        ? const Color(0xFF252526)
-                        : cs.surfaceContainerLowest,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        border: Border(
-                          right: BorderSide(color: divColor, width: 0.5),
+                    // Overlay backdrop para el sidebar
+                    if (_sidebarOpen)
+                      Positioned.fill(
+                        child: GestureDetector(
+                          onTap: () => setState(() => _sidebarOpen = false),
+                          child: Container(
+                            color: Colors.black.withValues(alpha: 0.35),
+                          ),
                         ),
                       ),
-                      child: _buildSidebar(cs, divColor),
+                    // Sidebar flotante con drawer animado
+                    AnimatedPositioned(
+                      duration: _tourActive
+                          ? Duration.zero
+                          : const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      left: _sidebarOpen ? 0 : -_sidebarWidth,
+                      top: 50,
+                      bottom: 0,
+                      width: _sidebarWidth,
+                      child: GuidedShowcase(
+                        showcaseKey: _tourSidebarKey,
+                        step: TourCatalog.plantillasSidebar,
+                        targetPadding: EdgeInsets.zero,
+                        child: Material(
+                          elevation: 12,
+                          color: isDark
+                              ? const Color(0xFF252526)
+                              : cs.surfaceContainerLowest,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              border: Border(
+                                right: BorderSide(color: divColor, width: 0.5),
+                              ),
+                            ),
+                            child: _buildSidebar(cs, divColor),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -752,40 +872,57 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
               ],
             ),
           ),
-          FilledButton.tonalIcon(
-            onPressed: _nuevaPlantilla,
-            icon: const Icon(Icons.add_rounded, size: 16),
-            label: const Text(
-              'Nueva plantilla',
-              style: TextStyle(fontSize: 12),
-            ),
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
+          GuidedShowcase(
+            showcaseKey: _tourNewBtnKey,
+            step: TourCatalog.plantillasBtnNew,
+            child: FilledButton.tonalIcon(
+              onPressed: _nuevaPlantilla,
+              icon: const Icon(Icons.add_rounded, size: 16),
+              label: const Text(
+                'Nueva plantilla',
+                style: TextStyle(fontSize: 12),
+              ),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
               ),
             ),
           ),
           const SizedBox(width: 8),
-          IconButton(
-            onPressed: () {
-              setState(() {
-                _inspectorOpen = !_inspectorOpen;
-                _savePreference(_prefKeyInspectorOpen, _inspectorOpen);
-              });
-            },
-            icon: Icon(
-              _inspectorOpen
-                  ? Icons.chrome_reader_mode_rounded
-                  : Icons.chrome_reader_mode_outlined,
-              size: 18,
-              color: _inspectorOpen ? cs.primary : cs.onSurfaceVariant,
+          GuidedShowcase(
+            showcaseKey: _tourInspectorBtnKey,
+            step: TourCatalog.plantillasBtnInspector,
+            child: IconButton(
+              onPressed: () {
+                setState(() {
+                  _inspectorOpen = !_inspectorOpen;
+                  _savePreference(_prefKeyInspectorOpen, _inspectorOpen);
+                });
+              },
+              icon: Icon(
+                _inspectorOpen
+                    ? Icons.chrome_reader_mode_rounded
+                    : Icons.chrome_reader_mode_outlined,
+                size: 18,
+                color: _inspectorOpen ? cs.primary : cs.onSurfaceVariant,
+              ),
+              tooltip: _inspectorOpen
+                  ? 'Ocultar inspector (Ctrl+I)'
+                  : 'Mostrar inspector (Ctrl+I)',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             ),
-            tooltip: _inspectorOpen
-                ? 'Ocultar inspector (Ctrl+I)'
-                : 'Mostrar inspector (Ctrl+I)',
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+          ),
+          const SizedBox(width: 4),
+          TourHelpButton(
+            onPressed: () => _startTourCallback?.call(),
+            tooltip: 'Ver guía del catálogo de plantillas',
+            style: TourHelpButtonStyle.headerAdaptive,
           ),
           const SizedBox(width: 4),
           IconButton(
@@ -1257,29 +1394,35 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
               children: [
                 Row(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: meta.color.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(meta.icon, size: 11, color: meta.color),
-                          const SizedBox(width: 4),
-                          Text(
-                            meta.code,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: meta.color,
+                    Flexible(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: meta.color.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(meta.icon, size: 11, color: meta.color),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                meta.code,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: meta.color,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -1301,7 +1444,7 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
                         ),
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 6),
                     Text(
                       '$lines línea${lines == 1 ? '' : 's'}',
                       style: TextStyle(
@@ -1400,19 +1543,24 @@ class _PlantillasBrowserDialogState extends State<PlantillasBrowserDialog> {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
             child: Row(
               children: [
-                Text(
-                  'ESTRUCTURA DE CÓDIGO',
-                  style: TextStyle(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.5,
-                    color: cs.onSurfaceVariant,
+                Expanded(
+                  child: Text(
+                    'ESTRUCTURA DE CÓDIGO',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.5,
+                      color: cs.onSurfaceVariant,
+                    ),
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 6),
                 InkWell(
                   onTap: () => _copiarCodigo(plantilla),
                   child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(Icons.copy_rounded, size: 12, color: cs.primary),
                       const SizedBox(width: 4),
@@ -1599,36 +1747,42 @@ class _PlantillaGridCardState extends State<_PlantillaGridCard> {
             children: [
               Row(
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: widget.meta.color.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          widget.meta.icon,
-                          size: 11,
-                          color: widget.meta.color,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          widget.meta.code,
-                          style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.bold,
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.meta.color.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            widget.meta.icon,
+                            size: 11,
                             color: widget.meta.color,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              widget.meta.code,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.bold,
+                                color: widget.meta.color,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 5,

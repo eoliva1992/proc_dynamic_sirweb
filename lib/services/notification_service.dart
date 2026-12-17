@@ -22,8 +22,54 @@ class NotificationService {
   static const String apiBasePath = '/tools/notificaciones';
   static const String devOpsPasesGroup = 'devops-pases';
 
-  // Shared http client
-  static final http.Client _httpClient = http.Client();
+  // Shared http client (sobreescribible en tests)
+  static http.Client _httpClient = http.Client();
+  static Future<String> Function()? _baseUrlProvider;
+  static Duration requestTimeout = const Duration(seconds: 20);
+
+  @visibleForTesting
+  static void configureForTesting({
+    http.Client? httpClient,
+    Future<String> Function()? baseUrlProvider,
+    String? currentUser,
+  }) {
+    if (httpClient != null) _httpClient = httpClient;
+    if (baseUrlProvider != null) _baseUrlProvider = baseUrlProvider;
+    if (currentUser != null) {
+      instance._currentUser = _normalizeGroupUser(currentUser);
+    }
+  }
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _httpClient = http.Client();
+    _baseUrlProvider = null;
+    instance._currentUser = null;
+    instance.notifications.value = [];
+    instance.unreadCount.value = 0;
+    instance.isLoading.value = false;
+    instance.lastPage = null;
+  }
+
+  Future<String> _getBaseUrl() async {
+    final override = _baseUrlProvider;
+    if (override != null) return override();
+    return ServerConfigService().getBaseUrl();
+  }
+
+  List<String> _resolveActiveGroups({String? grupo}) {
+    if (grupo != null && grupo.trim().isNotEmpty) {
+      return <String>[grupo.trim()];
+    }
+    final groups = <String>[];
+    if (_currentUser != null && _currentUser!.trim().isNotEmpty) {
+      groups.add(_currentUser!.trim());
+    }
+    if (!groups.contains(devOpsPasesGroup)) {
+      groups.add(devOpsPasesGroup);
+    }
+    return groups;
+  }
 
   HubConnection? _hub;
   String? _currentUser;
@@ -274,6 +320,53 @@ class NotificationService {
     return null;
   }
 
+  /// Indica si la notificación de Azure DevOps corresponde únicamente a una
+  /// mutación de comentarios (agregar/eliminar) que no altera las columnas de
+  /// las listas principales de Work Items o tickets de pase.
+  static bool isCommentOnlyAzureDevOpsEvent(AppNotification notif) {
+    final data = notif.data;
+    final candidates = <String>[
+      if (notif.source != null) notif.source!,
+      notif.title,
+      if (data != null) ...[
+        for (final key in const [
+          'evento',
+          'Evento',
+          'event',
+          'Event',
+          'accion',
+          'Accion',
+          'action',
+          'Action',
+          'operation',
+          'Operation',
+          'operacion',
+          'Operacion',
+          'type',
+          'Type',
+        ])
+          if (data[key] != null) data[key].toString(),
+      ],
+    ];
+    for (final raw in candidates) {
+      final normalized = raw
+          .trim()
+          .toLowerCase()
+          .replaceAll('_', '')
+          .replaceAll('-', '')
+          .replaceAll(' ', '');
+      if (normalized == 'eliminarcomentarioworkitem' ||
+          normalized == 'agregarcomentarioworkitem' ||
+          normalized == 'deleteworkitemcomment' ||
+          normalized == 'addworkitemcomment' ||
+          normalized.contains('eliminarcomentario') ||
+          normalized.contains('agregarcomentario')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static String? extractTicketId(AppNotification notif) {
     final data = notif.data;
     if (data == null) return null;
@@ -363,10 +456,7 @@ class NotificationService {
     int top = 50,
     bool soloNoLeidas = false,
   }) async {
-    final groups = <String>[
-      if (_currentUser != null && _currentUser!.isNotEmpty) _currentUser!,
-      devOpsPasesGroup,
-    ];
+    final groups = _resolveActiveGroups();
     if (groups.isEmpty) return;
 
     isLoading.value = true;
@@ -382,18 +472,35 @@ class NotificationService {
         ),
       );
 
+      final anySuccess = results.any((page) => page != null);
+      if (!anySuccess) {
+        return;
+      }
+
       final byId = <String, AppNotification>{};
-      for (final page in results) {
-        if (page == null) continue;
+      final failedGroups = <String>{};
+      for (var i = 0; i < groups.length; i++) {
+        final page = results[i];
+        if (page == null) {
+          failedGroups.add(groups[i].toLowerCase());
+          continue;
+        }
         lastPage = page;
         for (final item in page.items) {
           byId[item.id] = item;
         }
       }
 
-      // Conservar posibles notificaciones en vivo recientes no presentes aún
-      for (final existing in notifications.value) {
-        byId.putIfAbsent(existing.id, () => existing);
+      // Solo conservar ítems previos de grupos cuya consulta haya fallado
+      if (failedGroups.isNotEmpty) {
+        for (final existing in notifications.value) {
+          final existingGroup = (existing.group ?? _currentUser ?? '')
+              .trim()
+              .toLowerCase();
+          if (failedGroups.contains(existingGroup)) {
+            byId.putIfAbsent(existing.id, () => existing);
+          }
+        }
       }
 
       final merged = byId.values.toList()
@@ -412,7 +519,7 @@ class NotificationService {
     bool soloNoLeidas = false,
   }) async {
     try {
-      final baseUrl = await ServerConfigService().getBaseUrl();
+      final baseUrl = await _getBaseUrl();
       final uri = Uri.parse('$baseUrl$apiBasePath').replace(
         queryParameters: {
           'grupo': grupo,
@@ -422,7 +529,7 @@ class NotificationService {
         },
       );
 
-      final response = await _httpClient.get(uri);
+      final response = await _httpClient.get(uri).timeout(requestTimeout);
       if (response.statusCode == 200) {
         final decoded = jsonDecode(response.body);
         if (decoded is Map<String, dynamic> &&
@@ -466,7 +573,7 @@ class NotificationService {
         },
       );
 
-      final response = await _httpClient.get(uri);
+      final response = await _httpClient.get(uri).timeout(requestTimeout);
       if (response.statusCode == 200) {
         final decoded = jsonDecode(response.body);
         if (decoded is Map<String, dynamic> &&
@@ -523,7 +630,7 @@ class NotificationService {
         '$baseUrl$apiBasePath/$id',
       ).replace(queryParameters: {'grupo': effectiveGrupo});
 
-      final response = await _httpClient.get(uri);
+      final response = await _httpClient.get(uri).timeout(requestTimeout);
       if (response.statusCode == 200) {
         final decoded = jsonDecode(response.body);
         if (decoded is Map<String, dynamic> &&
@@ -559,7 +666,7 @@ class NotificationService {
       final uri = Uri.parse(
         '$baseUrl$apiBasePath/$id/marcar-leida',
       ).replace(queryParameters: {'grupo': effectiveGrupo});
-      final response = await _httpClient.post(uri);
+      final response = await _httpClient.post(uri).timeout(requestTimeout);
       if (response.statusCode != 200) {
         AppLog.instance.warning(
           'Respuesta no exitosa al marcar como leída $id: ${response.statusCode}',
@@ -602,7 +709,7 @@ class NotificationService {
         final uri = Uri.parse(
           '$baseUrl$apiBasePath/marcar-todas-leidas',
         ).replace(queryParameters: {'grupo': g});
-        final response = await _httpClient.post(uri);
+        final response = await _httpClient.post(uri).timeout(requestTimeout);
         if (response.statusCode != 200) {
           AppLog.instance.warning(
             'Respuesta no exitosa al marcar todas leídas ($g): ${response.statusCode}',
@@ -626,11 +733,11 @@ class NotificationService {
     // Sincronización REST
     final effectiveGrupo = grupo ?? _currentUser ?? '';
     try {
-      final baseUrl = await ServerConfigService().getBaseUrl();
+      final baseUrl = await _getBaseUrl();
       final uri = Uri.parse(
         '$baseUrl$apiBasePath/$id',
       ).replace(queryParameters: {'grupo': effectiveGrupo});
-      final response = await _httpClient.delete(uri);
+      final response = await _httpClient.delete(uri).timeout(requestTimeout);
       if (response.statusCode == 200) {
         return true;
       } else {
@@ -644,6 +751,261 @@ class NotificationService {
       AppLog.instance.warning('Fallo al eliminar notificación en backend: $e');
       return false;
     }
+  }
+
+  /// Elimina todas las notificaciones (o solo las leídas) del grupo indicado
+  /// en el backend vía `DELETE /tools/notificaciones?grupo=...&soloLeidas=...`.
+  ///
+  /// Si [grupo] es nulo o vacío, aplica a los grupos activos del usuario
+  /// (`_currentUser` y `devops-pases`).
+  Future<NotificationBulkDeleteResult> eliminarTodasNotificaciones({
+    String? grupo,
+    bool soloLeidas = false,
+  }) async {
+    final groupsToDelete = _resolveActiveGroups(grupo: grupo);
+    if (groupsToDelete.isEmpty) {
+      return const NotificationBulkDeleteResult(
+        success: false,
+        error: 'No se pudo determinar el grupo de notificaciones.',
+      );
+    }
+
+    try {
+      final baseUrl = await _getBaseUrl();
+      var totalEliminadas = 0;
+      String? singleGroupMessage;
+      final succeededGroups = <String>{};
+      final errors = <String>[];
+
+      for (final g in groupsToDelete) {
+        final uri = Uri.parse('$baseUrl$apiBasePath').replace(
+          queryParameters: {
+            'grupo': g,
+            'soloLeidas': soloLeidas.toString(),
+          },
+        );
+
+        final response = await _httpClient.delete(uri).timeout(requestTimeout);
+        final parsed = _parseToolResultResponse(
+          response,
+          fallbackError:
+              'Error HTTP ${response.statusCode} al eliminar notificaciones ($g).',
+        );
+
+        if (parsed.success) {
+          succeededGroups.add(g.toLowerCase());
+          totalEliminadas += parsed.cantidad;
+          if (groupsToDelete.length == 1 && parsed.message.isNotEmpty) {
+            singleGroupMessage = parsed.message;
+          }
+        } else {
+          final err =
+              parsed.error ?? 'No se pudieron eliminar las notificaciones ($g).';
+          errors.add(err);
+          AppLog.instance.warning(
+            'Error al eliminar notificaciones ($g, soloLeidas=$soloLeidas): $err',
+          );
+        }
+      }
+
+      if (succeededGroups.isNotEmpty) {
+        notifications.value = notifications.value.where((n) {
+          final notifGroup = (n.group ?? _currentUser ?? '')
+              .trim()
+              .toLowerCase();
+          final belongsToDeletedGroup =
+              succeededGroups.contains(notifGroup) ||
+              (notifGroup.isEmpty && grupo == null);
+          if (!belongsToDeletedGroup) return true;
+          if (soloLeidas) {
+            return !(n.read || n.readAt != null);
+          }
+          return false;
+        }).toList();
+        _updateUnreadCount();
+      }
+
+      if (errors.isNotEmpty) {
+        return NotificationBulkDeleteResult(
+          success: false,
+          error: errors.join(' | '),
+          cantidad: totalEliminadas,
+        );
+      }
+
+      final message =
+          singleGroupMessage ??
+          '$totalEliminadas notificación(es) eliminada(s).';
+
+      return NotificationBulkDeleteResult(
+        success: true,
+        message: message,
+        cantidad: totalEliminadas,
+      );
+    } catch (e) {
+      AppLog.instance.warning(
+        'Fallo al eliminar notificaciones en backend (soloLeidas=$soloLeidas): $e',
+      );
+      return NotificationBulkDeleteResult(
+        success: false,
+        error: 'Error de conexión al eliminar notificaciones: $e',
+      );
+    }
+  }
+
+  /// Elimina un lote de notificaciones por sus IDs en el backend vía
+  /// `POST /tools/notificaciones/eliminar-lote`.
+  ///
+  /// Si [grupo] es nulo o vacío, agrupa los [ids] según el `group` de cada
+  /// notificación cargada en memoria (usando `_currentUser` como fallback).
+  Future<NotificationBulkDeleteResult> eliminarNotificacionesPorIds({
+    String? grupo,
+    required List<String> ids,
+  }) async {
+    final cleanIds = ids
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList();
+
+    if (cleanIds.isEmpty) {
+      return const NotificationBulkDeleteResult(
+        success: false,
+        error: 'Debe proporcionar al menos un id de notificación.',
+      );
+    }
+
+    final idsByGroup = <String, List<String>>{};
+    if (grupo != null && grupo.trim().isNotEmpty) {
+      idsByGroup[grupo.trim()] = cleanIds;
+    } else {
+      final notifById = <String, AppNotification>{
+        for (final n in notifications.value) n.id: n,
+      };
+      for (final id in cleanIds) {
+        final notifGroup = notifById[id]?.group?.trim();
+        final targetGroup = (notifGroup != null && notifGroup.isNotEmpty)
+            ? notifGroup
+            : (_currentUser?.trim() ?? '');
+        if (targetGroup.isEmpty) continue;
+        idsByGroup.putIfAbsent(targetGroup, () => <String>[]).add(id);
+      }
+    }
+
+    if (idsByGroup.isEmpty) {
+      return const NotificationBulkDeleteResult(
+        success: false,
+        error: 'No se pudo determinar el grupo de las notificaciones seleccionadas.',
+      );
+    }
+
+    try {
+      final baseUrl = await _getBaseUrl();
+      final uri = Uri.parse('$baseUrl$apiBasePath/eliminar-lote');
+      var totalEliminadas = 0;
+      var totalSolicitadas = 0;
+      String? singleGroupMessage;
+      final deletedIds = <String>{};
+      final errors = <String>[];
+
+      for (final entry in idsByGroup.entries) {
+        final targetGroup = entry.key;
+        final batchIds = entry.value;
+
+        final response = await _httpClient
+            .post(
+              uri,
+              headers: const {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'grupo': targetGroup,
+                'ids': batchIds,
+              }),
+            )
+            .timeout(requestTimeout);
+
+        final parsed = _parseToolResultResponse(
+          response,
+          fallbackError:
+              'Error HTTP ${response.statusCode} al eliminar lote de notificaciones ($targetGroup).',
+        );
+
+        if (parsed.success) {
+          deletedIds.addAll(batchIds);
+          totalEliminadas += parsed.cantidad;
+          totalSolicitadas += parsed.solicitadas ?? batchIds.length;
+          if (idsByGroup.length == 1 && parsed.message.isNotEmpty) {
+            singleGroupMessage = parsed.message;
+          }
+        } else {
+          final err =
+              parsed.error ??
+              'No se pudieron eliminar las notificaciones seleccionadas ($targetGroup).';
+          errors.add(err);
+          AppLog.instance.warning(
+            'Error al eliminar lote de notificaciones ($targetGroup): $err',
+          );
+        }
+      }
+
+      if (deletedIds.isNotEmpty) {
+        notifications.value = notifications.value
+            .where((n) => !deletedIds.contains(n.id))
+            .toList();
+        _updateUnreadCount();
+      }
+
+      if (errors.isNotEmpty) {
+        return NotificationBulkDeleteResult(
+          success: false,
+          error: errors.join(' | '),
+          cantidad: totalEliminadas,
+          solicitadas: totalSolicitadas > 0 ? totalSolicitadas : cleanIds.length,
+        );
+      }
+
+      final message =
+          singleGroupMessage ??
+          '$totalEliminadas notificación(es) eliminada(s).';
+
+      return NotificationBulkDeleteResult(
+        success: true,
+        message: message,
+        cantidad: totalEliminadas,
+        solicitadas: totalSolicitadas > 0 ? totalSolicitadas : cleanIds.length,
+      );
+    } catch (e) {
+      AppLog.instance.warning(
+        'Fallo al eliminar lote de notificaciones en backend: $e',
+      );
+      return NotificationBulkDeleteResult(
+        success: false,
+        error: 'Error de conexión al eliminar notificaciones: $e',
+      );
+    }
+  }
+
+  NotificationBulkDeleteResult _parseToolResultResponse(
+    http.Response response, {
+    required String fallbackError,
+  }) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        if (response.statusCode == 200) {
+          return NotificationBulkDeleteResult.fromToolResultJson(decoded);
+        }
+        final err = decoded['error']?.toString().trim();
+        return NotificationBulkDeleteResult(
+          success: false,
+          error: (err != null && err.isNotEmpty) ? err : fallbackError,
+        );
+      }
+    } catch (_) {}
+
+    return NotificationBulkDeleteResult(
+      success: false,
+      error: fallbackError,
+    );
   }
 
   /// Limpia todo el historial de notificaciones en memoria.

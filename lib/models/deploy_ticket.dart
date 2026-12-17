@@ -86,11 +86,17 @@ class DeployTicketOrderItem {
   /// Es `null` para artefactos no divididos.
   final int? splitPart;
 
+  /// Indica si el script/artefacto está excluido de la ejecución, exportación y
+  /// preselección de push. Los elementos excluidos mantienen su posición en la
+  /// lista pero no consumen `nuOrden` (`nuOrden == 0`).
+  final bool excluido;
+
   const DeployTicketOrderItem({
     required this.categoria,
     required this.nombre,
     required this.nuOrden,
     this.splitPart,
+    this.excluido = false,
   });
 
   /// Normaliza el nombre por categoría para empatar artefactos registrados en `index.txt`
@@ -125,13 +131,28 @@ class DeployTicketOrderItem {
     int? nuOrden,
     int? splitPart,
     bool clearSplitPart = false,
+    bool? excluido,
   }) {
     return DeployTicketOrderItem(
       categoria: categoria ?? this.categoria,
       nombre: nombre ?? this.nombre,
       nuOrden: nuOrden ?? this.nuOrden,
       splitPart: clearSplitPart ? null : (splitPart ?? this.splitPart),
+      excluido: excluido ?? this.excluido,
     );
+  }
+
+  static bool _parseExcludedFlag(dynamic raw) {
+    if (raw == null) return false;
+    if (raw is bool) return raw;
+    if (raw is num) return raw != 0;
+    final s = raw.toString().trim().toLowerCase();
+    return s == 'true' ||
+        s == '1' ||
+        s == 's' ||
+        s == 'si' ||
+        s == 'y' ||
+        s == 'yes';
   }
 
   factory DeployTicketOrderItem.fromJson(dynamic json) {
@@ -144,6 +165,11 @@ class DeployTicketOrderItem {
         final v = int.tryParse(rawSplit.toString().trim());
         if (v != null && v > 0) parsedSplit = v;
       }
+      final rawExcluded =
+          json['excluido'] ??
+          json['excluded'] ??
+          json['isExcluded'] ??
+          json['is_excluded'];
       return DeployTicketOrderItem(
         categoria: (json['categoria'] ?? '').toString().trim().toUpperCase(),
         nombre: (json['nombre'] ?? '').toString().trim(),
@@ -154,6 +180,7 @@ class DeployTicketOrderItem {
                   ) ??
                   0,
         splitPart: parsedSplit,
+        excluido: _parseExcludedFlag(rawExcluded),
       );
     }
     if (json is Map) {
@@ -167,6 +194,7 @@ class DeployTicketOrderItem {
     'nombre': nombre,
     'nuOrden': nuOrden,
     if (splitPart != null) 'splitPart': splitPart,
+    if (excluido) 'excluido': true,
   };
 }
 
@@ -355,7 +383,13 @@ class DeployTicket {
           .map((e) => DeployTicketOrderItem.fromJson(e))
           .where((e) => e.categoria.isNotEmpty && e.nombre.isNotEmpty)
           .toList();
-      parsed.sort((a, b) => a.nuOrden.compareTo(b.nuOrden));
+      // Ordenar solo cuando todos los ítems activos tienen nuOrden positivo y
+      // no hay ítems excluidos (nuOrden == 0) que deban conservar su posición
+      // relativa en la lista.
+      final hasZeroOrder = parsed.any((e) => e.nuOrden <= 0 || e.excluido);
+      if (!hasZeroOrder) {
+        parsed.sort((a, b) => a.nuOrden.compareTo(b.nuOrden));
+      }
       return parsed;
     }
 
@@ -487,14 +521,15 @@ class DeployTicket {
   }
 
   /// Devuelve todos los artefactos actuales del ticket en el orden unificado de
-  /// ejecución (`nuOrden` 1-based). Si [ordenEjecucion] contiene un orden previo,
-  /// lo respeta para los elementos existentes y anexa al final cualquier artefacto
-  /// nuevo que aún no estuviera en [ordenEjecucion].
+  /// ejecución (`nuOrden` 1-based solo para activos; `0` para excluidos).
+  /// Si [ordenEjecucion] contiene un orden previo, lo respeta para los elementos
+  /// existentes (incluyendo su estado `excluido`) y anexa al final cualquier
+  /// artefacto nuevo que aún no estuviera en [ordenEjecucion].
   ///
   /// Para archivos RSQL (`.yaml`) divididos con `split_file: true`, cada grupo
   /// generado se representa como un ítem independiente (`splitPart`: 1, 2, 3...)
-  /// para que pueda ordenarse por separado. Mantiene retrocompatibilidad con
-  /// órdenes guardados previamente sin `splitPart`.
+  /// para que pueda ordenarse y excluirse por separado. Mantiene
+  /// retrocompatibilidad con órdenes guardados previamente sin `splitPart`.
   List<DeployTicketOrderItem> resolvedExecutionOrder() {
     final defaults = defaultExecutionOrder();
     if (ordenEjecucion.isEmpty) return defaults;
@@ -504,16 +539,48 @@ class DeployTicket {
       bucketsByKey.putIfAbsent(item.identityKey, () => []).add(item);
     }
 
-    final resolved = <DeployTicketOrderItem>[];
+    final indexedSaved = ordenEjecucion.asMap().entries.toList();
+    final hasNonPositiveOrder = ordenEjecucion.any((e) => e.nuOrden <= 0);
+    if (!hasNonPositiveOrder) {
+      indexedSaved.sort((a, b) {
+        final cmp = a.value.nuOrden.compareTo(b.value.nuOrden);
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+    } else {
+      // Ordenar únicamente los ítems activos con nuOrden > 0 entre sus propias
+      // posiciones, conservando los excluidos (nuOrden <= 0) en su lugar.
+      final positiveIndices = <int>[];
+      final positiveItems = <MapEntry<int, DeployTicketOrderItem>>[];
+      for (var i = 0; i < indexedSaved.length; i++) {
+        if (indexedSaved[i].value.nuOrden > 0) {
+          positiveIndices.add(i);
+          positiveItems.add(indexedSaved[i]);
+        }
+      }
+      positiveItems.sort((a, b) {
+        final cmp = a.value.nuOrden.compareTo(b.value.nuOrden);
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+      for (var k = 0; k < positiveIndices.length; k++) {
+        indexedSaved[positiveIndices[k]] = positiveItems[k];
+      }
+    }
+    final sortedSaved = indexedSaved.map((e) => e.value).toList();
 
-    final sortedSaved = List<DeployTicketOrderItem>.from(ordenEjecucion)
-      ..sort((a, b) => a.nuOrden.compareTo(b.nuOrden));
+    final resolved = <DeployTicketOrderItem>[];
+    var nextActiveOrder = 1;
+    int assignOrder(bool excluded) => excluded ? 0 : nextActiveOrder++;
 
     for (final saved in sortedSaved) {
       final bucket = bucketsByKey[saved.identityKey];
       if (bucket != null && bucket.isNotEmpty) {
         final match = bucket.removeAt(0);
-        resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+        resolved.add(
+          match.copyWith(
+            nuOrden: assignOrder(saved.excluido),
+            excluido: saved.excluido,
+          ),
+        );
         continue;
       }
 
@@ -530,7 +597,12 @@ class DeployTicket {
             final partBucket = bucketsByKey[item.identityKey];
             if (partBucket != null && partBucket.isNotEmpty) {
               final match = partBucket.removeAt(0);
-              resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+              resolved.add(
+                match.copyWith(
+                  nuOrden: assignOrder(saved.excluido),
+                  excluido: saved.excluido,
+                ),
+              );
             }
           }
         } else {
@@ -539,7 +611,12 @@ class DeployTicket {
           final baseBucket = bucketsByKey[saved.baseIdentityKey];
           if (baseBucket != null && baseBucket.isNotEmpty) {
             final match = baseBucket.removeAt(0);
-            resolved.add(match.copyWith(nuOrden: resolved.length + 1));
+            resolved.add(
+              match.copyWith(
+                nuOrden: assignOrder(saved.excluido),
+                excluido: saved.excluido,
+              ),
+            );
           }
         }
       }
@@ -549,11 +626,19 @@ class DeployTicket {
       final bucket = bucketsByKey[item.identityKey];
       if (bucket != null && bucket.isNotEmpty) {
         final remaining = bucket.removeAt(0);
-        resolved.add(remaining.copyWith(nuOrden: resolved.length + 1));
+        resolved.add(
+          remaining.copyWith(nuOrden: assignOrder(false), excluido: false),
+        );
       }
     }
 
     return resolved;
+  }
+
+  /// Devuelve únicamente los ítems activos (`!excluido`) del orden de ejecución,
+  /// con su `nuOrden` 1-based consecutivo listo para exportación y push.
+  List<DeployTicketOrderItem> activeExecutionOrder() {
+    return resolvedExecutionOrder().where((e) => !e.excluido).toList();
   }
 
   /// Orden por defecto basado en la secuencia estándar por categoría:
@@ -672,7 +757,7 @@ class DeployTicket {
 
       switch (key) {
         case 'V':
-          parsedVersion = int.tryParse(val) ?? 1;
+          parsedVersion = int.tryParse(val) ?? parsedVersion;
           break;
         case 'AUT':
           parsedAutoriza = val;
@@ -687,10 +772,10 @@ class DeployTicket {
           parsedNumeroSolicitud = val;
           break;
         case 'DB':
-          parsedDb = val;
+          parsedDb = val.toUpperCase();
           break;
         case 'DBD':
-          parsedDbd = val;
+          parsedDbd = val.toUpperCase();
           break;
         case 'RN':
           _addCommaSeparated(reglasNegocio, val);
@@ -720,11 +805,19 @@ class DeployTicket {
           _addScriptsCommaSeparated(bloqueLogico, val);
           break;
         case 'ORDEN':
+          var nextActiveOrder = 1;
           for (final entry in val.split(',')) {
-            final sep = entry.indexOf('|');
+            var rawEntry = entry.trim();
+            if (rawEntry.isEmpty) continue;
+            var excluded = false;
+            if (rawEntry.startsWith('!')) {
+              excluded = true;
+              rawEntry = rawEntry.substring(1).trim();
+            }
+            final sep = rawEntry.indexOf('|');
             if (sep <= 0) continue;
-            final cat = entry.substring(0, sep).trim().toUpperCase();
-            var name = entry.substring(sep + 1).trim();
+            final cat = rawEntry.substring(0, sep).trim().toUpperCase();
+            var name = rawEntry.substring(sep + 1).trim();
             int? splitPart;
             if (cat == 'RSQL') {
               final partMatch = RegExp(
@@ -744,8 +837,9 @@ class DeployTicket {
                 DeployTicketOrderItem(
                   categoria: cat,
                   nombre: name,
-                  nuOrden: ordenEjecucion.length + 1,
+                  nuOrden: excluded ? 0 : nextActiveOrder++,
                   splitPart: splitPart,
+                  excluido: excluded,
                 ),
               );
             }
@@ -895,7 +989,8 @@ class DeployTicket {
           final splitSuffix = (cat == 'RSQL' && item.splitPart != null)
               ? '#P${item.splitPart}'
               : '';
-          return '$cat|$cleanName$splitSuffix';
+          final excludedPrefix = item.excluido ? '!' : '';
+          return '$excludedPrefix$cat|$cleanName$splitSuffix';
         }
 
         sb.writeln('ORDEN:${resolvedOrder.map(formatOrderItem).join(',')}');

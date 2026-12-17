@@ -26,16 +26,26 @@ class AzureDevOpsService {
 
   /// Caché en memoria de metadatos por `workItemType` (normalizado en minúsculas).
   final Map<String, AzureDevOpsWorkItemTypeMetadata> _metadataByTypeCache = {};
+
+  /// Caché en memoria de metadatos segmentada por `(project, workItemType)`.
+  final Map<String, AzureDevOpsWorkItemTypeMetadata>
+  _metadataByProjectAndTypeCache = {};
   final Set<String> _inFlightTypePrefetches = {};
+  final Map<String, Future<AzureDevOpsWorkItemTypeMetadata>>
+  _inFlightMetadataRequests = {};
 
   /// Caché en memoria del listado real de estados por combinación normalizada de `workItemTypes`.
   final Map<String, List<AzureDevOpsWorkItemStateOption>> _statesByTypesCache =
       {};
+  final Map<String, Future<List<AzureDevOpsWorkItemStateOption>>>
+  _inFlightStatesRequests = {};
 
   /// Caché en memoria de los tipos de Work Item configurados en Azure DevOps,
   /// segmentada por `(project, incluirDeshabilitados)`.
   final Map<String, List<AzureDevOpsWorkItemTypeOption>>
   _workItemTypesByProjectCache = {};
+  final Map<String, Future<List<AzureDevOpsWorkItemTypeOption>>>
+  _inFlightTypesRequests = {};
 
   /// Permite inyectar un cliente HTTP en pruebas unitarias.
   static void setHttpClientForTesting(http.Client? client) {
@@ -45,13 +55,20 @@ class AzureDevOpsService {
   /// Limpia la caché de metadatos por tipo (útil en pruebas unitarias).
   void clearMetadataCacheForTesting() {
     _metadataByTypeCache.clear();
+    _metadataByProjectAndTypeCache.clear();
     _inFlightTypePrefetches.clear();
+    _inFlightMetadataRequests.clear();
     _statesByTypesCache.clear();
+    _inFlightStatesRequests.clear();
     _workItemTypesByProjectCache.clear();
+    _inFlightTypesRequests.clear();
   }
 
   static String _normalizeWorkItemTypeKey(String? workItemType) =>
       (workItemType ?? '').trim().toLowerCase();
+
+  static String _projectAndTypeCacheKey(String? project, String workItemType) =>
+      '${(project ?? '').trim().toLowerCase()}::${_normalizeWorkItemTypeKey(workItemType)}';
 
   /// Retorna los metadatos cacheados para un `workItemType`, o `null` si aún no se han consultado.
   AzureDevOpsWorkItemTypeMetadata? getCachedMetadataForType(
@@ -260,6 +277,8 @@ class AzureDevOpsService {
 
   /// `GET /tools/azure-devops/pases-registrados`
   Future<PasesConsolidadosResult> getPasesRegistrados({
+    String? project,
+    String? projects,
     String? tipoSolicitud,
     String? databaseDestino,
     String? notificarUsuario,
@@ -277,6 +296,13 @@ class AzureDevOpsService {
         'top': top.toString(),
         'pagina': pagina.toString(),
       };
+      final cleanProjects = projects?.trim() ?? '';
+      final cleanProject = project?.trim() ?? '';
+      if (cleanProjects.isNotEmpty) {
+        params['projects'] = cleanProjects;
+      } else if (cleanProject.isNotEmpty) {
+        params['project'] = cleanProject;
+      }
       if (tipoSolicitud != null && tipoSolicitud.trim().isNotEmpty) {
         params['tipoSolicitud'] = tipoSolicitud.trim();
       }
@@ -350,6 +376,7 @@ class AzureDevOpsService {
   /// `GET /tools/azure-devops/workitems-pase`
   Future<List<AzureDevOpsWorkItemSummary>> getWorkItemsPase({
     String? project,
+    String? projects,
     String? estados,
     String? excluirEstados,
     String? workItemTypes,
@@ -363,8 +390,12 @@ class AzureDevOpsService {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final params = <String, String>{'top': top.toString()};
-      if (project != null && project.trim().isNotEmpty) {
-        params['project'] = project.trim();
+      final cleanProjects = projects?.trim() ?? '';
+      final cleanProject = project?.trim() ?? '';
+      if (cleanProjects.isNotEmpty) {
+        params['projects'] = cleanProjects;
+      } else if (cleanProject.isNotEmpty) {
+        params['project'] = cleanProject;
       }
       if (estados != null && estados.trim().isNotEmpty) {
         params['estados'] = estados.trim();
@@ -583,6 +614,42 @@ class AzureDevOpsService {
     }, contexto: 'agregar comentario Work Item #$workItemId');
   }
 
+  /// `DELETE /tools/azure-devops/workitems/{workItemId}/comentarios/{commentId}`
+  Future<void> eliminarComentario(
+    int workItemId,
+    int commentId, {
+    String? usuarioEjecuta,
+    String? ticketDespliegueId,
+    bool notificarInvolucrados = true,
+  }) async {
+    if (commentId <= 0) {
+      throw const AzureDevOpsApiException(
+        'ID de comentario inválido para eliminar.',
+      );
+    }
+
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{
+        'usuarioEjecuta': resolveUsuarioEjecuta(usuarioEjecuta),
+        'notificarInvolucrados': notificarInvolucrados.toString(),
+      };
+      if (ticketDespliegueId != null && ticketDespliegueId.trim().isNotEmpty) {
+        params['ticketDespliegueId'] = ticketDespliegueId.trim();
+      }
+      final uri = Uri.parse(
+        '$base/workitems/$workItemId/comentarios/$commentId',
+      ).replace(queryParameters: params);
+
+      final headers = await _buildHeaders();
+      final response = await _client.delete(uri, headers: headers);
+      if (response.statusCode == 204 && response.body.trim().isEmpty) {
+        return;
+      }
+      _parseToolResult(response, markAuthOnFailure: true);
+    }, contexto: 'eliminar comentario #$commentId del Work Item #$workItemId');
+  }
+
   // ── 3.9. Actualizar campos, reasignar o gestionar tags (PATCH) ───────────
 
   /// `PATCH /tools/azure-devops/workitems/{workItemId}`
@@ -719,9 +786,79 @@ class AzureDevOpsService {
       final typeKey = _normalizeWorkItemTypeKey(metadata.workItemType);
       if (typeKey.isNotEmpty) {
         _metadataByTypeCache[typeKey] = metadata;
+        _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
+              metadata.project,
+              metadata.workItemType,
+            )] =
+            metadata;
       }
       return metadata;
     }, contexto: 'obtener metadatos Work Item #$workItemId');
+  }
+
+  /// `GET /tools/azure-devops/workitem-types/metadata?workItemType={workItemType}&project={project}`
+  ///
+  /// Consulta los metadatos (estados y campos válidos) de un tipo de Work Item
+  /// antes de crearlo o al editarlo, con caché en memoria segmentada por
+  /// `(project, workItemType)`.
+  Future<AzureDevOpsWorkItemTypeMetadata> getWorkItemTypeMetadata({
+    required String workItemType,
+    String? project,
+    bool forceRefresh = false,
+  }) async {
+    final cleanType = workItemType.trim();
+    if (cleanType.isEmpty) {
+      throw Exception('Debes especificar un tipo de Work Item.');
+    }
+    final cleanProject = project?.trim() ?? '';
+    final cacheKey = _projectAndTypeCacheKey(cleanProject, cleanType);
+    if (!forceRefresh && _metadataByProjectAndTypeCache.containsKey(cacheKey)) {
+      return _metadataByProjectAndTypeCache[cacheKey]!;
+    }
+    if (!forceRefresh && _inFlightMetadataRequests.containsKey(cacheKey)) {
+      return _inFlightMetadataRequests[cacheKey]!;
+    }
+
+    final future = SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{'workItemType': cleanType};
+      if (cleanProject.isNotEmpty) {
+        params['project'] = cleanProject;
+      }
+      final uri = Uri.parse(
+        '$base/workitem-types/metadata',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      final metadata = AzureDevOpsWorkItemTypeMetadata.fromJson(map);
+      _metadataByProjectAndTypeCache[cacheKey] = metadata;
+      if (metadata.workItemType.trim().isNotEmpty) {
+        final resolvedKey = _projectAndTypeCacheKey(
+          metadata.project.trim().isNotEmpty ? metadata.project : cleanProject,
+          metadata.workItemType,
+        );
+        _metadataByProjectAndTypeCache[resolvedKey] = metadata;
+        final typeKey = _normalizeWorkItemTypeKey(metadata.workItemType);
+        if (typeKey.isNotEmpty) {
+          _metadataByTypeCache[typeKey] = metadata;
+        }
+      }
+      return metadata;
+    }, contexto: 'obtener metadatos del tipo "$cleanType"');
+
+    _inFlightMetadataRequests[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightMetadataRequests[cacheKey], future)) {
+        _inFlightMetadataRequests.remove(cacheKey);
+      }
+    }
   }
 
   /// `GET /tools/azure-devops/projects`
@@ -826,8 +963,11 @@ class AzureDevOpsService {
     if (!forceRefresh && _statesByTypesCache.containsKey(cacheKey)) {
       return _statesByTypesCache[cacheKey]!;
     }
+    if (!forceRefresh && _inFlightStatesRequests.containsKey(cacheKey)) {
+      return _inFlightStatesRequests[cacheKey]!;
+    }
 
-    return SirwebService.guardRequest(() async {
+    final future = SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final params = <String, String>{};
       if (cleanProject.isNotEmpty) {
@@ -859,6 +999,15 @@ class AzureDevOpsService {
       _statesByTypesCache[cacheKey] = states;
       return states;
     }, contexto: 'obtener estados de Work Items en Azure DevOps');
+
+    _inFlightStatesRequests[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightStatesRequests[cacheKey], future)) {
+        _inFlightStatesRequests.remove(cacheKey);
+      }
+    }
   }
 
   /// `GET /tools/azure-devops/workitem-types`
@@ -878,8 +1027,11 @@ class AzureDevOpsService {
     if (!forceRefresh && _workItemTypesByProjectCache.containsKey(cacheKey)) {
       return _workItemTypesByProjectCache[cacheKey]!;
     }
+    if (!forceRefresh && _inFlightTypesRequests.containsKey(cacheKey)) {
+      return _inFlightTypesRequests[cacheKey]!;
+    }
 
-    return SirwebService.guardRequest(() async {
+    final future = SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final queryParams = <String, String>{};
       if (cleanProject.isNotEmpty) {
@@ -918,8 +1070,200 @@ class AzureDevOpsService {
       _workItemTypesByProjectCache[cacheKey] = types;
       return types;
     }, contexto: 'obtener tipos de Work Items en Azure DevOps');
+
+    _inFlightTypesRequests[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightTypesRequests[cacheKey], future)) {
+        _inFlightTypesRequests.remove(cacheKey);
+      }
+    }
+  }
+
+  /// Consulta los tipos de Work Item de múltiples proyectos en paralelo y los
+  /// fusiona/deduplica por nombre (case-insensitive), combinando también sus
+  /// estados embebidos.
+  Future<List<AzureDevOpsWorkItemTypeOption>> getWorkItemTypesForProjects(
+    List<String> projects, {
+    bool incluirDeshabilitados = false,
+    bool forceRefresh = false,
+  }) async {
+    final normalized = <String>[];
+    final seenProj = <String>{};
+    for (final p in projects) {
+      final clean = p.trim();
+      if (clean.isNotEmpty &&
+          clean != '*' &&
+          seenProj.add(clean.toLowerCase())) {
+        normalized.add(clean);
+      }
+    }
+    if (normalized.isEmpty) {
+      return getWorkItemTypes(
+        incluirDeshabilitados: incluirDeshabilitados,
+        forceRefresh: forceRefresh,
+      );
+    }
+    if (normalized.length == 1) {
+      return getWorkItemTypes(
+        project: normalized.first,
+        incluirDeshabilitados: incluirDeshabilitados,
+        forceRefresh: forceRefresh,
+      );
+    }
+
+    final lists = await Future.wait(
+      normalized.map((proj) async {
+        try {
+          return await getWorkItemTypes(
+            project: proj,
+            incluirDeshabilitados: incluirDeshabilitados,
+            forceRefresh: forceRefresh,
+          );
+        } catch (_) {
+          return const <AzureDevOpsWorkItemTypeOption>[];
+        }
+      }),
+    );
+
+    final mergedByLower = <String, AzureDevOpsWorkItemTypeOption>{};
+    final statesByTypeLower =
+        <String, Map<String, AzureDevOpsWorkItemStateOption>>{};
+
+    for (final list in lists) {
+      for (final opt in list) {
+        final key = opt.name.trim().toLowerCase();
+        if (key.isEmpty) continue;
+        mergedByLower.putIfAbsent(key, () => opt);
+        final stateMap = statesByTypeLower.putIfAbsent(key, () => {});
+        for (final st in opt.states) {
+          final stKey = st.name.trim().toLowerCase();
+          if (stKey.isNotEmpty) {
+            stateMap.putIfAbsent(stKey, () => st);
+          }
+        }
+      }
+    }
+
+    final result = <AzureDevOpsWorkItemTypeOption>[];
+    for (final entry in mergedByLower.entries) {
+      final base = entry.value;
+      final mergedStates =
+          statesByTypeLower[entry.key]?.values.toList() ?? const [];
+      result.add(
+        AzureDevOpsWorkItemTypeOption(
+          name: base.name,
+          description: base.description,
+          color: base.color,
+          iconUrl: base.iconUrl,
+          isDisabled: base.isDisabled,
+          states: mergedStates,
+        ),
+      );
+    }
+    return result;
+  }
+
+  /// Consulta estados de Work Items para múltiples proyectos en paralelo y los
+  /// fusiona/deduplica por nombre (case-insensitive).
+  Future<List<AzureDevOpsWorkItemStateOption>> getWorkItemStatesForProjects(
+    List<String> projects, {
+    String? workItemTypes,
+    bool forceRefresh = false,
+  }) async {
+    final normalized = <String>[];
+    final seenProj = <String>{};
+    for (final p in projects) {
+      final clean = p.trim();
+      if (clean.isNotEmpty &&
+          clean != '*' &&
+          seenProj.add(clean.toLowerCase())) {
+        normalized.add(clean);
+      }
+    }
+    if (normalized.isEmpty) {
+      return getWorkItemStates(
+        workItemTypes: workItemTypes,
+        forceRefresh: forceRefresh,
+      );
+    }
+    if (normalized.length == 1) {
+      return getWorkItemStates(
+        project: normalized.first,
+        workItemTypes: workItemTypes,
+        forceRefresh: forceRefresh,
+      );
+    }
+
+    final lists = await Future.wait(
+      normalized.map((proj) async {
+        try {
+          return await getWorkItemStates(
+            project: proj,
+            workItemTypes: workItemTypes,
+            forceRefresh: forceRefresh,
+          );
+        } catch (_) {
+          return const <AzureDevOpsWorkItemStateOption>[];
+        }
+      }),
+    );
+
+    final merged = <String, AzureDevOpsWorkItemStateOption>{};
+    for (final list in lists) {
+      for (final st in list) {
+        final key = st.name.trim().toLowerCase();
+        if (key.isNotEmpty) {
+          merged.putIfAbsent(key, () => st);
+        }
+      }
+    }
+    return merged.values.toList();
   }
   // ── 3.11. Adjuntar archivo a un Work Item ────────────────────────────────
+
+  /// `POST /tools/azure-devops/adjuntos/subir`
+  ///
+  /// Sube un archivo/imagen al storage de adjuntos de Azure DevOps y devuelve
+  /// su URL sin vincularlo a la pestaña Attachments ni modificar el Work Item
+  /// (ideal para imágenes inline en campos HTML como Certificación o Descripción).
+  Future<AzureDevOpsAttachmentSummary> uploadInlineAttachment({
+    required String fileName,
+    required Uint8List bytes,
+    String? project,
+    int? workItemId,
+    String? usuarioEjecuta,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse('$base/adjuntos/subir');
+      final headers = await _buildHeaders();
+
+      final request = http.MultipartRequest('POST', uri);
+      request.headers.addAll(headers);
+      request.fields['fileName'] = fileName;
+      request.fields['usuarioEjecuta'] = resolveUsuarioEjecuta(usuarioEjecuta);
+      if (project != null && project.trim().isNotEmpty) {
+        request.fields['project'] = project.trim();
+      }
+      if (workItemId != null && workItemId > 0) {
+        request.fields['workItemId'] = workItemId.toString();
+      }
+      request.files.add(
+        http.MultipartFile.fromBytes('file', bytes, filename: fileName),
+      );
+
+      final streamed = await _client.send(request);
+      final response = await http.Response.fromStream(streamed);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : <String, dynamic>{};
+      return AzureDevOpsAttachmentSummary.fromJson(map);
+    }, contexto: 'subir imagen inline "$fileName"');
+  }
 
   /// `POST /tools/azure-devops/workitems/{workItemId}/adjuntos`
   Future<AzureDevOpsAttachmentSummary> uploadAttachment(
@@ -930,6 +1274,7 @@ class AzureDevOpsService {
     String? comentario,
     int? expectedRev,
     bool notificarInvolucrados = true,
+    String? project,
   }) async {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
@@ -947,6 +1292,9 @@ class AzureDevOpsService {
       }
       if (expectedRev != null) {
         request.fields['expectedRev'] = expectedRev.toString();
+      }
+      if (project != null && project.trim().isNotEmpty) {
+        request.fields['project'] = project.trim();
       }
       request.files.add(
         http.MultipartFile.fromBytes('file', bytes, filename: fileName),
@@ -969,6 +1317,7 @@ class AzureDevOpsService {
   Future<Uint8List> downloadAttachment(
     String attachmentId, {
     String? fileName,
+    String? project,
   }) async {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
@@ -976,6 +1325,9 @@ class AzureDevOpsService {
       final params = <String, String>{};
       if (fileName != null && fileName.trim().isNotEmpty) {
         params['fileName'] = fileName.trim();
+      }
+      if (project != null && project.trim().isNotEmpty) {
+        params['project'] = project.trim();
       }
       final uri = Uri.parse(
         '$base/adjuntos/$encodedId',

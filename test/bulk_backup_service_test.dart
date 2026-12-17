@@ -127,7 +127,65 @@ void main() {
     expect(script, contains('WHEN MATCHED THEN UPDATE'));
     expect(script, contains('WHEN NOT MATCHED THEN INSERT'));
     expect(script, contains("q'[BEGIN dbms_output.put_line('ok'); END;]'"));
+    expect(script, contains('-- Usuario       : USER1'));
+    expect(script, contains('-- UltimoUsuario : -'));
     expect(script, isNot(contains('COMMIT;')));
+  });
+
+  test(
+    'incluye el usuario que actualizó por última vez en los comentarios del backup',
+    () {
+      const procedure = Procedimiento(
+        cdProcedimiento: 'AUT_VIG_MINIMA_INCENDIO',
+        deTexto: 'BEGIN NULL; END;',
+        inConfiguracion: 'A',
+        version: 18,
+        stProcedimiento: '1',
+        cdUsuario: '  JPEREZ  ',
+      );
+
+      final script = BulkBackupService.buildDynamicScript(
+        procedure,
+        'Demo',
+        'EOLIVA',
+      );
+
+      expect(script, contains('-- Usuario       : EOLIVA'));
+      expect(script, contains('-- UltimoUsuario : JPEREZ'));
+
+      final meta = <String, String>{};
+      for (final m in RegExp(
+        r'^--\s*(\w+)\s*:\s*(.+)$',
+        multiLine: true,
+      ).allMatches(script)) {
+        meta[m.group(1)!.trim().toLowerCase()] = m.group(2)!.trim();
+      }
+      expect(meta['procedimiento'], 'AUT_VIG_MINIMA_INCENDIO');
+      expect(meta['ambiente'], 'Demo');
+      expect(meta['version'], '18');
+      expect(meta['config'], 'A');
+      expect(meta['usuario'], 'EOLIVA');
+      expect(meta['ultimousuario'], 'JPEREZ');
+    },
+  );
+
+  test('usa guion cuando cdUsuario del procedimiento es vacío', () {
+    const procedure = Procedimiento(
+      cdProcedimiento: 'P_VACIO',
+      deTexto: 'BEGIN NULL; END;',
+      inConfiguracion: 'D',
+      version: 1,
+      stProcedimiento: '1',
+      cdUsuario: '   ',
+    );
+
+    final script = BulkBackupService.buildDynamicScript(
+      procedure,
+      'Desa',
+      'EOLIVA',
+    );
+
+    expect(script, contains('-- UltimoUsuario : -'));
   });
 
   test('quita acentos de los nombres de archivo', () {
@@ -230,20 +288,23 @@ void main() {
       expect(script, isNot(contains('INSERT INTO')));
     });
 
-    test('BulkBackupConfig serializa dynamicScriptMode y usa merge por defecto', () {
-      const defaultConfig = BulkBackupConfig();
-      expect(defaultConfig.dynamicScriptMode, DynamicScriptMode.merge);
+    test(
+      'BulkBackupConfig serializa dynamicScriptMode y usa merge por defecto',
+      () {
+        const defaultConfig = BulkBackupConfig();
+        expect(defaultConfig.dynamicScriptMode, DynamicScriptMode.merge);
 
-      final parsedLegacy = BulkBackupConfig.fromJson(const {
-        'includeSpec': true,
-      });
-      expect(parsedLegacy.dynamicScriptMode, DynamicScriptMode.merge);
+        final parsedLegacy = BulkBackupConfig.fromJson(const {
+          'includeSpec': true,
+        });
+        expect(parsedLegacy.dynamicScriptMode, DynamicScriptMode.merge);
 
-      final custom = defaultConfig.copyWith(
-        dynamicScriptMode: DynamicScriptMode.update,
-      );
-      final roundTrip = BulkBackupConfig.fromJson(custom.toJson());
-      expect(roundTrip.dynamicScriptMode, DynamicScriptMode.update);
-    });
+        final custom = defaultConfig.copyWith(
+          dynamicScriptMode: DynamicScriptMode.update,
+        );
+        final roundTrip = BulkBackupConfig.fromJson(custom.toJson());
+        expect(roundTrip.dynamicScriptMode, DynamicScriptMode.update);
+      },
+    );
   });
 }

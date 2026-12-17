@@ -162,6 +162,9 @@ class SchemaService {
       return _caches[env]!;
     } catch (e) {
       status.value = SchemaLoadStatus.error;
+      // Consume el error del completer si nadie más se suscribió a `completer.future`,
+      // evitando "Unhandled Exception" en entornos donde solo el invocador original captura el error.
+      completer.future.ignore();
       completer.completeError(e);
       rethrow;
     } finally {
@@ -1145,6 +1148,18 @@ class SchemaService {
   @visibleForTesting
   void overrideCacheForTesting(String ambiente, SchemaMetadata metadata) {
     _caches[_env(ambiente)] = metadata;
+  }
+
+  /// Permite inyectar claves primarias en caché directamente para tests.
+  @visibleForTesting
+  void overridePrimaryKeysForTesting(
+    String tableName,
+    List<String> primaryKeys, {
+    String? ambiente,
+  }) {
+    _pkCache[_pkKey(_env(ambiente), tableName)] = List<String>.from(
+      primaryKeys,
+    );
   }
 
   // ── Internos: servidor ─────────────────────────────────────────────────────

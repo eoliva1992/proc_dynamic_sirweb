@@ -200,3 +200,56 @@ class NotificationPageResponse {
     );
   }
 }
+
+/// Resultado estructurado del contrato `ToolResult` para operaciones
+/// de eliminación masiva o por lote de notificaciones.
+class NotificationBulkDeleteResult {
+  final bool success;
+  final String message;
+  final String? error;
+  final int cantidad;
+  final int? solicitadas;
+
+  const NotificationBulkDeleteResult({
+    required this.success,
+    this.message = '',
+    this.error,
+    this.cantidad = 0,
+    this.solicitadas,
+  });
+
+  factory NotificationBulkDeleteResult.fromToolResultJson(
+    Map<String, dynamic> json,
+  ) {
+    final isSuccess = json['success'] == true;
+    final data = json['data'] is Map
+        ? Map<String, dynamic>.from(json['data'] as Map)
+        : null;
+
+    int? parseInt(dynamic value) {
+      if (value is int) return value;
+      if (value is num) return value.toInt();
+      if (value is String) return int.tryParse(value);
+      return null;
+    }
+
+    final cantidad = parseInt(data?['cantidad']) ?? 0;
+    final solicitadas = parseInt(data?['solicitadas']);
+    final message = json['message']?.toString().trim() ?? '';
+    final error = json['error']?.toString().trim();
+
+    return NotificationBulkDeleteResult(
+      success: isSuccess,
+      message: message,
+      error: isSuccess
+          ? null
+          : (error != null && error.isNotEmpty
+                ? error
+                : (message.isNotEmpty
+                      ? message
+                      : 'No se pudieron eliminar las notificaciones.')),
+      cantidad: cantidad,
+      solicitadas: solicitadas,
+    );
+  }
+}

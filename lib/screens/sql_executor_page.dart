@@ -16,8 +16,12 @@ import '../providers/procedimientos_provider.dart';
 import '../services/backup_service.dart';
 import '../services/local_file_service.dart';
 import '../services/sql_executor_state_controller.dart';
+import '../services/tour_service.dart';
 import '../widgets/constellation_background.dart' show ConstellationDialogTitle;
 import '../widgets/editor_split_container.dart';
+import '../widgets/guided_tour/tour_catalog.dart';
+import '../widgets/guided_tour/tour_host.dart';
+import '../widgets/guided_tour/tour_tooltip_card.dart';
 import '../widgets/monaco_editor_widget.dart';
 import '../widgets/monaco_snippets.dart' show jumpSnippetPlaceholder;
 import '../widgets/plsql_tables.dart' show extractSqlTables;
@@ -42,6 +46,8 @@ class SqlExecutorPage extends StatefulWidget {
     this.onCodeChanged,
     this.onFilePathChanged,
     this.onDirtyChanged,
+    this.onRegisterTourStarter,
+    this.isActiveTab = false,
   });
 
   final String ambiente;
@@ -65,6 +71,12 @@ class SqlExecutorPage extends StatefulWidget {
   /// Notifica si el contenido actual tiene modificaciones sin guardar.
   final ValueChanged<bool>? onDirtyChanged;
 
+  /// Registra el callback para iniciar el tour de esta pestaña desde el botón `?`.
+  final ValueChanged<VoidCallback?>? onRegisterTourStarter;
+
+  /// Indica si esta pestaña es actualmente la activa.
+  final bool isActiveTab;
+
   @override
   State<SqlExecutorPage> createState() => _SqlExecutorPageState();
 }
@@ -81,10 +93,82 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
   late String _savedBaselineText;
   bool _isDirty = false;
 
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourExecuteKey = GlobalKey();
+  final GlobalKey _tourRunAllKey = GlobalKey();
+  final GlobalKey _tourExplainKey = GlobalKey();
+  final GlobalKey _tourNewFileKey = GlobalKey();
+  final GlobalKey _tourOpenFileKey = GlobalKey();
+  final GlobalKey _tourSaveFileKey = GlobalKey();
+  final GlobalKey _tourSaveAsKey = GlobalKey();
+  final GlobalKey _tourRevealKey = GlobalKey();
+  final GlobalKey _tourSnippetsKey = GlobalKey();
+  final GlobalKey _tourPlantillasKey = GlobalKey();
+  final GlobalKey _tourShortcutsKey = GlobalKey();
+  final GlobalKey _tourLimitsKey = GlobalKey();
+  final GlobalKey _tourCommitKey = GlobalKey();
+  final GlobalKey _tourRollbackKey = GlobalKey();
+  final GlobalKey _tourClearOutputKey = GlobalKey();
+  final GlobalKey _tourSplitKey = GlobalKey();
+  final GlobalKey _tourEditorKey = GlobalKey();
+  final GlobalKey _tourResultsKey = GlobalKey();
+
+  void _startSqlTour({bool isAuto = false}) {
+    if (!mounted) return;
+    TourService.instance.startTour(
+      scope: TourScope.sqlExecutor,
+      keys: [
+        _tourWelcomeKey,
+        _tourAmbienteKey,
+        _tourExecuteKey,
+        _tourRunAllKey,
+        _tourExplainKey,
+        _tourNewFileKey,
+        _tourOpenFileKey,
+        _tourSaveFileKey,
+        _tourSaveAsKey,
+        _tourRevealKey,
+        _tourSnippetsKey,
+        _tourPlantillasKey,
+        _tourShortcutsKey,
+        _tourLimitsKey,
+        _tourCommitKey,
+        _tourRollbackKey,
+        _tourClearOutputKey,
+        _tourSplitKey,
+        _tourEditorKey,
+        _tourResultsKey,
+      ],
+      context: context,
+      isAuto: isAuto,
+    );
+  }
+
+  void _maybeAutoStartSqlTour() {
+    if (!widget.isActiveTab) return;
+    if (!TourService.instance.hasSeen(TourScope.mainShell)) return;
+    if (!TourService.instance.shouldAutoStart(TourScope.sqlExecutor)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.isActiveTab) return;
+      _startSqlTour(isAuto: true);
+    });
+  }
+
+  void _onTourServiceChanged() {
+    if (!mounted) return;
+    setState(() {});
+    if (widget.isActiveTab && !TourService.instance.isTourActive) {
+      _maybeAutoStartSqlTour();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_handleGlobalKey);
+    widget.onRegisterTourStarter?.call(() => _startSqlTour(isAuto: false));
+    TourService.instance.addListener(_onTourServiceChanged);
     _savedBaselineText = widget.initialSql;
     _stateCtrl = SqlExecutorStateController(
       initialAmbiente: widget.ambiente,
@@ -128,6 +212,7 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
       if (!mounted) return;
       FocusManager.instance.primaryFocus?.unfocus();
       _monacoCtrl.focus();
+      _maybeAutoStartSqlTour();
     });
   }
 
@@ -198,6 +283,13 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
   @override
   void didUpdateWidget(SqlExecutorPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.onRegisterTourStarter != widget.onRegisterTourStarter) {
+      oldWidget.onRegisterTourStarter?.call(null);
+      widget.onRegisterTourStarter?.call(() => _startSqlTour(isAuto: false));
+    }
+    if (!oldWidget.isActiveTab && widget.isActiveTab) {
+      _maybeAutoStartSqlTour();
+    }
     if (oldWidget.ambiente != widget.ambiente) {
       _stateCtrl.setAmbiente(widget.ambiente);
     }
@@ -205,6 +297,8 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
 
   @override
   void dispose() {
+    TourService.instance.removeListener(_onTourServiceChanged);
+    widget.onRegisterTourStarter?.call(null);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _monacoCtrl2.dispose();
     _resultTabCtrl.dispose();
@@ -484,78 +578,119 @@ class _SqlExecutorPageState extends State<SqlExecutorPage>
             // No robar el foco con autofocus al árbol de Flutter.
             // Si la página se monta con un snippet o código, el foco debe recaer en Monaco.
             autofocus: false,
-            child: Column(
+            child: Stack(
               children: [
-                // Evita que presionar Tab en el editor o en la ventana escape
-                // a recorrer los botones de la toolbar en lugar de quedarse en el editor.
-                FocusTraversalGroup(
-                  descendantsAreFocusable: false,
-                  child: SqlExecutorToolbar(
-                    ambiente: _stateCtrl.ambiente,
-                    onAmbienteChanged: (v) {
-                      _stateCtrl.setAmbiente(v);
-                      widget.onAmbienteChanged(v);
-                    },
-                    statement: stmt,
-                    running: _stateCtrl.running,
-                    onExecuteCurrent: _stateCtrl.runCurrentOrSelection,
-                    onExecuteAll: _stateCtrl.runAll,
-                    onExplainPlan: _stateCtrl.runExplainPlan,
-                    onCancel: _stateCtrl.cancel,
-                    onClearOutput: () => unawaited(_confirmClearOutput()),
-                    onNewFile: () => unawaited(_newSqlScript()),
-                    onOpenFile: () => unawaited(_openLocalSqlFile()),
-                    onSaveFile: () => unawaited(_saveLocalSqlFile()),
-                    onSaveFileAs: () =>
-                        unawaited(_saveLocalSqlFile(saveAs: true)),
-                    onRevealInExplorer: _stateCtrl.currentFilePath != null
-                        ? () => unawaited(
-                            BackupService.revealInExplorer(
-                              _stateCtrl.currentFilePath!,
-                            ),
-                          )
-                        : null,
-                    currentFilePath: _stateCtrl.currentFilePath,
-                    hasPendingChanges: _stateCtrl.hasPendingChanges,
-                    onCommit: _stateCtrl.commit,
-                    onRollback: _stateCtrl.rollback,
-                    onResumeSnippet: () {
-                      FocusManager.instance.primaryFocus?.unfocus();
-                      final rawCtrl = _monacoCtrl.rawController;
-                      _monacoCtrl.focus();
-                      if (rawCtrl != null) {
-                        unawaited(
-                          jumpSnippetPlaceholder(rawCtrl, forward: true),
-                        );
-                      }
-                    },
-                    runStartedAt: _stateCtrl.runStartedAt,
-                    hasUnexecutedChanges: _stateCtrl.hasUnexecutedChanges,
-                    timeoutSeconds: _stateCtrl.timeoutSeconds,
-                    onTimeoutChanged: _stateCtrl.setTimeoutSeconds,
-                    maxRows: _stateCtrl.maxRows,
-                    onMaxRowsChanged: _stateCtrl.setMaxRows,
-                    splitMode: _stateCtrl.splitMode,
-                    onSplitModeChanged: _stateCtrl.setSplitMode,
-                  ),
+                Column(
+                  children: [
+                    // Evita que presionar Tab en el editor o en la ventana escape
+                    // a recorrer los botones de la toolbar en lugar de quedarse en el editor.
+                    FocusTraversalGroup(
+                      descendantsAreFocusable: false,
+                      child: SqlExecutorToolbar(
+                        ambiente: _stateCtrl.ambiente,
+                        onAmbienteChanged: (v) {
+                          _stateCtrl.setAmbiente(v);
+                          widget.onAmbienteChanged(v);
+                        },
+                        statement: stmt,
+                        running: _stateCtrl.running,
+                        onExecuteCurrent: _stateCtrl.runCurrentOrSelection,
+                        onExecuteAll: _stateCtrl.runAll,
+                        onExplainPlan: _stateCtrl.runExplainPlan,
+                        onCancel: _stateCtrl.cancel,
+                        onClearOutput: () => unawaited(_confirmClearOutput()),
+                        onNewFile: () => unawaited(_newSqlScript()),
+                        onOpenFile: () => unawaited(_openLocalSqlFile()),
+                        onSaveFile: () => unawaited(_saveLocalSqlFile()),
+                        onSaveFileAs: () =>
+                            unawaited(_saveLocalSqlFile(saveAs: true)),
+                        onRevealInExplorer: _stateCtrl.currentFilePath != null
+                            ? () => unawaited(
+                                BackupService.revealInExplorer(
+                                  _stateCtrl.currentFilePath!,
+                                ),
+                              )
+                            : null,
+                        currentFilePath: _stateCtrl.currentFilePath,
+                        hasPendingChanges: _stateCtrl.hasPendingChanges,
+                        onCommit: _stateCtrl.commit,
+                        onRollback: _stateCtrl.rollback,
+                        onResumeSnippet: () {
+                          FocusManager.instance.primaryFocus?.unfocus();
+                          final rawCtrl = _monacoCtrl.rawController;
+                          _monacoCtrl.focus();
+                          if (rawCtrl != null) {
+                            unawaited(
+                              jumpSnippetPlaceholder(rawCtrl, forward: true),
+                            );
+                          }
+                        },
+                        runStartedAt: _stateCtrl.runStartedAt,
+                        hasUnexecutedChanges: _stateCtrl.hasUnexecutedChanges,
+                        timeoutSeconds: _stateCtrl.timeoutSeconds,
+                        onTimeoutChanged: _stateCtrl.setTimeoutSeconds,
+                        maxRows: _stateCtrl.maxRows,
+                        onMaxRowsChanged: _stateCtrl.setMaxRows,
+                        splitMode: _stateCtrl.splitMode,
+                        onSplitModeChanged: _stateCtrl.setSplitMode,
+                        onStartTour: () => _startSqlTour(isAuto: false),
+                        tourAmbienteKey: _tourAmbienteKey,
+                        tourExecuteKey: _tourExecuteKey,
+                        tourRunAllKey: _tourRunAllKey,
+                        tourExplainKey: _tourExplainKey,
+                        tourNewFileKey: _tourNewFileKey,
+                        tourOpenFileKey: _tourOpenFileKey,
+                        tourSaveFileKey: _tourSaveFileKey,
+                        tourSaveAsKey: _tourSaveAsKey,
+                        tourRevealKey: _tourRevealKey,
+                        tourSnippetsKey: _tourSnippetsKey,
+                        tourPlantillasKey: _tourPlantillasKey,
+                        tourShortcutsKey: _tourShortcutsKey,
+                        tourLimitsKey: _tourLimitsKey,
+                        tourCommitKey: _tourCommitKey,
+                        tourRollbackKey: _tourRollbackKey,
+                        tourClearOutputKey: _tourClearOutputKey,
+                        tourSplitKey: _tourSplitKey,
+                      ),
+                    ),
+                    _SqlProgressBar(
+                      running: _stateCtrl.running,
+                      primaryColor: cs.primary,
+                    ),
+                    Expanded(
+                      child: GuidedShowcase(
+                        showcaseKey: _tourEditorKey,
+                        step: TourCatalog.sqlEditorArea,
+                        targetPadding: EdgeInsets.zero,
+                        child: IgnorePointer(
+                          ignoring: TourService.instance.isTourActive,
+                          child: _buildWorkspace(isDark),
+                        ),
+                      ),
+                    ),
+                    GuidedShowcase(
+                      showcaseKey: _tourResultsKey,
+                      step: TourCatalog.sqlResultsArea,
+                      targetPadding: EdgeInsets.zero,
+                      child: SqlExecutorStatusBar(
+                        cursorLine: _stateCtrl.cursorLine,
+                        cursorCol: _stateCtrl.cursorCol,
+                        statementCount: _stateCtrl.statements.length,
+                        statement: stmt,
+                        running: _stateCtrl.running,
+                        lastEntry: _stateCtrl.log.isNotEmpty
+                            ? _stateCtrl.log.last
+                            : null,
+                        ambiente: _stateCtrl.ambiente,
+                        currentFilePath: _stateCtrl.currentFilePath,
+                        isDirty: _isDirty,
+                      ),
+                    ),
+                  ],
                 ),
-                _SqlProgressBar(
-                  running: _stateCtrl.running,
-                  primaryColor: cs.primary,
-                ),
-                Expanded(child: _buildWorkspace(isDark)),
-                SqlExecutorStatusBar(
-                  cursorLine: _stateCtrl.cursorLine,
-                  cursorCol: _stateCtrl.cursorCol,
-                  statementCount: _stateCtrl.statements.length,
-                  statement: stmt,
-                  running: _stateCtrl.running,
-                  lastEntry: _stateCtrl.log.isNotEmpty
-                      ? _stateCtrl.log.last
-                      : null,
-                  ambiente: _stateCtrl.ambiente,
-                  currentFilePath: _stateCtrl.currentFilePath,
-                  isDirty: _isDirty,
+                TourWelcomeAnchor(
+                  showcaseKey: _tourWelcomeKey,
+                  step: TourCatalog.welcomeSqlExecutor,
                 ),
               ],
             ),

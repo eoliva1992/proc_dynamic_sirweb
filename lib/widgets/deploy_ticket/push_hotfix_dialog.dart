@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/deploy_ticket.dart';
+import '../../models/reverse_sql_config.dart';
 import '../../providers/procedimientos_provider.dart';
 import '../../services/app_log.dart';
 import '../../services/backup_service.dart';
@@ -30,7 +31,28 @@ class PushHotfixDialog extends StatefulWidget {
   final DeployTicket ticket;
   final void Function([DeployTicket? result])? onClose;
 
-  const PushHotfixDialog({super.key, required this.ticket, this.onClose});
+  /// Callback opcional para cargar ramas disponibles (inyectable en pruebas).
+  final Future<List<GitBranchOption>> Function(
+    String localPath, {
+    bool fetchRemote,
+  })?
+  branchesLoader;
+
+  /// Callback opcional para ejecutar `git pull` sobre una rama (inyectable en pruebas).
+  final Future<GitCommandResult> Function(String localPath, String branchName)?
+  branchPuller;
+
+  /// Permite iniciar el diálogo en estado completado (útil para pruebas de UI).
+  final bool initiallyCompleted;
+
+  const PushHotfixDialog({
+    super.key,
+    required this.ticket,
+    this.onClose,
+    this.branchesLoader,
+    this.branchPuller,
+    this.initiallyCompleted = false,
+  });
 
   /// Muestra el modal usando `showFloatingDialog` para asegurar que quede por encima
   /// de la ventana flotante de tickets.
@@ -41,7 +63,53 @@ class PushHotfixDialog extends StatefulWidget {
     return showFloatingDialog<DeployTicket>(
       context,
       (ctx, close) => PushHotfixDialog(ticket: ticket, onClose: close),
+      barrierDismissible: false,
     );
+  }
+
+  /// Devuelve el YAML a previsualizar para un artefacto RSQL.
+  ///
+  /// Cuando [splitPart] (1-based) está presente, filtra la configuración para
+  /// incluir únicamente las tablas del `fileGroups[splitPart - 1]`
+  /// correspondiente a esa parte.
+  static String buildRsqlPreviewYaml(String rawYaml, {int? splitPart}) {
+    if (splitPart == null || rawYaml.trim().isEmpty) {
+      return rawYaml;
+    }
+    try {
+      final config = ReverseSqlConfig.parseYaml(rawYaml);
+      final groups = config.fileGroups;
+      final idx = splitPart - 1;
+      if (idx >= 0 && idx < groups.length) {
+        return ReverseSqlConfig(tables: groups[idx]).toYaml();
+      }
+    } catch (_) {
+      // Si el YAML no es parseable, conservar el contenido original.
+    }
+    return rawYaml;
+  }
+
+  /// Comprueba si un archivo `.sql` exportado coincide exactamente con el
+  /// artefacto RSQL [artifactName] y, en su caso, con la parte [splitPart].
+  ///
+  /// Convención del exportador:
+  /// `NN-USUARIO-{cleanBaseName}ReverseDDMMYYYY[P{N}]-YYYYMMDD-V{ver}.sql`
+  static bool matchesExportedRsqlFile(
+    String fileName, {
+    required String artifactName,
+    int? splitPart,
+  }) {
+    final cleanBase = DeployTicketExporterService.cleanReverseSqlBaseName(
+      artifactName,
+    );
+    if (cleanBase.isEmpty) return false;
+    final escapedBase = RegExp.escape(cleanBase.toLowerCase());
+    final lower = fileName.trim().toLowerCase();
+
+    final pattern = (splitPart != null && splitPart > 1)
+        ? RegExp('-${escapedBase}reverse\\d{8}p$splitPart-\\d{8}-v\\d+\\.sql\$')
+        : RegExp('-${escapedBase}reverse\\d{8}-\\d{8}-v\\d+\\.sql\$');
+    return pattern.hasMatch(lower);
   }
 
   @override
@@ -51,6 +119,11 @@ class PushHotfixDialog extends StatefulWidget {
 class _PushHotfixDialogState extends State<PushHotfixDialog> {
   late TextEditingController _commitMsgCtrl;
   String _currentBranch = '';
+  String? _checkedOutBranch;
+  List<GitBranchOption> _availableBranches = const [];
+  bool _loadingBranches = false;
+  bool _pullingBranch = false;
+  String? _branchesError;
   String _remoteUrl = '';
   String _localPath = '';
   bool _isTicketOverride = false;
@@ -60,14 +133,28 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
   bool _loading = true;
   bool _executing = false;
+  bool _completed = false;
+  DeployTicket? _completedTicket;
+  String? _successMessage;
+  String? _publishDirPath;
   String _stepStatus = '';
   String? _errorMessage;
   bool _isAuthError = false;
+  bool _cancelRequested = false;
+  GitCancelToken? _activeGitCancelToken;
+
+  bool get _isBusy => _executing || _pullingBranch;
+
+  bool get _hasValidTargetBranch {
+    final branch = _currentBranch.trim();
+    return branch.isNotEmpty && !GitService.isProtectedBranch(branch);
+  }
 
   final List<GitCommandLog> _commandLogs = [];
   List<ExportedDeployFile> _exportedFiles = [];
   late final List<_ArtifactItem> _allArtifacts;
   final Set<String> _selectedArtifactKeys = {};
+  bool _saveExclusionsToTicket = false;
 
   @override
   void initState() {
@@ -76,14 +163,57 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         'hotfix: pase #${widget.ticket.numeroSolicitud} (${widget.ticket.tipoSolicitud})';
     _commitMsgCtrl = TextEditingController(text: defaultCommit);
     _allArtifacts = _collectArtifacts();
-    _selectedArtifactKeys.addAll(_allArtifacts.map((a) => a.selectionKey));
+    _selectedArtifactKeys.addAll(
+      _allArtifacts
+          .where((a) => !a.initiallyExcluded)
+          .map((a) => a.selectionKey),
+    );
+    if (widget.initiallyCompleted) {
+      _completed = true;
+      _completedTicket = widget.ticket;
+      _successMessage = 'Push realizado con éxito.';
+    }
     _initContext();
   }
 
   @override
   void dispose() {
+    _cancelRequested = true;
+    _activeGitCancelToken?.cancel();
+    _activeGitCancelToken = null;
     _commitMsgCtrl.dispose();
     super.dispose();
+  }
+
+  GitCancelToken _startGitCancelToken() {
+    _activeGitCancelToken?.cancel();
+    final token = GitCancelToken();
+    _activeGitCancelToken = token;
+    _cancelRequested = false;
+    return token;
+  }
+
+  void _releaseGitCancelToken(GitCancelToken token) {
+    if (identical(_activeGitCancelToken, token)) {
+      _activeGitCancelToken = null;
+    }
+  }
+
+  void _handleCancelOrClose() {
+    if (_isBusy || _loadingBranches) {
+      _cancelRequested = true;
+      _activeGitCancelToken?.cancel();
+      _activeGitCancelToken = null;
+      if (mounted) {
+        setState(() {
+          _executing = false;
+          _pullingBranch = false;
+          _loadingBranches = false;
+          _stepStatus = '';
+        });
+      }
+    }
+    _closeDialog(_completedTicket);
   }
 
   void _closeDialog([DeployTicket? result]) {
@@ -92,6 +222,159 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     } else {
       Navigator.of(context).maybePop(result);
     }
+  }
+
+  Future<String?> _resolvePublishDirPath() async {
+    final current = _publishDirPath?.trim() ?? '';
+    if (current.isNotEmpty) return current;
+
+    final ticketExportRoot = await DeployTicketExporterService.getExportRootDir(
+      ticket: widget.ticket,
+      includeGlobalFallback: false,
+    );
+    final basePublishRoot =
+        (ticketExportRoot != null &&
+            ticketExportRoot.trim().isNotEmpty &&
+            Directory(ticketExportRoot.trim()).existsSync())
+        ? ticketExportRoot.trim()
+        : _localPath.trim();
+    if (basePublishRoot.isEmpty) return null;
+    return '$basePublishRoot${Platform.pathSeparator}publish';
+  }
+
+  Future<void> _openPublishFolder() async {
+    final publishPath = await _resolvePublishDirPath();
+    if (publishPath == null || publishPath.isEmpty) {
+      AppToast.warning(
+        'No se ha configurado una carpeta base para la carpeta publish/.',
+      );
+      return;
+    }
+
+    final dir = Directory(publishPath);
+    if (!dir.existsSync()) {
+      AppToast.warning(
+        'La carpeta publish/ aún no existe en disco: $publishPath',
+      );
+      return;
+    }
+
+    final opened = await BackupService.openFolderInExplorer(publishPath);
+    if (!opened) {
+      AppToast.error('No se pudo abrir la carpeta publish/: $publishPath');
+    }
+  }
+
+  String _pickDefaultBranch({
+    required List<GitBranchOption> branches,
+    String? preferredBranch,
+    String? checkedOutBranch,
+  }) {
+    final availableNames = branches.map((b) => b.name).toSet();
+
+    // 1. Conservar selección previa si sigue disponible
+    if (preferredBranch != null &&
+        preferredBranch.trim().isNotEmpty &&
+        availableNames.contains(preferredBranch.trim())) {
+      return preferredBranch.trim();
+    }
+
+    // 2. Rama actualmente chequeada (si no fue excluida por ser master/main)
+    final currentOption = branches.where((b) => b.isCurrent).firstOrNull;
+    if (currentOption != null) {
+      return currentOption.name;
+    }
+    if (checkedOutBranch != null &&
+        checkedOutBranch.trim().isNotEmpty &&
+        availableNames.contains(checkedOutBranch.trim())) {
+      return checkedOutBranch.trim();
+    }
+
+    // 3. Rama hotfix sugerida del ticket si existe en el repositorio
+    final suggested = GitService.formatHotfixBranchName(
+      numeroSolicitud: widget.ticket.numeroSolicitud,
+    );
+    if (availableNames.contains(suggested)) {
+      return suggested;
+    }
+
+    // 4. Sin selección (fuerza elección explícita cuando el repo está en master/main)
+    return '';
+  }
+
+  Future<
+    ({List<GitBranchOption> branches, String? checkedOutBranch, String? error})
+  >
+  _fetchBranchCatalog({
+    required String localPath,
+    required String remoteUrl,
+    required GitAuthType authType,
+    required String username,
+    required String token,
+    required bool fetchRemote,
+  }) async {
+    if (widget.branchesLoader != null) {
+      try {
+        final raw = await widget.branchesLoader!(
+          localPath,
+          fetchRemote: fetchRemote,
+        );
+        final filtered = raw
+            .where((b) => !GitService.isProtectedBranch(b.name))
+            .toList();
+        final current = raw.where((b) => b.isCurrent).firstOrNull?.name;
+        return (branches: filtered, checkedOutBranch: current, error: null);
+      } catch (e) {
+        return (
+          branches: const <GitBranchOption>[],
+          checkedOutBranch: null,
+          error: e.toString(),
+        );
+      }
+    }
+
+    if (localPath.isEmpty || !Directory(localPath).existsSync()) {
+      return (
+        branches: const <GitBranchOption>[],
+        checkedOutBranch: null,
+        error: null,
+      );
+    }
+
+    final git = GitService(
+      workingDirectory: localPath,
+      onCommandLog: fetchRemote
+          ? (log) {
+              if (mounted) {
+                setState(() => _commandLogs.add(log));
+              }
+            }
+          : null,
+    );
+
+    String? fetchError;
+    if (fetchRemote) {
+      final fetchRes = await git.fetch(
+        remoteUrl: remoteUrl,
+        authType: authType,
+        username: username,
+        token: token,
+      );
+      if (!fetchRes.isSuccess) {
+        final detail = fetchRes.output.isNotEmpty
+            ? fetchRes.output
+            : fetchRes.stderr;
+        fetchError = GitService.cleanRemoteErrorMessage(detail);
+      }
+    }
+
+    final checkedOut = await git.getCurrentBranch();
+    final branches = await git.listAvailableBranches(excludeProtected: true);
+    return (
+      branches: branches,
+      checkedOutBranch: checkedOut,
+      error: fetchError,
+    );
   }
 
   Future<void> _initContext() async {
@@ -107,29 +390,240 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
     final local = resolved.path;
 
-    String branch = '';
-    if (local.isNotEmpty && Directory(local).existsSync()) {
-      final git = GitService(workingDirectory: local);
-      branch = (await git.getCurrentBranch()) ?? '';
-    }
+    final catalog = await _fetchBranchCatalog(
+      localPath: local,
+      remoteUrl: remote,
+      authType: config.authType,
+      username: config.gitUsername,
+      token: config.personalAccessToken,
+      fetchRemote: false,
+    );
 
-    if (branch.isEmpty) {
-      branch = GitService.formatHotfixBranchName(
-        numeroSolicitud: widget.ticket.numeroSolicitud,
-      );
-    }
+    // Si hay repositorio válido o loader inyectado, usar las ramas disponibles.
+    // Si no hay repo configurado (ni loader), mantener fallback sugerido para vista previa.
+    final hasRepoContext =
+        widget.branchesLoader != null ||
+        (local.isNotEmpty && Directory(local).existsSync());
+    final selectedBranch = hasRepoContext
+        ? _pickDefaultBranch(
+            branches: catalog.branches,
+            checkedOutBranch: catalog.checkedOutBranch,
+          )
+        : GitService.formatHotfixBranchName(
+            numeroSolicitud: widget.ticket.numeroSolicitud,
+          );
 
     if (!mounted) return;
     setState(() {
       _remoteUrl = remote;
       _localPath = local;
       _isTicketOverride = resolved.isTicketOverride;
-      _currentBranch = branch;
+      _checkedOutBranch = catalog.checkedOutBranch;
+      _availableBranches = catalog.branches;
+      _branchesError = catalog.error;
+      _currentBranch = selectedBranch;
       _authType = config.authType;
       _username = config.gitUsername;
       _token = config.personalAccessToken;
       _loading = false;
     });
+  }
+
+  Future<void> _refreshBranches({bool fetchRemote = true}) async {
+    if (_loadingBranches || _isBusy) return;
+    setState(() {
+      _loadingBranches = true;
+      _branchesError = null;
+    });
+
+    try {
+      final previousSelection = _currentBranch;
+      final catalog = await _fetchBranchCatalog(
+        localPath: _localPath,
+        remoteUrl: _remoteUrl,
+        authType: _authType,
+        username: _username,
+        token: _token,
+        fetchRemote: fetchRemote,
+      );
+
+      if (!mounted || _cancelRequested) return;
+      final nextBranch = _pickDefaultBranch(
+        branches: catalog.branches,
+        preferredBranch: previousSelection,
+        checkedOutBranch: catalog.checkedOutBranch,
+      );
+
+      setState(() {
+        _checkedOutBranch = catalog.checkedOutBranch;
+        _availableBranches = catalog.branches;
+        _branchesError = catalog.error;
+        _currentBranch = nextBranch;
+      });
+
+      if (catalog.error != null) {
+        AppToast.warning('No se pudo actualizar remoto: ${catalog.error}');
+      } else if (fetchRemote) {
+        AppToast.success(
+          'Ramas actualizadas (${catalog.branches.length} disponible${catalog.branches.length == 1 ? '' : 's'})',
+        );
+      }
+    } catch (e) {
+      if (mounted && !_cancelRequested) {
+        setState(() {
+          _branchesError = e.toString().replaceFirst('Exception: ', '');
+        });
+      }
+    } finally {
+      if (mounted && _loadingBranches) {
+        setState(() => _loadingBranches = false);
+      }
+    }
+  }
+
+  Future<void> _pullSelectedBranch() async {
+    if (_isBusy || _loadingBranches) return;
+    final targetBranch = _currentBranch.trim();
+    if (targetBranch.isEmpty || GitService.isProtectedBranch(targetBranch)) {
+      AppToast.warning('Selecciona una rama válida antes de hacer pull');
+      return;
+    }
+
+    if (widget.branchPuller == null) {
+      if (_localPath.isEmpty || !Directory(_localPath).existsSync()) {
+        AppToast.error(
+          'La ruta del repositorio Git local no está configurada o no existe en disco',
+        );
+        return;
+      }
+      if (!GitService.hasDotGitSync(_localPath)) {
+        AppToast.error(
+          'La carpeta configurada no contiene un repositorio Git (.git)',
+        );
+        return;
+      }
+    }
+
+    final cancelToken = _startGitCancelToken();
+    setState(() {
+      _pullingBranch = true;
+      _errorMessage = null;
+      _isAuthError = false;
+      _stepStatus = 'Actualizando rama $targetBranch (git pull)...';
+    });
+
+    try {
+      GitCommandResult pullRes;
+      if (widget.branchPuller != null) {
+        pullRes = await widget.branchPuller!(_localPath, targetBranch);
+      } else {
+        if (_authType == GitAuthType.token && _token.trim().isEmpty) {
+          throw Exception(
+            'El modo de autenticación actual es Token PAT, pero no hay ningún token configurado.',
+          );
+        }
+
+        final git = GitService(
+          workingDirectory: _localPath,
+          cancelToken: cancelToken,
+          onCommandLog: (log) {
+            if (mounted) {
+              setState(() => _commandLogs.add(log));
+            }
+          },
+        );
+
+        final activeBranch = await git.getCurrentBranch();
+        if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+        if (activeBranch != targetBranch) {
+          final existsLocally = await git.branchExists(targetBranch);
+          final checkoutRes = existsLocally
+              ? await git.checkout(
+                  targetBranch,
+                  description:
+                      'Posicionando en rama $targetBranch antes de hacer pull',
+                )
+              : await git.checkoutRemoteBranch(
+                  targetBranch,
+                  description:
+                      'Creando seguimiento local para origin/$targetBranch antes de hacer pull',
+                );
+          if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+          if (!checkoutRes.isSuccess) {
+            throw Exception(
+              'Error al cambiar a rama $targetBranch: ${checkoutRes.output}',
+            );
+          }
+        }
+
+        pullRes = await git.pull(
+          branch: targetBranch,
+          remoteUrl: _remoteUrl,
+          authType: _authType,
+          username: _username,
+          token: _token,
+          description:
+              'Actualizando rama $targetBranch desde origin (git pull origin $targetBranch)',
+        );
+      }
+
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+      if (!pullRes.isSuccess) {
+        final detail = pullRes.output.isNotEmpty
+            ? pullRes.output
+            : pullRes.stderr;
+        final isAuth = GitService.isAuthenticationError(detail);
+        setState(() {
+          _pullingBranch = false;
+          _stepStatus = '';
+          _isAuthError = isAuth;
+          _errorMessage =
+              'Error al actualizar rama $targetBranch: ${GitService.cleanRemoteErrorMessage(detail)}';
+        });
+        AppToast.error('Error al hacer pull de $targetBranch');
+        return;
+      }
+
+      final catalog = await _fetchBranchCatalog(
+        localPath: _localPath,
+        remoteUrl: _remoteUrl,
+        authType: _authType,
+        username: _username,
+        token: _token,
+        fetchRemote: false,
+      );
+
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+      setState(() {
+        _pullingBranch = false;
+        _stepStatus = '';
+        _checkedOutBranch = catalog.checkedOutBranch ?? targetBranch;
+        if (catalog.branches.isNotEmpty) {
+          _availableBranches = catalog.branches;
+        }
+      });
+      AppToast.success('Rama $targetBranch actualizada correctamente');
+    } catch (e) {
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+      final raw = e.toString().replaceFirst('Exception: ', '');
+      final isAuth = GitService.isAuthenticationError(raw);
+      setState(() {
+        _pullingBranch = false;
+        _stepStatus = '';
+        _isAuthError = isAuth;
+        _errorMessage = raw;
+      });
+      AppToast.error('Error al hacer pull: $raw');
+    } finally {
+      _releaseGitCancelToken(cancelToken);
+      if (mounted && _pullingBranch) {
+        setState(() {
+          _pullingBranch = false;
+          _stepStatus = '';
+        });
+      }
+    }
   }
 
   Future<void> _openGlobalGitConfig() async {
@@ -255,6 +749,33 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     });
   }
 
+  List<DeployTicketOrderItem> _buildCurrentOrderItems() {
+    var nextActiveOrder = 1;
+    return [
+      for (final art in _allArtifacts)
+        DeployTicketOrderItem(
+          categoria: art.categoria,
+          nombre: art.nombre,
+          nuOrden: _selectedArtifactKeys.contains(art.selectionKey)
+              ? nextActiveOrder++
+              : 0,
+          splitPart: art.splitPart,
+          excluido: !_selectedArtifactKeys.contains(art.selectionKey),
+        ),
+    ];
+  }
+
+  Map<String, int> _computeDynamicOrderByKey() {
+    final map = <String, int>{};
+    var nextActiveOrder = 1;
+    for (final art in _allArtifacts) {
+      if (_selectedArtifactKeys.contains(art.selectionKey)) {
+        map[art.selectionKey] = nextActiveOrder++;
+      }
+    }
+    return map;
+  }
+
   DeployTicket _buildFilteredTicket() {
     List<String> filterStrings(List<String> source, String category) {
       final result = <String>[];
@@ -289,16 +810,36 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       return result;
     }
 
+    // Para RSQL, conservar el script .yaml padre si al menos una de sus partes
+    // (o el archivo completo si no está dividido) está seleccionada.
+    final selectedRsqlIndices = <int>{};
+    for (final art in _allArtifacts) {
+      if (art.categoria == 'RSQL' &&
+          _selectedArtifactKeys.contains(art.selectionKey)) {
+        selectedRsqlIndices.add(art.categoryIndex);
+      }
+    }
+    final filteredRsql = <DeployTicketScript>[];
+    var rsqlIdx = 0;
+    for (final script in widget.ticket.reverseSql) {
+      if (script.nombre.trim().isEmpty) continue;
+      if (selectedRsqlIndices.contains(rsqlIdx)) {
+        filteredRsql.add(script);
+      }
+      rsqlIdx++;
+    }
+
     return widget.ticket.copyWith(
       reglasNegocio: filterStrings(widget.ticket.reglasNegocio, 'RN'),
       procedimientos: filterStrings(widget.ticket.procedimientos, 'PROC'),
       paquetes: filterStrings(widget.ticket.paquetes, 'PCK'),
       funciones: filterStrings(widget.ticket.funciones, 'FUN'),
       sql: filterScripts(widget.ticket.sql, 'SQL'),
-      reverseSql: filterScripts(widget.ticket.reverseSql, 'RSQL'),
+      reverseSql: filteredRsql,
       objetos: filterStrings(widget.ticket.objetos, 'OBJ'),
       triggers: filterStrings(widget.ticket.triggers, 'TRG'),
       bloqueLogico: filterScripts(widget.ticket.bloqueLogico, 'BLK'),
+      ordenEjecucion: _buildCurrentOrderItems(),
     );
   }
 
@@ -307,6 +848,18 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   }) async {
     if (_selectedArtifactKeys.isEmpty) {
       AppToast.warning('Selecciona al menos un archivo para hacer push');
+      return;
+    }
+
+    final targetBranch = _currentBranch.trim();
+    if (targetBranch.isEmpty) {
+      AppToast.warning('Selecciona una rama destino para hacer push');
+      return;
+    }
+    if (GitService.isProtectedBranch(targetBranch)) {
+      AppToast.error(
+        'No se permite hacer push directo a la rama protegida "$targetBranch". Selecciona otra rama.',
+      );
       return;
     }
 
@@ -358,11 +911,14 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       return;
     }
 
+    final cancelToken = _startGitCancelToken();
     setState(() {
       _executing = true;
+      _completed = false;
+      _successMessage = null;
       _errorMessage = null;
       _isAuthError = false;
-      _stepStatus = 'Extrayendo y generando scripts SQL de hotfix...';
+      _stepStatus = 'Verificando rama destino $targetBranch...';
       _commandLogs.clear();
     });
 
@@ -375,36 +931,11 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         throw Exception(detectedAuthFailureDetail);
       }
 
-      // 1. Generar scripts directamente en el clon Git local (sin .xlsx ni paseambientescript)
-      final exporter = DeployTicketExporterService.instance;
-      final filteredTicket = _buildFilteredTicket();
-      final exported = await exporter.exportarScriptsHotfix(
-        ticket: filteredTicket,
-        targetDirectoryPath: _localPath,
-        onProgress: (p) {
-          if (mounted) {
-            setState(() {
-              _stepStatus = p.mensaje;
-            });
-          }
-        },
-      );
-
-      if (exported.isEmpty) {
-        throw Exception(
-          'No se encontraron scripts SQL para exportar en este ticket. Operación cancelada.',
-        );
-      }
-
-      if (mounted) {
-        setState(() {
-          _exportedFiles = exported;
-        });
-      }
-
-      // 2. Comprobar que estemos en la rama adecuada o cambiar a ella
+      // 1. Comprobar que estemos en la rama destino antes de generar archivos
+      //    (evita colisiones de archivos sin trackear al cambiar de rama)
       final git = GitService(
         workingDirectory: _localPath,
+        cancelToken: cancelToken,
         onCommandLog: (log) {
           if (mounted) {
             setState(() {
@@ -414,32 +945,143 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         },
       );
       final activeBranch = await git.getCurrentBranch();
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
 
-      if (activeBranch != _currentBranch) {
-        setState(() => _stepStatus = 'Cambiando a rama $_currentBranch...');
-        final branchExists = await git.branchExists(_currentBranch);
-        if (branchExists) {
+      if (activeBranch != targetBranch) {
+        setState(() => _stepStatus = 'Cambiando a rama $targetBranch...');
+        final branchExistsLocally = await git.branchExists(targetBranch);
+        if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+        if (branchExistsLocally) {
           final checkoutRes = await git.checkout(
-            _currentBranch,
-            description: 'Posicionando en rama de trabajo $_currentBranch',
+            targetBranch,
+            description: 'Posicionando en rama de trabajo $targetBranch',
           );
+          if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
           if (!checkoutRes.isSuccess) {
             throw Exception(
-              'Error al cambiar a rama $_currentBranch: ${checkoutRes.stderr}',
+              'Error al cambiar a rama $targetBranch: ${checkoutRes.stderr}',
             );
           }
         } else {
-          final checkoutRes = await git.createAndCheckoutBranch(
-            _currentBranch,
-            description: 'Creando y posicionando en rama $_currentBranch',
+          final isRemoteOnly = _availableBranches.any(
+            (b) => b.name == targetBranch && b.isRemote && !b.isLocal,
           );
+          final checkoutRes = isRemoteOnly
+              ? await git.checkoutRemoteBranch(
+                  targetBranch,
+                  description:
+                      'Creando seguimiento local para rama remota origin/$targetBranch',
+                )
+              : await git.createAndCheckoutBranch(
+                  targetBranch,
+                  description: 'Creando y posicionando en rama $targetBranch',
+                );
+          if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
           if (!checkoutRes.isSuccess) {
             throw Exception(
-              'Error al crear rama $_currentBranch: ${checkoutRes.stderr}',
+              'Error al preparar rama $targetBranch: ${checkoutRes.output}',
             );
           }
         }
       }
+
+      // 1b. Verificar si la rama base (master/main) tiene cambios remotos nuevos;
+      //     de ser así, actualizar el hotfix integrando origin/<baseBranch> antes de exportar y hacer push.
+      final baseBranch = await git.resolveDefaultBaseBranch();
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+      setState(
+        () => _stepStatus =
+            'Verificando si origin/$baseBranch tiene cambios nuevos...',
+      );
+      final fetchBaseRes = await git.fetch(
+        branch: baseBranch,
+        remoteUrl: _remoteUrl,
+        authType: _authType,
+        username: _username,
+        token: _token,
+        description:
+            'Consultando cambios recientes en origin/$baseBranch antes del push',
+      );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+      if (!fetchBaseRes.isSuccess) {
+        final fetchDetail = fetchBaseRes.output.isNotEmpty
+            ? fetchBaseRes.output
+            : fetchBaseRes.stderr;
+        if (GitService.isAuthenticationError(fetchDetail)) {
+          detectedAuthFailureDetail = fetchDetail;
+        }
+        throw Exception(
+          'Error al consultar cambios en origin/$baseBranch: ${GitService.cleanRemoteErrorMessage(fetchDetail)}',
+        );
+      }
+
+      final pendingFromBase = await git.countCommitsBetween(
+        'HEAD',
+        'origin/$baseBranch',
+        description:
+            'Verificando commits en origin/$baseBranch pendientes de integrar en $targetBranch',
+      );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+      if (pendingFromBase != null && pendingFromBase > 0) {
+        setState(
+          () => _stepStatus =
+              'Actualizando $targetBranch con $pendingFromBase cambio(s) de origin/$baseBranch...',
+        );
+        final mergeRes = await git.merge(
+          'origin/$baseBranch',
+          noEdit: true,
+          description:
+              'Integrando $pendingFromBase commit(s) nuevo(s) de origin/$baseBranch en $targetBranch',
+        );
+        if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+        if (!mergeRes.isSuccess) {
+          await git.abortMerge(
+            description:
+                'Revirtiendo merge con conflictos desde origin/$baseBranch',
+          );
+          final mergeDetail = mergeRes.output.isNotEmpty
+              ? mergeRes.output
+              : mergeRes.stderr;
+          throw Exception(
+            'La rama $baseBranch tiene $pendingFromBase cambio(s) nuevo(s) que generan conflictos al integrarse con $targetBranch. '
+            'Se abortó el merge para mantener el repositorio limpio; resuelve el conflicto manualmente antes de hacer push.\n\nDetalle: $mergeDetail',
+          );
+        }
+      }
+
+      // 2. Generar scripts directamente en el clon Git local (sin .xlsx ni paseambientescript)
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+      setState(
+        () => _stepStatus = 'Extrayendo y generando scripts SQL de hotfix...',
+      );
+      final exporter = DeployTicketExporterService.instance;
+      final filteredTicket = _buildFilteredTicket();
+      final exported = await exporter.exportarScriptsHotfix(
+        ticket: filteredTicket,
+        targetDirectoryPath: _localPath,
+        onProgress: (p) {
+          if (mounted && !_cancelRequested) {
+            setState(() {
+              _stepStatus = p.mensaje;
+            });
+          }
+        },
+      );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+
+      if (exported.isEmpty) {
+        throw Exception(
+          'No se encontraron scripts SQL para exportar en este ticket. Operación cancelada.',
+        );
+      }
+
+      setState(() {
+        _exportedFiles = exported;
+      });
 
       // 3. Stage de los archivos generados (excluyendo cualquier .xlsx)
       setState(() => _stepStatus = 'Añadiendo archivos al commit (git add)...');
@@ -463,11 +1105,13 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
           description:
               'Añadiendo ${relativeFiles.length} script(s) SQL al área de preparación (staging)',
         );
+        if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
         if (!addRes.isSuccess) {
           final addAllRes = await git.add(
             '.',
             description: 'Añadiendo todos los cambios detectados (git add .)',
           );
+          if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
           if (!addAllRes.isSuccess) {
             throw Exception(
               'Error al añadir archivos a Git (git add): ${addAllRes.stderr}',
@@ -479,6 +1123,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
           '.',
           description: 'Añadiendo todos los cambios detectados (git add .)',
         );
+        if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
         if (!addAllRes.isSuccess) {
           throw Exception(
             'Error al añadir archivos a Git (git add): ${addAllRes.stderr}',
@@ -492,6 +1137,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         commitMsg,
         description: 'Confirmando cambios con mensaje: "$commitMsg"',
       );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       if (!commitRes.isSuccess &&
           !commitRes.stdout.contains('nothing to commit')) {
         throw Exception('Error en commit: ${commitRes.output}');
@@ -511,6 +1157,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         description:
             'Subiendo rama $_currentBranch al servidor remoto (git push origin $_currentBranch)',
       );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       if (!pushRes.isSuccess) {
         final pushDetail = pushRes.output.isNotEmpty
             ? pushRes.output
@@ -531,6 +1178,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
             ticket: widget.ticket,
             includeGlobalFallback: false,
           );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       final basePublishRoot =
           (ticketExportRoot != null &&
               ticketExportRoot.trim().isNotEmpty &&
@@ -543,6 +1191,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         exportedScripts: exported,
         publishDirectoryPath: publishDirPath,
       );
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
 
       // 6. Actualizar ticket en el servidor con el enlace remoto (sin pisar rutaDirectorioLocal de archivos)
       setState(
@@ -557,26 +1206,37 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       final updatedTicket = widget.ticket.copyWith(
         rutaRepositorio: _remoteUrl,
         usuarioActualiza: activeUser,
+        ordenEjecucion: _saveExclusionsToTicket
+            ? _buildCurrentOrderItems()
+            : widget.ticket.ordenEjecucion,
       );
 
       final persistedTicket = await DeployTicketService.instance.save(
         updatedTicket,
       );
 
-      if (!mounted) return;
-      AppToast.success(
-        'Push realizado con éxito en rama $_currentBranch (${exported.length} scripts)',
-      );
-      _closeDialog(persistedTicket);
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
+      final successText =
+          'Push realizado con éxito en rama $_currentBranch (${exported.length} scripts)';
+      AppToast.success(successText);
+      setState(() {
+        _executing = false;
+        _completed = true;
+        _completedTicket = persistedTicket;
+        _publishDirPath = publishDirPath;
+        _stepStatus = '';
+        _successMessage = '¡$successText!';
+      });
     } catch (e) {
       AppLog.instance.error('Error en Push Hotfix: $e', source: 'PushHotfix');
-      if (!mounted) return;
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       final cleanError = e.toString().replaceFirst('Exception: ', '');
       final isAuth =
           detectedAuthFailureDetail != null ||
           GitService.isAuthenticationError(cleanError);
       setState(() {
         _executing = false;
+        _stepStatus = '';
         _errorMessage = cleanError;
         _isAuthError = isAuth;
       });
@@ -586,6 +1246,14 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
           errorDetail: detectedAuthFailureDetail ?? cleanError,
           retryAfterAuth: true,
         );
+      }
+    } finally {
+      _releaseGitCancelToken(cancelToken);
+      if (mounted && _executing) {
+        setState(() {
+          _executing = false;
+          _stepStatus = '';
+        });
       }
     }
   }
@@ -696,7 +1364,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            'Rama: $_currentBranch | Ticket #${widget.ticket.numeroSolicitud}',
+                            'Rama: ${_currentBranch.isEmpty ? "(sin seleccionar)" : _currentBranch} | Ticket #${widget.ticket.numeroSolicitud}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -707,6 +1375,14 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           ),
                         ],
                       ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('push_open_publish_header_btn'),
+                      icon: const Icon(Icons.folder_open_rounded, size: 19),
+                      color: Colors.white70,
+                      hoverColor: Colors.white24,
+                      tooltip: 'Abrir carpeta publish/ en el explorador',
+                      onPressed: _openPublishFolder,
                     ),
                     IconButton(
                       icon: const Icon(Icons.public_rounded, size: 19),
@@ -720,7 +1396,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                       color: Colors.white70,
                       hoverColor: Colors.white24,
                       tooltip: 'Autenticar Git (PAT / Sistema GCM / SSH)',
-                      onPressed: _executing
+                      onPressed: _isBusy
                           ? null
                           : () => _openAuthRecoveryAndRetry(
                               retryAfterAuth: false,
@@ -731,14 +1407,16 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                       color: Colors.white70,
                       hoverColor: Colors.white24,
                       tooltip: 'Configurar Repositorio Git Global',
-                      onPressed: _executing ? null : _openGlobalGitConfig,
+                      onPressed: _isBusy ? null : _openGlobalGitConfig,
                     ),
                     IconButton(
                       icon: const Icon(Icons.close_rounded, size: 20),
                       color: Colors.white70,
                       hoverColor: Colors.white24,
-                      tooltip: 'Cerrar',
-                      onPressed: _executing ? null : () => _closeDialog(null),
+                      tooltip: _isBusy
+                          ? 'Cancelar operación y cerrar'
+                          : 'Cerrar',
+                      onPressed: _handleCancelOrClose,
                     ),
                   ],
                 ),
@@ -749,9 +1427,35 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
                   child: _loading
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 160,
-                          child: Center(child: CircularProgressIndicator()),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.5,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.primary,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  'Preparando cambios para push...',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         )
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1023,7 +1727,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                       ),
                                       const SizedBox(width: 4),
                                       TextButton.icon(
-                                        onPressed: _executing
+                                        onPressed: _isBusy
                                             ? null
                                             : () => _openAuthRecoveryAndRetry(
                                                 retryAfterAuth: false,
@@ -1048,6 +1752,14 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                         ),
                                       ),
                                     ],
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Divider(height: 1, color: borderColor),
+                                  const SizedBox(height: 10),
+                                  _buildBranchSelectorSection(
+                                    isDark: isDark,
+                                    borderColor: borderColor,
+                                    cs: cs,
                                   ),
                                 ],
                               ),
@@ -1246,156 +1958,420 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                             ),
                                           ),
                                         )
-                                      else
-                                        Container(
-                                          constraints: const BoxConstraints(
-                                            maxHeight: 180,
+                                      else if (filteredArtifacts.isEmpty)
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 8,
                                           ),
-                                          child: ListView.separated(
-                                            shrinkWrap: true,
-                                            itemCount: filteredArtifacts.length,
-                                            separatorBuilder: (_, _) => Divider(
-                                              height: 1,
-                                              color: borderColor.withValues(
-                                                alpha: 0.5,
-                                              ),
+                                          child: Text(
+                                            'Sin coincidencias para el filtro aplicado.',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontStyle: FontStyle.italic,
+                                              color: isDark
+                                                  ? Colors.white54
+                                                  : Colors.black54,
                                             ),
-                                            itemBuilder: (context, idx) {
-                                              final art =
-                                                  filteredArtifacts[idx];
-                                              final isSelected =
-                                                  _selectedArtifactKeys
-                                                      .contains(
-                                                        art.selectionKey,
-                                                      );
-                                              return InkWell(
-                                                onTap: _executing
-                                                    ? null
-                                                    : () =>
-                                                          _toggleArtifactSelection(
-                                                            art,
-                                                            !isSelected,
+                                          ),
+                                        )
+                                      else
+                                        Builder(
+                                          builder: (context) {
+                                            final dynamicOrderMap =
+                                                _computeDynamicOrderByKey();
+                                            return Container(
+                                              constraints: const BoxConstraints(
+                                                maxHeight: 200,
+                                              ),
+                                              child: ListView.separated(
+                                                shrinkWrap: true,
+                                                itemCount:
+                                                    filteredArtifacts.length,
+                                                separatorBuilder: (_, _) =>
+                                                    Divider(
+                                                      height: 1,
+                                                      color: borderColor
+                                                          .withValues(
+                                                            alpha: 0.5,
                                                           ),
-                                                borderRadius:
-                                                    BorderRadius.circular(6),
-                                                child: Padding(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 4,
-                                                        vertical: 4,
-                                                      ),
-                                                  child: Row(
-                                                    children: [
-                                                      SizedBox(
-                                                        width: 28,
-                                                        height: 28,
-                                                        child: Checkbox(
-                                                          value: isSelected,
-                                                          visualDensity:
-                                                              VisualDensity
-                                                                  .compact,
-                                                          materialTapTargetSize:
-                                                              MaterialTapTargetSize
-                                                                  .shrinkWrap,
-                                                          onChanged: _executing
-                                                              ? null
-                                                              : (val) =>
-                                                                    _toggleArtifactSelection(
-                                                                      art,
-                                                                      val,
-                                                                    ),
-                                                        ),
-                                                      ),
-                                                      const SizedBox(width: 4),
-                                                      Container(
-                                                        padding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 5,
-                                                              vertical: 1.5,
-                                                            ),
-                                                        decoration: BoxDecoration(
-                                                          color: isDark
-                                                              ? Colors.white10
-                                                              : Colors
-                                                                    .grey
-                                                                    .shade200,
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                4,
+                                                    ),
+                                                itemBuilder: (context, idx) {
+                                                  final art =
+                                                      filteredArtifacts[idx];
+                                                  final isSelected =
+                                                      _selectedArtifactKeys
+                                                          .contains(
+                                                            art.selectionKey,
+                                                          );
+                                                  final effectiveOrder =
+                                                      dynamicOrderMap[art
+                                                          .selectionKey];
+                                                  final isSplitPart =
+                                                      art.categoria == 'RSQL' &&
+                                                      art.splitPart != null;
+                                                  final tablesSummary = art
+                                                      .groupTables
+                                                      .map(
+                                                        (t) => t.toUpperCase(),
+                                                      )
+                                                      .join(', ');
+                                                  return InkWell(
+                                                    onTap: _executing
+                                                        ? null
+                                                        : () =>
+                                                              _toggleArtifactSelection(
+                                                                art,
+                                                                !isSelected,
                                                               ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          6,
                                                         ),
-                                                        child: Text(
-                                                          '#${art.nuOrden}',
-                                                          style: TextStyle(
-                                                            fontSize: 10,
-                                                            fontWeight:
-                                                                FontWeight.w700,
-                                                            color: isDark
-                                                                ? Colors.white70
-                                                                : Colors
-                                                                      .black87,
+                                                    child: Padding(
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 4,
+                                                            vertical: 4,
                                                           ),
-                                                        ),
-                                                      ),
-                                                      const SizedBox(width: 6),
-                                                      _badge(
-                                                        art.categoria,
-                                                        art.color,
-                                                      ),
-                                                      const SizedBox(width: 8),
-                                                      Expanded(
-                                                        child: Text(
-                                                          art.nombre,
-                                                          style: TextStyle(
-                                                            fontSize: 11.5,
-                                                            fontWeight:
-                                                                FontWeight.w600,
-                                                            fontFamily:
-                                                                'Consolas, monospace',
-                                                            color: isSelected
-                                                                ? null
-                                                                : (isDark
-                                                                      ? Colors
-                                                                            .white38
-                                                                      : Colors
-                                                                            .black38),
-                                                            decoration:
-                                                                isSelected
-                                                                ? null
-                                                                : TextDecoration
-                                                                      .lineThrough,
-                                                          ),
-                                                          overflow: TextOverflow
-                                                              .ellipsis,
-                                                        ),
-                                                      ),
-                                                      const SizedBox(width: 6),
-                                                      IconButton(
-                                                        icon: const Icon(
-                                                          Icons
-                                                              .open_in_new_rounded,
-                                                          size: 15,
-                                                        ),
-                                                        tooltip:
-                                                            'Abrir en editor de SQL',
-                                                        visualDensity:
-                                                            VisualDensity
-                                                                .compact,
-                                                        color: Colors
-                                                            .teal
-                                                            .shade300,
-                                                        onPressed: () =>
-                                                            _openArtifactInEditor(
-                                                              art,
+                                                      child: Row(
+                                                        children: [
+                                                          SizedBox(
+                                                            width: 28,
+                                                            height: 28,
+                                                            child: Checkbox(
+                                                              key: ValueKey(
+                                                                'push_artifact_checkbox_${art.orderIdentityKey}',
+                                                              ),
+                                                              value: isSelected,
+                                                              visualDensity:
+                                                                  VisualDensity
+                                                                      .compact,
+                                                              materialTapTargetSize:
+                                                                  MaterialTapTargetSize
+                                                                      .shrinkWrap,
+                                                              onChanged:
+                                                                  _executing
+                                                                  ? null
+                                                                  : (val) =>
+                                                                        _toggleArtifactSelection(
+                                                                          art,
+                                                                          val,
+                                                                        ),
                                                             ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 4,
+                                                          ),
+                                                          Container(
+                                                            constraints:
+                                                                BoxConstraints(
+                                                                  minWidth:
+                                                                      isSelected
+                                                                      ? 28
+                                                                      : 54,
+                                                                ),
+                                                            alignment: Alignment
+                                                                .center,
+                                                            padding:
+                                                                const EdgeInsets.symmetric(
+                                                                  horizontal: 5,
+                                                                  vertical: 1.5,
+                                                                ),
+                                                            decoration: BoxDecoration(
+                                                              color: isSelected
+                                                                  ? (isDark
+                                                                        ? Colors
+                                                                              .white10
+                                                                        : Colors
+                                                                              .grey
+                                                                              .shade200)
+                                                                  : Colors.orange.withValues(
+                                                                      alpha:
+                                                                          isDark
+                                                                          ? 0.2
+                                                                          : 0.14,
+                                                                    ),
+                                                              borderRadius:
+                                                                  BorderRadius.circular(
+                                                                    4,
+                                                                  ),
+                                                              border: isSelected
+                                                                  ? (isSplitPart
+                                                                        ? Border.all(
+                                                                            color: Colors.amber.withValues(
+                                                                              alpha: 0.5,
+                                                                            ),
+                                                                            width:
+                                                                                0.7,
+                                                                          )
+                                                                        : null)
+                                                                  : Border.all(
+                                                                      color: Colors
+                                                                          .orange
+                                                                          .withValues(
+                                                                            alpha:
+                                                                                0.45,
+                                                                          ),
+                                                                      width:
+                                                                          0.7,
+                                                                    ),
+                                                            ),
+                                                            child: Text(
+                                                              isSelected &&
+                                                                      effectiveOrder !=
+                                                                          null
+                                                                  ? '#$effectiveOrder'
+                                                                  : 'Excluido',
+                                                              style: TextStyle(
+                                                                fontSize:
+                                                                    isSelected
+                                                                    ? 10
+                                                                    : 9.5,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                                color:
+                                                                    isSelected
+                                                                    ? (isSplitPart
+                                                                          ? (isDark
+                                                                                ? Colors.amberAccent.shade100
+                                                                                : Colors.amber.shade900)
+                                                                          : (isDark
+                                                                                ? Colors.white70
+                                                                                : Colors.black87))
+                                                                    : (isDark
+                                                                          ? Colors.orange.shade200
+                                                                          : Colors.orange.shade900),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Opacity(
+                                                            opacity: isSelected
+                                                                ? 1.0
+                                                                : 0.5,
+                                                            child: _badge(
+                                                              art.categoria,
+                                                              art.color,
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 8,
+                                                          ),
+                                                          Expanded(
+                                                            child: Column(
+                                                              crossAxisAlignment:
+                                                                  CrossAxisAlignment
+                                                                      .start,
+                                                              mainAxisSize:
+                                                                  MainAxisSize
+                                                                      .min,
+                                                              children: [
+                                                                Row(
+                                                                  children: [
+                                                                    Flexible(
+                                                                      child: Text(
+                                                                        art.nombre,
+                                                                        style: TextStyle(
+                                                                          fontSize:
+                                                                              11.5,
+                                                                          fontWeight:
+                                                                              FontWeight.w600,
+                                                                          fontFamily:
+                                                                              'Consolas, monospace',
+                                                                          color:
+                                                                              isSelected
+                                                                              ? null
+                                                                              : (isDark
+                                                                                    ? Colors.white38
+                                                                                    : Colors.black38),
+                                                                          decoration:
+                                                                              isSelected
+                                                                              ? null
+                                                                              : TextDecoration.lineThrough,
+                                                                        ),
+                                                                        overflow:
+                                                                            TextOverflow.ellipsis,
+                                                                      ),
+                                                                    ),
+                                                                    if (isSplitPart) ...[
+                                                                      const SizedBox(
+                                                                        width:
+                                                                            6,
+                                                                      ),
+                                                                      Container(
+                                                                        padding: const EdgeInsets.symmetric(
+                                                                          horizontal:
+                                                                              5,
+                                                                          vertical:
+                                                                              1.5,
+                                                                        ),
+                                                                        decoration: BoxDecoration(
+                                                                          color: Colors.amber.withValues(
+                                                                            alpha:
+                                                                                isDark
+                                                                                ? 0.18
+                                                                                : 0.14,
+                                                                          ),
+                                                                          borderRadius:
+                                                                              BorderRadius.circular(
+                                                                                4,
+                                                                              ),
+                                                                          border: Border.all(
+                                                                            color: Colors.amber.withValues(
+                                                                              alpha: 0.45,
+                                                                            ),
+                                                                            width:
+                                                                                0.7,
+                                                                          ),
+                                                                        ),
+                                                                        child: Text(
+                                                                          art.isSplitTable
+                                                                              ? 'P${art.splitPart} · split_file'
+                                                                              : 'P${art.splitPart} · lote',
+                                                                          style: TextStyle(
+                                                                            fontSize:
+                                                                                9.5,
+                                                                            fontWeight:
+                                                                                FontWeight.w700,
+                                                                            color:
+                                                                                isDark
+                                                                                ? Colors.amberAccent.shade100
+                                                                                : Colors.amber.shade900,
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                    ],
+                                                                  ],
+                                                                ),
+                                                                if (isSplitPart &&
+                                                                    tablesSummary
+                                                                        .isNotEmpty)
+                                                                  Padding(
+                                                                    padding:
+                                                                        const EdgeInsets.only(
+                                                                          top:
+                                                                              1.5,
+                                                                        ),
+                                                                    child: Text(
+                                                                      tablesSummary,
+                                                                      style: TextStyle(
+                                                                        fontSize:
+                                                                            10,
+                                                                        color:
+                                                                            isDark
+                                                                            ? Colors.white54
+                                                                            : Colors.black54,
+                                                                        decoration:
+                                                                            isSelected
+                                                                            ? null
+                                                                            : TextDecoration.lineThrough,
+                                                                      ),
+                                                                      overflow:
+                                                                          TextOverflow
+                                                                              .ellipsis,
+                                                                    ),
+                                                                  ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          IconButton(
+                                                            key: ValueKey(
+                                                              'push_open_artifact_${art.selectionKey}',
+                                                            ),
+                                                            icon: const Icon(
+                                                              Icons
+                                                                  .open_in_new_rounded,
+                                                              size: 15,
+                                                            ),
+                                                            tooltip:
+                                                                art.categoria ==
+                                                                    'RSQL'
+                                                                ? 'Abrir YAML en visor'
+                                                                : 'Abrir en editor de SQL',
+                                                            visualDensity:
+                                                                VisualDensity
+                                                                    .compact,
+                                                            color: Colors
+                                                                .teal
+                                                                .shade300,
+                                                            onPressed: () =>
+                                                                _openArtifactInEditor(
+                                                                  art,
+                                                                ),
+                                                          ),
+                                                        ],
                                                       ),
-                                                    ],
+                                                    ),
+                                                  );
+                                                },
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      if (allArtifacts.isNotEmpty) ...[
+                                        const SizedBox(height: 6),
+                                        InkWell(
+                                          onTap: _executing
+                                              ? null
+                                              : () => setState(
+                                                  () => _saveExclusionsToTicket =
+                                                      !_saveExclusionsToTicket,
+                                                ),
+                                          borderRadius: BorderRadius.circular(
+                                            6,
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              vertical: 2,
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                SizedBox(
+                                                  width: 26,
+                                                  height: 26,
+                                                  child: Checkbox(
+                                                    key: const ValueKey(
+                                                      'push_save_exclusions_checkbox',
+                                                    ),
+                                                    value:
+                                                        _saveExclusionsToTicket,
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    materialTapTargetSize:
+                                                        MaterialTapTargetSize
+                                                            .shrinkWrap,
+                                                    onChanged: _executing
+                                                        ? null
+                                                        : (v) => setState(
+                                                            () =>
+                                                                _saveExclusionsToTicket =
+                                                                    v ?? false,
+                                                          ),
                                                   ),
                                                 ),
-                                              );
-                                            },
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: Text(
+                                                    'Guardar exclusiones en el ticket al hacer push',
+                                                    style: TextStyle(
+                                                      fontSize: 11.2,
+                                                      color: isDark
+                                                          ? Colors.white70
+                                                          : Colors.black87,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                         ),
+                                      ],
                                     ],
                                   ),
                                 );
@@ -1436,7 +2412,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                               ),
                             ),
 
-                            if (_stepStatus.isNotEmpty) ...[
+                            if (_executing && _stepStatus.isNotEmpty) ...[
                               const SizedBox(height: 14),
                               Row(
                                 children: [
@@ -1459,6 +2435,78 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                                     ),
                                   ),
                                 ],
+                              ),
+                            ],
+
+                            if (_completed && _successMessage != null) ...[
+                              const SizedBox(height: 14),
+                              Container(
+                                key: const ValueKey('push_success_banner'),
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: Colors.green.shade900.withValues(
+                                    alpha: isDark ? 0.24 : 0.10,
+                                  ),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: Colors.green.shade600.withValues(
+                                      alpha: 0.55,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.check_circle_rounded,
+                                      color: isDark
+                                          ? Colors.greenAccent.shade400
+                                          : Colors.green.shade700,
+                                      size: 18,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        _successMessage!,
+                                        style: TextStyle(
+                                          color: isDark
+                                              ? Colors.greenAccent.shade200
+                                              : Colors.green.shade800,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    TextButton.icon(
+                                      key: const ValueKey(
+                                        'push_open_publish_btn',
+                                      ),
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: isDark
+                                            ? Colors.greenAccent.shade200
+                                            : Colors.green.shade800,
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                      ),
+                                      onPressed: _openPublishFolder,
+                                      icon: const Icon(
+                                        Icons.folder_open_rounded,
+                                        size: 16,
+                                      ),
+                                      label: const Text(
+                                        'Abrir publish/',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ],
 
@@ -1580,15 +2628,42 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                   spacing: 12,
                   runSpacing: 8,
                   children: [
-                    OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
+                    if (_completed)
+                      OutlinedButton.icon(
+                        key: const ValueKey('push_done_btn'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: isDark
+                              ? Colors.tealAccent.shade200
+                              : Colors.teal.shade700,
+                          side: BorderSide(
+                            color: isDark
+                                ? Colors.tealAccent.shade200.withValues(
+                                    alpha: 0.5,
+                                  )
+                                : Colors.teal.shade700.withValues(alpha: 0.6),
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        onPressed: _isBusy
+                            ? null
+                            : () => _closeDialog(_completedTicket),
+                        icon: const Icon(Icons.check_circle_rounded, size: 18),
+                        label: const Text('Listo'),
+                      )
+                    else
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        onPressed: _handleCancelOrClose,
+                        child: Text(
+                          _isBusy ? 'Cancelar operación' : 'Cancelar',
                         ),
                       ),
-                      onPressed: _executing ? null : () => _closeDialog(null),
-                      child: const Text('Cancelar'),
-                    ),
                     FilledButton.icon(
                       style: FilledButton.styleFrom(
                         backgroundColor: Colors.green.shade700,
@@ -1597,7 +2672,10 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),
-                      onPressed: (_executing || _selectedArtifactKeys.isEmpty)
+                      onPressed:
+                          (_isBusy ||
+                              _selectedArtifactKeys.isEmpty ||
+                              !_hasValidTargetBranch)
                           ? null
                           : () => _executeGenerateAndPush(),
                       icon: _executing
@@ -1617,6 +2695,289 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBranchSelectorSection({
+    required bool isDark,
+    required Color borderColor,
+    required ColorScheme cs,
+  }) {
+    final selectedOption = _availableBranches
+        .where((b) => b.name == _currentBranch)
+        .firstOrNull;
+    final checkedOutIsProtected =
+        _checkedOutBranch != null &&
+        GitService.isProtectedBranch(_checkedOutBranch!);
+    final canSelectBranch =
+        !_isBusy && !_loadingBranches && _availableBranches.isNotEmpty;
+    final canPull =
+        !_isBusy &&
+        !_loadingBranches &&
+        _hasValidTargetBranch &&
+        (_localPath.isNotEmpty || widget.branchPuller != null);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.alt_route_rounded,
+              size: 14,
+              color: Colors.teal.shade400,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              'Rama destino para push:',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: isDark ? Colors.white : Colors.black87,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '(${_availableBranches.length} disponible${_availableBranches.length == 1 ? '' : 's'})',
+              style: TextStyle(
+                fontSize: 10.5,
+                color: isDark ? Colors.white54 : Colors.black54,
+              ),
+            ),
+            const Spacer(),
+            if (_loadingBranches)
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                key: const ValueKey('push_branch_dropdown'),
+                onTap: canSelectBranch
+                    ? () => _openBranchPickerDialog(
+                        isDark: isDark,
+                        borderColor: borderColor,
+                        cs: cs,
+                      )
+                    : null,
+                borderRadius: BorderRadius.circular(7),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark ? const Color(0xFF101318) : Colors.white,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: selectedOption == null && checkedOutIsProtected
+                          ? Colors.amber.withValues(alpha: 0.65)
+                          : borderColor,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.search_rounded,
+                        size: 14,
+                        color: isDark ? Colors.white54 : Colors.black45,
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: selectedOption != null
+                            ? Text(
+                                selectedOption.name,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontFamily: 'Consolas, monospace',
+                                  fontWeight: selectedOption.isCurrent
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
+                                  color: isDark ? Colors.white : Colors.black87,
+                                ),
+                              )
+                            : Text(
+                                _availableBranches.isEmpty
+                                    ? 'Sin ramas disponibles (master/main excluidas)'
+                                    : 'Buscar o seleccionar una rama destino...',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: isDark
+                                      ? Colors.white38
+                                      : Colors.black45,
+                                ),
+                              ),
+                      ),
+                      if (selectedOption != null) ...[
+                        if (selectedOption.isCurrent) ...[
+                          const SizedBox(width: 6),
+                          _branchChip('actual', Colors.green),
+                        ],
+                        const SizedBox(width: 4),
+                        _branchChip(
+                          selectedOption.scopeLabel,
+                          selectedOption.isLocal && selectedOption.isRemote
+                              ? Colors.blue
+                              : (selectedOption.isLocal
+                                    ? Colors.indigo
+                                    : Colors.amber),
+                        ),
+                      ],
+                      const SizedBox(width: 6),
+                      Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 17,
+                        color: canSelectBranch
+                            ? (isDark ? Colors.white70 : Colors.black54)
+                            : (isDark ? Colors.white24 : Colors.black26),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Tooltip(
+              message: _hasValidTargetBranch
+                  ? 'Actualizar la rama $_currentBranch desde origin (git pull)'
+                  : 'Selecciona una rama válida para hacer pull',
+              child: OutlinedButton.icon(
+                key: const ValueKey('push_pull_branch_btn'),
+                onPressed: canPull ? _pullSelectedBranch : null,
+                icon: _pullingBranch
+                    ? const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.download_rounded, size: 14),
+                label: Text(
+                  _pullingBranch ? 'Pull...' : 'Pull',
+                  style: const TextStyle(fontSize: 11),
+                ),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 9,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Tooltip(
+              message: 'Actualizar lista de ramas desde origin (git fetch)',
+              child: IconButton(
+                key: const ValueKey('push_refresh_branches_btn'),
+                onPressed: (_isBusy || _loadingBranches)
+                    ? null
+                    : () => _refreshBranches(fetchRemote: true),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                visualDensity: VisualDensity.compact,
+                style: IconButton.styleFrom(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                    side: BorderSide(color: borderColor),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (checkedOutIsProtected) ...[
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(
+                Icons.shield_outlined,
+                size: 13,
+                color: Colors.amber.shade600,
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  'El clon está en "$_checkedOutBranch" (excluida por seguridad). Selecciona una rama de trabajo para hacer push.',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: Colors.amber.shade700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ] else if (_availableBranches.isEmpty &&
+            (_localPath.isNotEmpty || widget.branchesLoader != null) &&
+            !_loadingBranches) ...[
+          const SizedBox(height: 6),
+          Text(
+            'No se encontraron ramas disponibles (master y main están excluidas). Crea una rama hotfix o pulsa actualizar.',
+            style: TextStyle(fontSize: 10.5, color: Colors.amber.shade700),
+          ),
+        ],
+        if (_branchesError != null && _branchesError!.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Text(
+            'Aviso al consultar remoto: $_branchesError',
+            style: TextStyle(fontSize: 10.5, color: cs.error),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _openBranchPickerDialog({
+    required bool isDark,
+    required Color borderColor,
+    required ColorScheme cs,
+  }) async {
+    final selected = await showFloatingDialog<String>(
+      context,
+      (ctx, close) => _BranchPickerDialog(
+        branches: _availableBranches,
+        currentBranch: _currentBranch,
+        ticketNumber: widget.ticket.numeroSolicitud,
+        isDark: isDark,
+        borderColor: borderColor,
+        colorScheme: cs,
+        onClose: close,
+      ),
+    );
+
+    if (selected != null && mounted) {
+      setState(() {
+        _currentBranch = selected;
+        _errorMessage = null;
+      });
+    }
+  }
+
+  Widget _branchChip(String label, MaterialColor color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.7),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          color: color.shade300,
         ),
       ),
     );
@@ -1650,13 +3011,17 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     String? initialCode,
     String language = 'plsql',
   }) {
-    final effectiveLang =
-        (scriptName?.toLowerCase().endsWith('.yaml') == true ||
-            scriptName?.toLowerCase().endsWith('.yml') == true ||
-            filePath?.toLowerCase().endsWith('.yaml') == true ||
-            filePath?.toLowerCase().endsWith('.yml') == true)
-        ? 'yaml'
-        : language;
+    final lowerName = scriptName?.toLowerCase() ?? '';
+    final lowerPath = filePath?.toLowerCase() ?? '';
+    final isYaml =
+        language == 'yaml' ||
+        lowerName.endsWith('.yaml') ||
+        lowerName.endsWith('.yml') ||
+        lowerName.contains('.yaml ') ||
+        lowerName.contains('.yml ') ||
+        lowerPath.endsWith('.yaml') ||
+        lowerPath.endsWith('.yml');
+    final effectiveLang = isYaml ? 'yaml' : language;
 
     ScriptCodeEditorDialog.show(
       context,
@@ -1686,14 +3051,74 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
   }
 
   Future<void> _openArtifactInEditor(_ArtifactItem item) async {
+    // ── Caso especial RSQL (.yaml) ───────────────────────────────────────────
+    // 1) Si ya se generó el .sql en esta sesión (_exportedFiles), abrir la
+    //    parte exacta recién exportada (respetando splitPart P1/P2/P3).
+    // 2) Antes de exportar, NO escanear _localPath por subcadenas (evita abrir
+    //    un .sql antiguo o de otra parte); mostrar el YAML del ticket filtrado
+    //    a la parte correspondiente si tiene split_file.
+    if (item.categoria == 'RSQL') {
+      final matchExported = _exportedFiles.where(
+        (e) =>
+            e.categoria.toUpperCase() == 'RSQL' &&
+            PushHotfixDialog.matchesExportedRsqlFile(
+              e.nombreArchivo,
+              artifactName: item.nombre,
+              splitPart: item.splitPart,
+            ),
+      );
+      if (matchExported.isNotEmpty) {
+        final f = File(matchExported.first.rutaCompleta);
+        if (f.existsSync()) {
+          _openScriptEditor(
+            filePath: f.path,
+            scriptName: matchExported.first.nombreArchivo,
+            language: 'plsql',
+          );
+          return;
+        }
+      }
+
+      final hasExt = RegExp(
+        r'\.(yaml|yml)$',
+        caseSensitive: false,
+      ).hasMatch(item.nombre.trim());
+      final baseYamlName = hasExt
+          ? item.nombre.trim()
+          : '${item.nombre.trim()}.yaml';
+      final displayName = item.splitPart != null
+          ? '$baseYamlName (P${item.splitPart}/${item.totalParts})'
+          : baseYamlName;
+
+      final rawYaml = item.contenidoDirecto ?? '';
+      if (rawYaml.trim().isNotEmpty) {
+        final previewYaml = PushHotfixDialog.buildRsqlPreviewYaml(
+          rawYaml,
+          splitPart: item.splitPart,
+        );
+        _openScriptEditor(
+          scriptName: displayName,
+          initialCode: previewYaml,
+          language: 'yaml',
+        );
+        return;
+      }
+
+      _openScriptEditor(
+        scriptName: displayName,
+        initialCode:
+            '# Artefacto RSQL: $displayName\n# Sin contenido YAML guardado en el ticket.',
+        language: 'yaml',
+      );
+      return;
+    }
+
     final rawLower = item.nombre.trim().toLowerCase();
     final normalizedBase = DeployTicketOrderItem.normalizeNameForIdentity(
       item.categoria,
       item.nombre,
     ).replaceAll(RegExp(r'\s+'), '_');
-    final searchToken = item.categoria == 'RSQL'
-        ? '${normalizedBase}reverse'
-        : normalizedBase;
+    final searchToken = normalizedBase;
 
     bool matchesGeneratedFileName(String fileName) {
       final lower = fileName.toLowerCase();
@@ -1735,7 +3160,7 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
       } catch (_) {}
     }
 
-    // Si tiene contenido directo (SQL, BLK, RSQL)
+    // Si tiene contenido directo (SQL, BLK)
     if (item.contenidoDirecto != null && item.contenidoDirecto!.isNotEmpty) {
       _openScriptEditor(
         scriptName: item.nombre,
@@ -1799,6 +3224,20 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
   List<_ArtifactItem> _collectArtifacts() {
     final bucketsByKey = <String, List<_ArtifactItem>>{};
+    final rsqlByBaseKey = <String, _ArtifactItem>{};
+    final rsqlConfigCache = <String, ReverseSqlConfig>{};
+
+    ReverseSqlConfig getRsqlConfig(_ArtifactItem base) {
+      return rsqlConfigCache.putIfAbsent(base.nombre, () {
+        final raw = base.contenidoDirecto ?? '';
+        if (raw.trim().isEmpty) return ReverseSqlConfig();
+        try {
+          return ReverseSqlConfig.parseYaml(raw);
+        } catch (_) {
+          return ReverseSqlConfig();
+        }
+      });
+    }
 
     void addStrings(List<String> items, String category, MaterialColor color) {
       var idx = 0;
@@ -1825,17 +3264,18 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         if (name.isEmpty) continue;
         final idKey =
             '$category::${DeployTicketOrderItem.normalizeNameForIdentity(category, name)}';
-        bucketsByKey
-            .putIfAbsent(idKey, () => [])
-            .add(
-              _ArtifactItem(
-                name,
-                category,
-                color,
-                categoryIndex: idx,
-                contenidoDirecto: item.contenido,
-              ),
-            );
+        final art = _ArtifactItem(
+          name,
+          category,
+          color,
+          categoryIndex: idx,
+          contenidoDirecto: item.contenido,
+        );
+        if (category == 'RSQL') {
+          rsqlByBaseKey.putIfAbsent(idKey, () => art);
+        } else {
+          bucketsByKey.putIfAbsent(idKey, () => []).add(art);
+        }
         idx++;
       }
     }
@@ -1852,10 +3292,49 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
 
     final ordered = <_ArtifactItem>[];
     for (final orderItem in widget.ticket.resolvedExecutionOrder()) {
+      final cat = orderItem.categoria.trim().toUpperCase();
+      if (cat == 'RSQL') {
+        final base = rsqlByBaseKey[orderItem.baseIdentityKey];
+        if (base == null) continue;
+        if (orderItem.splitPart != null) {
+          final cfg = getRsqlConfig(base);
+          final groups = cfg.fileGroups;
+          final partIdx = orderItem.splitPart! - 1;
+          final groupTables = (partIdx >= 0 && partIdx < groups.length)
+              ? groups[partIdx]
+              : const <ReverseSqlTableConfig>[];
+          final isSplitTable =
+              groupTables.length == 1 && groupTables.first.splitFile == true;
+          ordered.add(
+            base.copyWith(
+              nuOrden: orderItem.nuOrden,
+              splitPart: orderItem.splitPart,
+              totalParts: groups.isEmpty ? 1 : groups.length,
+              isSplitTable: isSplitTable,
+              groupTables: groupTables.map((t) => t.name).toList(),
+              initiallyExcluded: orderItem.excluido,
+            ),
+          );
+        } else {
+          ordered.add(
+            base.copyWith(
+              nuOrden: orderItem.nuOrden,
+              initiallyExcluded: orderItem.excluido,
+            ),
+          );
+        }
+        continue;
+      }
+
       final bucket = bucketsByKey[orderItem.baseIdentityKey];
       if (bucket != null && bucket.isNotEmpty) {
         final matched = bucket.removeAt(0);
-        ordered.add(matched.copyWithOrder(ordered.length + 1));
+        ordered.add(
+          matched.copyWith(
+            nuOrden: orderItem.nuOrden,
+            initiallyExcluded: orderItem.excluido,
+          ),
+        );
       }
     }
 
@@ -1870,6 +3349,11 @@ class _ArtifactItem {
   final int categoryIndex;
   final int nuOrden;
   final String? contenidoDirecto;
+  final int? splitPart;
+  final int totalParts;
+  final bool isSplitTable;
+  final List<String> groupTables;
+  final bool initiallyExcluded;
 
   const _ArtifactItem(
     this.nombre,
@@ -1878,16 +3362,352 @@ class _ArtifactItem {
     this.categoryIndex = 0,
     this.nuOrden = 1,
     this.contenidoDirecto,
+    this.splitPart,
+    this.totalParts = 1,
+    this.isSplitTable = false,
+    this.groupTables = const [],
+    this.initiallyExcluded = false,
   });
 
-  _ArtifactItem copyWithOrder(int nextOrder) => _ArtifactItem(
+  _ArtifactItem copyWith({
+    int? nuOrden,
+    int? splitPart,
+    int? totalParts,
+    bool? isSplitTable,
+    List<String>? groupTables,
+    bool? initiallyExcluded,
+  }) => _ArtifactItem(
     nombre,
     categoria,
     color,
     categoryIndex: categoryIndex,
-    nuOrden: nextOrder,
+    nuOrden: nuOrden ?? this.nuOrden,
     contenidoDirecto: contenidoDirecto,
+    splitPart: splitPart ?? this.splitPart,
+    totalParts: totalParts ?? this.totalParts,
+    isSplitTable: isSplitTable ?? this.isSplitTable,
+    groupTables: groupTables ?? this.groupTables,
+    initiallyExcluded: initiallyExcluded ?? this.initiallyExcluded,
   );
 
-  String get selectionKey => '$categoria::$categoryIndex::$nombre';
+  String get selectionKey => splitPart != null
+      ? '$categoria::$categoryIndex::$nombre#P$splitPart'
+      : '$categoria::$categoryIndex::$nombre';
+
+  String get orderIdentityKey {
+    final base =
+        '$categoria::${DeployTicketOrderItem.normalizeNameForIdentity(categoria, nombre)}';
+    return (categoria == 'RSQL' && splitPart != null)
+        ? '$base#P$splitPart'
+        : base;
+  }
+}
+
+class _BranchPickerDialog extends StatefulWidget {
+  final List<GitBranchOption> branches;
+  final String currentBranch;
+  final String ticketNumber;
+  final bool isDark;
+  final Color borderColor;
+  final ColorScheme colorScheme;
+  final void Function([String? result]) onClose;
+
+  const _BranchPickerDialog({
+    required this.branches,
+    required this.currentBranch,
+    required this.ticketNumber,
+    required this.isDark,
+    required this.borderColor,
+    required this.colorScheme,
+    required this.onClose,
+  });
+
+  @override
+  State<_BranchPickerDialog> createState() => _BranchPickerDialogState();
+}
+
+class _BranchPickerDialogState extends State<_BranchPickerDialog> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _scopeFilter = 'all'; // 'all' | 'local' | 'remote'
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Widget _branchChip(String label, MaterialColor color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.7),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w700,
+          color: color.shade300,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFilterChip(String id, String label, int count) {
+    final active = _scopeFilter == id;
+    final cs = widget.colorScheme;
+    return InkWell(
+      key: ValueKey('push_branch_scope_$id'),
+      onTap: () => setState(() => _scopeFilter = id),
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: active
+              ? cs.primary.withValues(alpha: 0.18)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: active ? cs.primary : widget.borderColor),
+        ),
+        child: Text(
+          '$label ($count)',
+          style: TextStyle(
+            fontSize: 10.5,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            color: active
+                ? cs.primary
+                : (widget.isDark ? Colors.white70 : Colors.black87),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = widget.isDark;
+    final borderColor = widget.borderColor;
+    final cs = widget.colorScheme;
+
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final filtered = widget.branches.where((b) {
+      if (_scopeFilter == 'local' && !b.isLocal) return false;
+      if (_scopeFilter == 'remote' && !b.isRemote) return false;
+      if (query.isEmpty) return true;
+      return b.name.toLowerCase().contains(query);
+    }).toList();
+
+    final localCount = widget.branches.where((b) => b.isLocal).length;
+    final remoteCount = widget.branches.where((b) => b.isRemote).length;
+
+    final bg = isDark ? const Color(0xFF15181E) : Colors.white;
+    final headerBg = isDark ? const Color(0xFF1B1F27) : Colors.grey.shade50;
+
+    return Dialog(
+      backgroundColor: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: borderColor),
+      ),
+      child: SizedBox(
+        width: 540,
+        height: 480,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: headerBg,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(12),
+                ),
+                border: Border(bottom: BorderSide(color: borderColor)),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.alt_route_rounded,
+                    size: 17,
+                    color: Colors.teal.shade400,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Seleccionar rama destino (${filtered.length}/${widget.branches.length})',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => widget.onClose(),
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    key: const ValueKey('push_branch_search_input'),
+                    controller: _searchCtrl,
+                    autofocus: true,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontFamily: 'Consolas, monospace',
+                      color: isDark ? Colors.white : Colors.black87,
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search_rounded, size: 16),
+                      suffixIcon: query.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear_rounded, size: 15),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() {});
+                              },
+                            )
+                          : null,
+                      hintText:
+                          'Buscar rama por nombre (ej. hf_, ${widget.ticketNumber})...',
+                      hintStyle: TextStyle(
+                        fontSize: 11.5,
+                        color: isDark ? Colors.white38 : Colors.black45,
+                      ),
+                      filled: true,
+                      fillColor: isDark
+                          ? const Color(0xFF101318)
+                          : Colors.grey.shade50,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: borderColor),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: borderColor),
+                      ),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: (_) {
+                      if (filtered.length == 1) {
+                        widget.onClose(filtered.first.name);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      _buildFilterChip('all', 'Todas', widget.branches.length),
+                      _buildFilterChip('local', 'Locales', localCount),
+                      _buildFilterChip('remote', 'Remotas', remoteCount),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: borderColor),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          'No hay ramas que coincidan con "$query".',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontStyle: FontStyle.italic,
+                            color: isDark ? Colors.white54 : Colors.black54,
+                          ),
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => Divider(
+                        height: 1,
+                        color: borderColor.withValues(alpha: 0.45),
+                      ),
+                      itemBuilder: (context, idx) {
+                        final opt = filtered[idx];
+                        final isSelected = opt.name == widget.currentBranch;
+                        return InkWell(
+                          key: ValueKey('push_branch_option_${opt.name}'),
+                          onTap: () => widget.onClose(opt.name),
+                          child: Container(
+                            color: isSelected
+                                ? cs.primary.withValues(alpha: 0.12)
+                                : Colors.transparent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 9,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  isSelected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.alt_route_rounded,
+                                  size: 15,
+                                  color: isSelected
+                                      ? cs.primary
+                                      : (isDark
+                                            ? Colors.white38
+                                            : Colors.black38),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    opt.name,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontFamily: 'Consolas, monospace',
+                                      fontWeight: (opt.isCurrent || isSelected)
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: isDark
+                                          ? Colors.white
+                                          : Colors.black87,
+                                    ),
+                                  ),
+                                ),
+                                if (opt.isCurrent) ...[
+                                  const SizedBox(width: 6),
+                                  _branchChip('actual', Colors.green),
+                                ],
+                                const SizedBox(width: 4),
+                                _branchChip(
+                                  opt.scopeLabel,
+                                  opt.isLocal && opt.isRemote
+                                      ? Colors.blue
+                                      : (opt.isLocal
+                                            ? Colors.indigo
+                                            : Colors.amber),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

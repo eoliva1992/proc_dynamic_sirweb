@@ -10,6 +10,7 @@ import '../providers/procedimientos_provider.dart';
 import '../services/editor_cursor_store.dart';
 import '../services/oracle_credenciales_service.dart';
 import '../services/server_config_service.dart';
+import '../services/tour_service.dart';
 import 'ambiente_selector.dart';
 import 'app_toast.dart';
 import 'constellation_background.dart';
@@ -20,6 +21,9 @@ import 'floating_window.dart'
         WindowButton,
         showFloatingDialog,
         showFloatingWindow;
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 
 /// Diálogo / ventana flotante profesional para configurar la dirección del servidor SirWeb
 /// y gestionar en caliente las credenciales de los ambientes Oracle con auditoría.
@@ -105,6 +109,95 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
   int _historyTotal = 0;
   bool _hasMoreHistory = false;
   final Set<String> _revealedPasswordIds = {};
+  final GlobalKey _tourTabsKey = GlobalKey();
+  final GlobalKey _tourServerUrlKey = GlobalKey();
+  final GlobalKey _tourPingBtnKey = GlobalKey();
+  final GlobalKey _tourResetBtnKey = GlobalKey();
+  final GlobalKey _tourSaveBtnKey = GlobalKey();
+  final GlobalKey _tourOracleOverviewKey = GlobalKey();
+  final GlobalKey _tourOracleAmbientesKey = GlobalKey();
+  final GlobalKey _tourOracleFormKey = GlobalKey();
+  final GlobalKey _tourOracleActionsKey = GlobalKey();
+  final GlobalKey _tourHistoryFiltersKey = GlobalKey();
+  final GlobalKey _tourHistoryListKey = GlobalKey();
+  final GlobalKey _tourEditorCursorKey = GlobalKey();
+  bool _tourActive = false;
+  int? _tabIndexBeforeTour;
+  VoidCallback? _startWindowTour;
+
+  int? _tabIndexForTourKey(GlobalKey key) {
+    if (key == _tourServerUrlKey ||
+        key == _tourPingBtnKey ||
+        key == _tourResetBtnKey ||
+        key == _tourSaveBtnKey) {
+      return 0;
+    }
+    if (key == _tourOracleOverviewKey ||
+        key == _tourOracleAmbientesKey ||
+        key == _tourOracleFormKey ||
+        key == _tourOracleActionsKey) {
+      return 1;
+    }
+    if (key == _tourHistoryFiltersKey || key == _tourHistoryListKey) {
+      return 2;
+    }
+    if (key == _tourEditorCursorKey) {
+      return 3;
+    }
+    return null;
+  }
+
+  void _handleTourBeforeStart() {
+    _tabIndexBeforeTour = _tabController.index;
+    setState(() {
+      _tourActive = true;
+      if (_tabController.index != 0) {
+        _tabController.index = 0;
+      }
+    });
+  }
+
+  void _handleTourStepChanged(int index, GlobalKey key) {
+    final targetTab = _tabIndexForTourKey(key);
+    if (targetTab != null && _tabController.index != targetTab) {
+      setState(() {
+        _tabController.index = targetTab;
+      });
+    }
+  }
+
+  void _restoreAfterTour() {
+    final prevTab = _tabIndexBeforeTour;
+    _tabIndexBeforeTour = null;
+    if (!mounted) return;
+    setState(() {
+      _tourActive = false;
+      if (prevTab != null &&
+          prevTab >= 0 &&
+          prevTab < _tabController.length &&
+          _tabController.index != prevTab) {
+        _tabController.index = prevTab;
+      }
+    });
+  }
+
+  List<GlobalKey> _buildTourKeys() {
+    final candidates = <GlobalKey>[
+      _tourTabsKey,
+      _tourServerUrlKey,
+      _tourPingBtnKey,
+      _tourResetBtnKey,
+      _tourSaveBtnKey,
+      _tourOracleOverviewKey,
+      _tourOracleAmbientesKey,
+      _tourOracleFormKey,
+      _tourOracleActionsKey,
+      _tourHistoryFiltersKey,
+      _tourHistoryListKey,
+      _tourEditorCursorKey,
+    ];
+    return candidates.where((k) => k.currentContext != null).toList();
+  }
 
   @override
   void initState() {
@@ -127,6 +220,9 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
   }
 
   void _onTabChanged() {
+    if (_tourActive && mounted) {
+      setState(() {});
+    }
     if (_tabController.index == 2 &&
         _historyItems.isEmpty &&
         !_isLoadingHistory) {
@@ -690,244 +786,280 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_maximized) {
-            _toggleMaximized();
-          } else {
-            _closeDialog();
-          }
-        },
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.serverConfig,
+      welcomeStep: TourCatalog.welcomeServerConfig,
+      onBeforeStart: _handleTourBeforeStart,
+      onStepChanged: _handleTourStepChanged,
+      onTourFinished: _restoreAfterTour,
+      onTourDismissed: _restoreAfterTour,
+      keysProvider: _buildTourKeys,
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_maximized) {
+                _toggleMaximized();
+              } else {
+                _closeDialog();
+              }
+            },
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: bg,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 0 : (_minimized ? 8 : 16),
-                    ),
-                    border: Border.all(
-                      color: isDark
-                          ? borderColor
-                          : cs.outlineVariant.withValues(alpha: 0.7),
-                      width: 1.0,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.65 : 0.22,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 0 : (_minimized ? 8 : 16),
                         ),
-                        blurRadius: _minimized ? 16 : 36,
-                        offset: Offset(0, _minimized ? 4 : 14),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Servidor SirWeb & Oracle',
-                          icon: Icons.dns_rounded,
-                          accentColor: cs.primary,
-                          badge: _selectedAmbiente.toUpperCase(),
-                          badgeColor: _selectedAmbiente.toLowerCase() == 'prod'
-                              ? Colors.red.shade700
-                              : cs.primary,
-                          onRestore: _toggleMinimized,
-                          onClose: _closeDialog,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                // Encabezado Constellation
-                                _buildHeader(cs, isDark),
-
-                                // Barra de Pestañas
-                                Container(
-                                  decoration: BoxDecoration(
-                                    color: isDark
-                                        ? const Color(0xFF252731)
-                                        : const Color(0xFFF3F5F8),
-                                    border: Border(
-                                      bottom: BorderSide(
-                                        color: isDark
-                                            ? borderColor
-                                            : Colors.grey.shade300,
-                                      ),
-                                    ),
-                                  ),
-                                  child: TabBar(
-                                    controller: _tabController,
-                                    isScrollable: false,
-                                    labelColor: cs.primary,
-                                    unselectedLabelColor: isDark
-                                        ? Colors.white60
-                                        : Colors.black54,
-                                    indicatorColor: cs.primary,
-                                    indicatorWeight: 3,
-                                    labelStyle: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                      fontSize: 13.5,
-                                    ),
-                                    tabs: const [
-                                      Tab(
-                                        icon: Icon(Icons.dns_rounded, size: 18),
-                                        text: 'Servidor SirWeb',
-                                      ),
-                                      Tab(
-                                        icon: Icon(Icons.key_rounded, size: 18),
-                                        text: 'Ambientes Oracle & Credenciales',
-                                      ),
-                                      Tab(
-                                        icon: Icon(
-                                          Icons.history_rounded,
-                                          size: 18,
-                                        ),
-                                        text: 'Historial de Auditoría',
-                                      ),
-                                      Tab(
-                                        icon: Icon(
-                                          Icons.text_fields_rounded,
-                                          size: 18,
-                                        ),
-                                        text: 'Editor de Código',
-                                      ),
-                                    ],
-                                  ),
-                                ),
-
-                                // Contenido con TabBarView
-                                Expanded(
-                                  child: TabBarView(
-                                    controller: _tabController,
-                                    children: [
-                                      _buildServidorTab(cs, isDark),
-                                      _buildOracleCredencialesTab(cs, isDark),
-                                      _buildHistorialTab(cs, isDark),
-                                      _buildEditorTab(cs, isDark),
-                                    ],
-                                  ),
-                                ),
-                              ],
+                        border: Border.all(
+                          color: isDark
+                              ? borderColor
+                              : cs.outlineVariant.withValues(alpha: 0.7),
+                          width: 1.0,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.65 : 0.22,
                             ),
+                            blurRadius: _minimized ? 16 : 36,
+                            offset: Offset(0, _minimized ? 4 : 14),
                           ),
-                        ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: 'Servidor SirWeb & Oracle',
+                              icon: Icons.dns_rounded,
+                              accentColor: cs.primary,
+                              badge: _selectedAmbiente.toUpperCase(),
+                              badgeColor:
+                                  _selectedAmbiente.toLowerCase() == 'prod'
+                                  ? Colors.red.shade700
+                                  : cs.primary,
+                              onRestore: _toggleMinimized,
+                              onClose: _closeDialog,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Column(
+                                  children: [
+                                    _buildHeader(cs, isDark),
+                                    // TabBar
+                                    GuidedShowcase(
+                                      showcaseKey: _tourTabsKey,
+                                      step: TourCatalog.serverConfigTabs,
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          color: isDark
+                                              ? const Color(0xFF252731)
+                                              : const Color(0xFFF3F5F8),
+                                          border: Border(
+                                            bottom: BorderSide(
+                                              color: isDark
+                                                  ? borderColor
+                                                  : Colors.grey.shade300,
+                                            ),
+                                          ),
+                                        ),
+                                        child: TabBar(
+                                          controller: _tabController,
+                                          isScrollable: false,
+                                          labelColor: cs.primary,
+                                          unselectedLabelColor: isDark
+                                              ? Colors.white60
+                                              : Colors.black54,
+                                          indicatorColor: cs.primary,
+                                          indicatorWeight: 3,
+                                          labelStyle: const TextStyle(
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 13.5,
+                                          ),
+                                          tabs: const [
+                                            Tab(
+                                              icon: Icon(
+                                                Icons.dns_rounded,
+                                                size: 18,
+                                              ),
+                                              text: 'Servidor SirWeb',
+                                            ),
+                                            Tab(
+                                              icon: Icon(
+                                                Icons.key_rounded,
+                                                size: 18,
+                                              ),
+                                              text:
+                                                  'Ambientes Oracle & Credenciales',
+                                            ),
+                                            Tab(
+                                              icon: Icon(
+                                                Icons.history_rounded,
+                                                size: 18,
+                                              ),
+                                              text: 'Historial de Auditoría',
+                                            ),
+                                            Tab(
+                                              icon: Icon(
+                                                Icons.text_fields_rounded,
+                                                size: 18,
+                                              ),
+                                              text: 'Editor de Código',
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+
+                                    // Contenido con TabBarView (IndexedStack durante el tour para montar las 4 pestañas)
+                                    Expanded(
+                                      child: _tourActive
+                                          ? IndexedStack(
+                                              index: _tabController.index,
+                                              children: [
+                                                _buildServidorTab(cs, isDark),
+                                                _buildOracleCredencialesTab(
+                                                  cs,
+                                                  isDark,
+                                                ),
+                                                _buildHistorialTab(cs, isDark),
+                                                _buildEditorTab(cs, isDark),
+                                              ],
+                                            )
+                                          : TabBarView(
+                                              controller: _tabController,
+                                              children: [
+                                                _buildServidorTab(cs, isDark),
+                                                _buildOracleCredencialesTab(
+                                                  cs,
+                                                  isDark,
+                                                ),
+                                                _buildHistorialTab(cs, isDark),
+                                                _buildEditorTab(cs, isDark),
+                                              ],
+                                            ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
                 ),
-              ),
+
+                // Resize handle derecho
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 54,
+                    width: 10,
+                    height: (h - 64).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screen.width - 20,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // Resize handle inferior
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            480.0,
+                            screen.height - 20,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // Resize handle esquina inferior derecha
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screen.width - 20,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            480.0,
+                            screen.height - 20,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-
-            // Resize handle derecho
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 54,
-                width: 10,
-                height: (h - 64).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screen.width - 20,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // Resize handle inferior
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        480.0,
-                        screen.height - 20,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // Resize handle esquina inferior derecha
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screen.width - 20,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        480.0,
-                        screen.height - 20,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
   Widget _buildHeader(ColorScheme cs, bool isDark) {
     return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+      behavior: HitTestBehavior.translucent,
       onDoubleTap: _minimized ? _toggleMinimized : _toggleMaximized,
       child: MouseRegion(
         cursor: (_maximized || _minimized)
             ? SystemMouseCursors.basic
             : SystemMouseCursors.grab,
         child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
+          behavior: HitTestBehavior.translucent,
           onPanUpdate: (_maximized || _minimized)
               ? null
               : (d) => setState(() {
@@ -1007,6 +1139,12 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
                     ],
                   ),
                 ),
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de configuración del servidor',
+                  style: TourHelpButtonStyle.headerDark,
+                ),
+                const SizedBox(width: 4),
                 WindowButton(
                   icon: Icons.remove_rounded,
                   tooltip: 'Minimizar',
@@ -1050,96 +1188,110 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: cardBg,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: borderColor),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.link_rounded, color: cs.primary, size: 20),
-                      const SizedBox(width: 8),
-                      const Text(
-                        'Dirección Base del Servidor (REST / MCP)',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14,
+            GuidedShowcase(
+              showcaseKey: _tourServerUrlKey,
+              step: TourCatalog.serverUrlCard,
+              child: Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: cardBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.link_rounded, color: cs.primary, size: 20),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'Dirección Base del Servidor (REST / MCP)',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    controller: _urlController,
-                    decoration: InputDecoration(
-                      hintText: 'ej: http://localhost:5179',
-                      filled: true,
-                      fillColor: isDark
-                          ? const Color(0xFF1B1C22)
-                          : Colors.white,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide(color: borderColor),
-                      ),
-                      prefixIcon: const Icon(Icons.language_rounded),
-                      suffixIcon: IconButton(
-                        tooltip: 'Probar ping a la URL',
-                        icon: _isTestingPing
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.network_check_rounded),
-                        onPressed: _isTestingPing
-                            ? null
-                            : _probarConexionServidor,
-                      ),
+                      ],
                     ),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'La URL no puede estar vacía';
-                      }
-                      final trimmed = value.trim();
-                      if (!trimmed.startsWith('http://') &&
-                          !trimmed.startsWith('https://')) {
-                        return 'La URL debe comenzar con http:// o https://';
-                      }
-                      try {
-                        Uri.parse(trimmed);
-                      } catch (_) {
-                        return 'Formato de URL no válido';
-                      }
-                      return null;
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        'Valor predeterminado: ${ServerConfigService.getDefault()}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: isDark ? Colors.white54 : Colors.grey.shade600,
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: _urlController,
+                      decoration: InputDecoration(
+                        hintText: 'ej: http://localhost:5179',
+                        filled: true,
+                        fillColor: isDark
+                            ? const Color(0xFF1B1C22)
+                            : Colors.white,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: borderColor),
+                        ),
+                        prefixIcon: const Icon(Icons.language_rounded),
+                        suffixIcon: GuidedShowcase(
+                          showcaseKey: _tourPingBtnKey,
+                          step: TourCatalog.serverBtnPing,
+                          child: IconButton(
+                            tooltip: 'Probar ping a la URL',
+                            icon: _isTestingPing
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.network_check_rounded),
+                            onPressed: _isTestingPing
+                                ? null
+                                : _probarConexionServidor,
+                          ),
                         ),
                       ),
-                      TextButton.icon(
-                        icon: const Icon(Icons.restore_rounded, size: 16),
-                        label: const Text('Restablecer predeterminado'),
-                        onPressed: _resetServidorDefault,
-                      ),
-                    ],
-                  ),
-                ],
+                      validator: (value) {
+                        if (value == null || value.trim().isEmpty) {
+                          return 'La URL no puede estar vacía';
+                        }
+                        final trimmed = value.trim();
+                        if (!trimmed.startsWith('http://') &&
+                            !trimmed.startsWith('https://')) {
+                          return 'La URL debe comenzar con http:// o https://';
+                        }
+                        try {
+                          Uri.parse(trimmed);
+                        } catch (_) {
+                          return 'Formato de URL no válido';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          'Valor predeterminado: ${ServerConfigService.getDefault()}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark
+                                ? Colors.white54
+                                : Colors.grey.shade600,
+                          ),
+                        ),
+                        GuidedShowcase(
+                          showcaseKey: _tourResetBtnKey,
+                          step: TourCatalog.serverBtnReset,
+                          child: TextButton.icon(
+                            icon: const Icon(Icons.restore_rounded, size: 16),
+                            label: const Text('Restablecer predeterminado'),
+                            onPressed: _resetServidorDefault,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 16),
@@ -1231,28 +1383,32 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
 
             Align(
               alignment: Alignment.centerRight,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 14,
+              child: GuidedShowcase(
+                showcaseKey: _tourSaveBtnKey,
+                step: TourCatalog.serverBtnSave,
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 14,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
+                  onPressed: _isSavingServer ? null : _guardarServidor,
+                  icon: _isSavingServer
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.save_rounded, size: 18),
+                  label: const Text('Guardar Configuración'),
                 ),
-                onPressed: _isSavingServer ? null : _guardarServidor,
-                icon: _isSavingServer
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.save_rounded, size: 18),
-                label: const Text('Guardar Configuración'),
               ),
             ),
           ],
@@ -1265,65 +1421,75 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
 
   Widget _buildOracleCredencialesTab(ColorScheme cs, bool isDark) {
     if (_isLoadingCredentials) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(
-              width: 32,
-              height: 32,
-              child: CircularProgressIndicator(strokeWidth: 2.5),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Consultando credenciales vigentes en el servidor...',
-              style: TextStyle(
-                fontSize: 13,
-                color: isDark ? Colors.white70 : Colors.black87,
+      return GuidedShowcase(
+        showcaseKey: _tourOracleOverviewKey,
+        step: TourCatalog.serverOracleOverview,
+        targetPadding: EdgeInsets.zero,
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 32,
+                height: 32,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
               ),
-            ),
-          ],
+              const SizedBox(height: 16),
+              Text(
+                'Consultando credenciales vigentes en el servidor...',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: isDark ? Colors.white70 : Colors.black87,
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
 
     if (_credentialsError != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.12),
-                  shape: BoxShape.circle,
+      return GuidedShowcase(
+        showcaseKey: _tourOracleOverviewKey,
+        step: TourCatalog.serverOracleOverview,
+        targetPadding: EdgeInsets.zero,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withValues(alpha: 0.12),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.error_outline_rounded,
+                    color: Colors.redAccent,
+                    size: 40,
+                  ),
                 ),
-                child: const Icon(
-                  Icons.error_outline_rounded,
-                  color: Colors.redAccent,
-                  size: 40,
+                const SizedBox(height: 14),
+                const Text(
+                  'No se pudo obtener el estado de credenciales',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                 ),
-              ),
-              const SizedBox(height: 14),
-              const Text(
-                'No se pudo obtener el estado de credenciales',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                _credentialsError!,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.red.shade400, fontSize: 12.5),
-              ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: _cargarCredencialesOracle,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('Reintentar conexión'),
-              ),
-            ],
+                const SizedBox(height: 6),
+                Text(
+                  _credentialsError!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.red.shade400, fontSize: 12.5),
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: _cargarCredencialesOracle,
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('Reintentar conexión'),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -1357,784 +1523,825 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // ── Selector de Ambientes en Tarjetas Compactas ────────────────────
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Text(
-                'Seleccionar Ambiente:',
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  fontSize: 13,
-                  color: isDark ? Colors.white70 : Colors.black87,
-                ),
-              ),
-              const Spacer(),
-              IconButton.filledTonal(
-                tooltip: 'Refrescar credenciales desde el servidor',
-                style: IconButton.styleFrom(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-                icon: const Icon(Icons.refresh_rounded, size: 16),
-                onPressed: _cargarCredencialesOracle,
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          // Grid horizontal de tarjetas de ambiente
-          LayoutBuilder(
-            builder: (context, constraints) {
-              return Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: AmbienteSelector.ambientes.map((amb) {
-                  final isSel =
-                      amb.toLowerCase() == _selectedAmbiente.toLowerCase();
-                  final itemColor = AmbienteSelector.colorForAmbiente(amb);
-                  final statusObj = _credentials.firstWhere(
-                    (c) => c.ambiente.toLowerCase() == amb.toLowerCase(),
-                    orElse: () => OracleCredentialStatus(
-                      ambiente: amb,
-                      userId: '',
-                      password: '',
-                      host: '',
-                      port: '',
-                      origen: 'Config',
+          GuidedShowcase(
+            showcaseKey: _tourOracleAmbientesKey,
+            step: TourCatalog.serverOracleAmbientes,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Text(
+                      'Seleccionar Ambiente:',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
                     ),
-                  );
-                  final itemOverride = statusObj.isOverride;
-
-                  return InkWell(
-                    onTap: () {
-                      setState(() {
-                        _selectedAmbiente = amb;
-                        _sincronizarCamposAmbienteActual();
-                      });
-                    },
-                    borderRadius: BorderRadius.circular(10),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isSel
-                            ? itemColor.withValues(alpha: isDark ? 0.22 : 0.12)
-                            : (isDark
-                                  ? const Color(0xFF22242D)
-                                  : const Color(0xFFF8FAFC)),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: isSel
-                              ? itemColor
-                              : (isDark
-                                    ? const Color(0xFF33353F)
-                                    : Colors.grey.shade300),
-                          width: isSel ? 1.8 : 1.0,
+                    const Spacer(),
+                    IconButton.filledTonal(
+                      tooltip: 'Refrescar credenciales desde el servidor',
+                      style: IconButton.styleFrom(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
                         ),
-                        boxShadow: isSel
-                            ? [
-                                BoxShadow(
-                                  color: itemColor.withValues(alpha: 0.25),
-                                  blurRadius: 6,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ]
-                            : null,
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            AmbienteSelector.iconForAmbiente(amb),
-                            size: 17,
-                            color: itemColor,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      onPressed: _cargarCredencialesOracle,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+
+                // Grid horizontal de tarjetas de ambiente
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: AmbienteSelector.ambientes.map((amb) {
+                        final isSel =
+                            amb.toLowerCase() ==
+                            _selectedAmbiente.toLowerCase();
+                        final itemColor = AmbienteSelector.colorForAmbiente(
+                          amb,
+                        );
+                        final statusObj = _credentials.firstWhere(
+                          (c) => c.ambiente.toLowerCase() == amb.toLowerCase(),
+                          orElse: () => OracleCredentialStatus(
+                            ambiente: amb,
+                            userId: '',
+                            password: '',
+                            host: '',
+                            port: '',
+                            origen: 'Config',
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            amb,
-                            style: TextStyle(
-                              fontWeight: isSel
-                                  ? FontWeight.w700
-                                  : FontWeight.w600,
-                              fontSize: 13,
-                              color: isSel
-                                  ? (isDark ? Colors.white : itemColor)
-                                  : (isDark ? Colors.white70 : Colors.black87),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          // Mini-badge de estado
-                          Container(
+                        );
+                        final itemOverride = statusObj.isOverride;
+
+                        return InkWell(
+                          onTap: () {
+                            setState(() {
+                              _selectedAmbiente = amb;
+                              _sincronizarCamposAmbienteActual();
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+                              horizontal: 12,
+                              vertical: 8,
                             ),
                             decoration: BoxDecoration(
-                              color: itemOverride
-                                  ? Colors.amber.withValues(alpha: 0.2)
-                                  : Colors.blue.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(6),
+                              color: isSel
+                                  ? itemColor.withValues(
+                                      alpha: isDark ? 0.22 : 0.12,
+                                    )
+                                  : (isDark
+                                        ? const Color(0xFF22242D)
+                                        : const Color(0xFFF8FAFC)),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: isSel
+                                    ? itemColor
+                                    : (isDark
+                                          ? const Color(0xFF33353F)
+                                          : Colors.grey.shade300),
+                                width: isSel ? 1.8 : 1.0,
+                              ),
+                              boxShadow: isSel
+                                  ? [
+                                      BoxShadow(
+                                        color: itemColor.withValues(
+                                          alpha: 0.25,
+                                        ),
+                                        blurRadius: 6,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ]
+                                  : null,
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Container(
-                                  width: 6,
-                                  height: 6,
-                                  decoration: BoxDecoration(
-                                    color: itemOverride
-                                        ? Colors.amber.shade700
-                                        : Colors.blue.shade600,
-                                    shape: BoxShape.circle,
+                                Icon(
+                                  AmbienteSelector.iconForAmbiente(amb),
+                                  size: 17,
+                                  color: itemColor,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  amb,
+                                  style: TextStyle(
+                                    fontWeight: isSel
+                                        ? FontWeight.w700
+                                        : FontWeight.w600,
+                                    fontSize: 13,
+                                    color: isSel
+                                        ? (isDark ? Colors.white : itemColor)
+                                        : (isDark
+                                              ? Colors.white70
+                                              : Colors.black87),
                                   ),
                                 ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  itemOverride ? 'Override' : 'Config',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
+                                const SizedBox(width: 8),
+                                // Mini-badge de estado
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
                                     color: itemOverride
-                                        ? Colors.amber.shade800
-                                        : Colors.blue.shade700,
+                                        ? Colors.amber.withValues(alpha: 0.2)
+                                        : Colors.blue.withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          color: itemOverride
+                                              ? Colors.amber.shade700
+                                              : Colors.blue.shade600,
+                                          shape: BoxShape.circle,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        itemOverride ? 'Override' : 'Config',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          color: itemOverride
+                                              ? Colors.amber.shade800
+                                              : Colors.blue.shade700,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                  );
-                }).toList(),
-              );
-            },
+                        );
+                      }).toList(),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 18),
 
           // ── Tarjeta de Estado y Edición del Ambiente Seleccionado ──────────
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              color: cardBg,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: borderColor),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.04),
-                  blurRadius: 6,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Cabecera del Ambiente
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(7),
-                          decoration: BoxDecoration(
-                            color: ambColor.withValues(alpha: 0.15),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: ambColor.withValues(alpha: 0.5),
-                            ),
-                          ),
-                          child: Icon(
-                            AmbienteSelector.iconForAmbiente(_selectedAmbiente),
-                            color: ambColor,
-                            size: 19,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Credenciales para $_selectedAmbiente',
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                color: ambColor,
+          GuidedShowcase(
+            showcaseKey: _tourOracleFormKey,
+            step: TourCatalog.serverOracleForm,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: borderColor),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.04),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Cabecera del Ambiente
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(7),
+                            decoration: BoxDecoration(
+                              color: ambColor.withValues(alpha: 0.15),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: ambColor.withValues(alpha: 0.5),
                               ),
                             ),
-                            const SizedBox(height: 2),
+                            child: Icon(
+                              AmbienteSelector.iconForAmbiente(
+                                _selectedAmbiente,
+                              ),
+                              color: ambColor,
+                              size: 19,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Credenciales para $_selectedAmbiente',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: ambColor,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'Define el usuario, contraseña, servidor host y puerto de conexión',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: isDark
+                                      ? Colors.white54
+                                      : Colors.black54,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+
+                      // Badge de origen detallado
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isOverride
+                              ? Colors.amber.withValues(alpha: 0.16)
+                              : Colors.blue.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: isOverride
+                                ? Colors.amber.shade700
+                                : Colors.blue.shade600,
+                            width: 1.2,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isOverride
+                                  ? Icons.bolt_rounded
+                                  : Icons.verified_user_outlined,
+                              size: 14,
+                              color: isOverride
+                                  ? Colors.amber.shade800
+                                  : Colors.blue.shade700,
+                            ),
+                            const SizedBox(width: 6),
                             Text(
-                              'Define el usuario, contraseña, servidor host y puerto de conexión',
+                              isOverride
+                                  ? 'Override Activo en Memoria'
+                                  : 'Configuración Original (appsettings)',
                               style: TextStyle(
-                                fontSize: 11.5,
-                                color: isDark ? Colors.white54 : Colors.black54,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: isOverride
+                                    ? Colors.amber.shade800
+                                    : Colors.blue.shade700,
                               ),
                             ),
                           ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
 
-                    // Badge de origen detallado
+                  // Alerta si es PROD
+                  if (isProd) ...[
                     Container(
+                      margin: const EdgeInsets.only(bottom: 10),
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 5,
+                        horizontal: 12,
+                        vertical: 8,
                       ),
                       decoration: BoxDecoration(
-                        color: isOverride
-                            ? Colors.amber.withValues(alpha: 0.16)
-                            : Colors.blue.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(20),
+                        color: Colors.red.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: isOverride
-                              ? Colors.amber.shade700
-                              : Colors.blue.shade600,
+                          color: Colors.red.shade400,
                           width: 1.2,
                         ),
                       ),
                       child: Row(
-                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            isOverride
-                                ? Icons.bolt_rounded
-                                : Icons.verified_user_outlined,
-                            size: 14,
-                            color: isOverride
-                                ? Colors.amber.shade800
-                                : Colors.blue.shade700,
+                            Icons.warning_amber_rounded,
+                            color: Colors.red.shade700,
+                            size: 20,
                           ),
-                          const SizedBox(width: 6),
-                          Text(
-                            isOverride
-                                ? 'Override Activo en Memoria'
-                                : 'Configuración Original (appsettings)',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: isOverride
-                                  ? Colors.amber.shade800
-                                  : Colors.blue.shade700,
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '¡Atención! Estás modificando el ambiente de PRODUCCIÓN. '
+                              'Cualquier cambio de credenciales afectará en caliente todas las consultas, transacciones y '
+                              'auditorías sobre la base de datos productiva.',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.red.shade800,
+                              ),
                             ),
                           ),
                         ],
                       ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 12),
 
-                // Alerta si es PROD
-                if (isProd) ...[
+                  // Formulario de credenciales estilizado
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Campo Usuario
+                      Expanded(
+                        flex: 5,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.badge_rounded,
+                                  size: 14,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(width: 6),
+                                const Text(
+                                  'Usuario Oracle (UserId):',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: _userIdController,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'ej: SIRWEB',
+                                isDense: true,
+                                filled: true,
+                                fillColor: isDark
+                                    ? const Color(0xFF1E1F25)
+                                    : const Color(0xFFF8FAFC),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(
+                                    color: ambColor,
+                                    width: 1.6,
+                                  ),
+                                ),
+                                prefixIcon: Icon(
+                                  Icons.person_rounded,
+                                  size: 17,
+                                  color: isDark
+                                      ? Colors.white60
+                                      : Colors.black54,
+                                ),
+                              ),
+                              onChanged: (_) => setState(() {}),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+
+                      // Campo Contraseña
+                      Expanded(
+                        flex: 5,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.key_rounded,
+                                  size: 14,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(width: 6),
+                                const Text(
+                                  'Contraseña (Password):',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: _passwordController,
+                              obscureText: _obscurePassword,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'Ingresa la contraseña de Oracle',
+                                isDense: true,
+                                filled: true,
+                                fillColor: isDark
+                                    ? const Color(0xFF1E1F25)
+                                    : const Color(0xFFF8FAFC),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(
+                                    color: ambColor,
+                                    width: 1.6,
+                                  ),
+                                ),
+                                prefixIcon: Icon(
+                                  Icons.lock_rounded,
+                                  size: 17,
+                                  color: isDark
+                                      ? Colors.white60
+                                      : Colors.black54,
+                                ),
+                                suffixIcon: IconButton(
+                                  tooltip: _obscurePassword
+                                      ? 'Mostrar contraseña'
+                                      : 'Ocultar contraseña',
+                                  icon: Icon(
+                                    _obscurePassword
+                                        ? Icons.visibility_rounded
+                                        : Icons.visibility_off_rounded,
+                                    size: 17,
+                                  ),
+                                  onPressed: () {
+                                    setState(
+                                      () =>
+                                          _obscurePassword = !_obscurePassword,
+                                    );
+                                  },
+                                ),
+                              ),
+                              onChanged: (_) => setState(() {}),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Campos Host y Puerto de Conexión
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Campo Host
+                      Expanded(
+                        flex: 7,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.dns_rounded,
+                                  size: 14,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(width: 6),
+                                const Text(
+                                  'Host / Servidor DB:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: _hostController,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'ej: 10.10.1.20 o db-oracle.local',
+                                isDense: true,
+                                filled: true,
+                                fillColor: isDark
+                                    ? const Color(0xFF1E1F25)
+                                    : const Color(0xFFF8FAFC),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(
+                                    color: ambColor,
+                                    width: 1.6,
+                                  ),
+                                ),
+                                prefixIcon: Icon(
+                                  Icons.computer_rounded,
+                                  size: 17,
+                                  color: isDark
+                                      ? Colors.white60
+                                      : Colors.black54,
+                                ),
+                              ),
+                              onChanged: (_) => setState(() {}),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+
+                      // Campo Puerto
+                      Expanded(
+                        flex: 3,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.numbers_rounded,
+                                  size: 14,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(width: 6),
+                                const Text(
+                                  'Puerto:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: _portController,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'ej: 1521',
+                                isDense: true,
+                                filled: true,
+                                fillColor: isDark
+                                    ? const Color(0xFF1E1F25)
+                                    : const Color(0xFFF8FAFC),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(color: borderColor),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  borderSide: BorderSide(
+                                    color: ambColor,
+                                    width: 1.6,
+                                  ),
+                                ),
+                                prefixIcon: Icon(
+                                  Icons.settings_ethernet_rounded,
+                                  size: 17,
+                                  color: isDark
+                                      ? Colors.white60
+                                      : Colors.black54,
+                                ),
+                              ),
+                              onChanged: (_) => setState(() {}),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Detección de cambios sin aplicar
+                  if (hasPendingChanges) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.amber.shade600),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.edit_note_rounded,
+                            size: 17,
+                            color: Colors.amber.shade800,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            'Has modificado las credenciales. Pulsa "Aplicar en Caliente" para activar los cambios.',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.amber.shade900,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+
+                  // Advertencia explicativa
                   Container(
-                    margin: const EdgeInsets.only(bottom: 10),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 8,
                     ),
                     decoration: BoxDecoration(
-                      color: Colors.red.withValues(alpha: 0.10),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: Colors.red.shade400,
-                        width: 1.2,
-                      ),
+                      color: isDark
+                          ? const Color(0xFF1E1F25)
+                          : const Color(0xFFF1F5F9),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: borderColor),
                     ),
                     child: Row(
                       children: [
-                        Icon(
-                          Icons.warning_amber_rounded,
-                          color: Colors.red.shade700,
-                          size: 20,
-                        ),
+                        Icon(Icons.info_outline, size: 16, color: cs.primary),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            '¡Atención! Estás modificando el ambiente de PRODUCCIÓN. '
-                            'Cualquier cambio de credenciales afectará en caliente todas las consultas, transacciones y '
-                            'auditorías sobre la base de datos productiva.',
+                            'El cambio de credenciales vive exclusivamente en la memoria del servidor backend. '
+                            'Al reiniciar el proceso del servidor volverá a las credenciales fijadas en appsettings.json. '
+                            'Todo cambio queda registrado en la auditoría con tu usuario actual.',
                             style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.red.shade800,
+                              fontSize: 11,
+                              color: isDark ? Colors.white60 : Colors.black87,
                             ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                ],
+                  const SizedBox(height: 14),
 
-                // Formulario de credenciales estilizado
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Campo Usuario
-                    Expanded(
-                      flex: 5,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.badge_rounded,
-                                size: 14,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 6),
-                              const Text(
-                                'Usuario Oracle (UserId):',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          TextField(
-                            controller: _userIdController,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: 'ej: SIRWEB',
-                              isDense: true,
-                              filled: true,
-                              fillColor: isDark
-                                  ? const Color(0xFF1E1F25)
-                                  : const Color(0xFFF8FAFC),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(
-                                  color: ambColor,
-                                  width: 1.6,
-                                ),
-                              ),
-                              prefixIcon: Icon(
-                                Icons.person_rounded,
-                                size: 17,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                            ),
-                            onChanged: (_) => setState(() {}),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-
-                    // Campo Contraseña
-                    Expanded(
-                      flex: 5,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.key_rounded,
-                                size: 14,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 6),
-                              const Text(
-                                'Contraseña (Password):',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          TextField(
-                            controller: _passwordController,
-                            obscureText: _obscurePassword,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: 'Ingresa la contraseña de Oracle',
-                              isDense: true,
-                              filled: true,
-                              fillColor: isDark
-                                  ? const Color(0xFF1E1F25)
-                                  : const Color(0xFFF8FAFC),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(
-                                  color: ambColor,
-                                  width: 1.6,
-                                ),
-                              ),
-                              prefixIcon: Icon(
-                                Icons.lock_rounded,
-                                size: 17,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                              suffixIcon: IconButton(
-                                tooltip: _obscurePassword
-                                    ? 'Mostrar contraseña'
-                                    : 'Ocultar contraseña',
-                                icon: Icon(
-                                  _obscurePassword
-                                      ? Icons.visibility_rounded
-                                      : Icons.visibility_off_rounded,
-                                  size: 17,
-                                ),
-                                onPressed: () {
-                                  setState(
-                                    () => _obscurePassword = !_obscurePassword,
-                                  );
-                                },
-                              ),
-                            ),
-                            onChanged: (_) => setState(() {}),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-
-                // Campos Host y Puerto de Conexión
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Campo Host
-                    Expanded(
-                      flex: 7,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.dns_rounded,
-                                size: 14,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 6),
-                              const Text(
-                                'Host / Servidor DB:',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          TextField(
-                            controller: _hostController,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: 'ej: 10.10.1.20 o db-oracle.local',
-                              isDense: true,
-                              filled: true,
-                              fillColor: isDark
-                                  ? const Color(0xFF1E1F25)
-                                  : const Color(0xFFF8FAFC),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(
-                                  color: ambColor,
-                                  width: 1.6,
-                                ),
-                              ),
-                              prefixIcon: Icon(
-                                Icons.computer_rounded,
-                                size: 17,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                            ),
-                            onChanged: (_) => setState(() {}),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-
-                    // Campo Puerto
-                    Expanded(
-                      flex: 3,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.numbers_rounded,
-                                size: 14,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 6),
-                              const Text(
-                                'Puerto:',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          TextField(
-                            controller: _portController,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            decoration: InputDecoration(
-                              hintText: 'ej: 1521',
-                              isDense: true,
-                              filled: true,
-                              fillColor: isDark
-                                  ? const Color(0xFF1E1F25)
-                                  : const Color(0xFFF8FAFC),
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(color: borderColor),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                                borderSide: BorderSide(
-                                  color: ambColor,
-                                  width: 1.6,
-                                ),
-                              ),
-                              prefixIcon: Icon(
-                                Icons.settings_ethernet_rounded,
-                                size: 17,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                            ),
-                            onChanged: (_) => setState(() {}),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-
-                // Detección de cambios sin aplicar
-                if (hasPendingChanges) ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.amber.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.amber.shade600),
-                    ),
+                  // Barra de Acciones y Firma de Auditoría
+                  GuidedShowcase(
+                    showcaseKey: _tourOracleActionsKey,
+                    step: TourCatalog.serverOracleActions,
                     child: Row(
                       children: [
+                        // Firma de usuario
                         Icon(
-                          Icons.edit_note_rounded,
-                          size: 17,
-                          color: Colors.amber.shade800,
+                          Icons.account_circle_outlined,
+                          size: 16,
+                          color: isDark ? Colors.white54 : Colors.grey.shade600,
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
                         Text(
-                          'Has modificado las credenciales. Pulsa "Aplicar en Caliente" para activar los cambios.',
+                          'Firma auditoría: ${procedimientosProvider.cdUsuario.isEmpty ? '(Anónimo)' : procedimientosProvider.cdUsuario}',
                           style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.amber.shade900,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: isDark
+                                ? Colors.white60
+                                : Colors.grey.shade700,
                           ),
+                        ),
+                        const Spacer(),
+
+                        // Botón Restablecer
+                        if (isOverride) ...[
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: isDark
+                                  ? Colors.orange.shade300
+                                  : Colors.orange.shade800,
+                              side: BorderSide(
+                                color: isDark
+                                    ? Colors.orange.shade400
+                                    : Colors.orange.shade600,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            onPressed: _isRestoringConfig
+                                ? null
+                                : _restablecerCredencialesConfig,
+                            icon: _isRestoringConfig
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.undo_rounded, size: 18),
+                            label: const Text('Restablecer a Config Original'),
+                          ),
+                          const SizedBox(width: 12),
+                        ],
+
+                        // Botón Aplicar en Caliente
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: ambColor,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 12,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          onPressed: _isApplyingOverride
+                              ? null
+                              : _aplicarOverrideCredenciales,
+                          icon: _isApplyingOverride
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.bolt_rounded, size: 18),
+                          label: const Text('Aplicar en Caliente (Override)'),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 10),
                 ],
-
-                // Advertencia explicativa
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isDark
-                        ? const Color(0xFF1E1F25)
-                        : const Color(0xFFF1F5F9),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: borderColor),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.info_outline, size: 16, color: cs.primary),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'El cambio de credenciales vive exclusivamente en la memoria del servidor backend. '
-                          'Al reiniciar el proceso del servidor volverá a las credenciales fijadas en appsettings.json. '
-                          'Todo cambio queda registrado en la auditoría con tu usuario actual.',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: isDark ? Colors.white60 : Colors.black87,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 14),
-
-                // Barra de Acciones y Firma de Auditoría
-                Row(
-                  children: [
-                    // Firma de usuario
-                    Icon(
-                      Icons.account_circle_outlined,
-                      size: 16,
-                      color: isDark ? Colors.white54 : Colors.grey.shade600,
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      'Firma auditoría: ${procedimientosProvider.cdUsuario.isEmpty ? '(Anónimo)' : procedimientosProvider.cdUsuario}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: isDark ? Colors.white60 : Colors.grey.shade700,
-                      ),
-                    ),
-                    const Spacer(),
-
-                    // Botón Restablecer
-                    if (isOverride) ...[
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: isDark
-                              ? Colors.orange.shade300
-                              : Colors.orange.shade800,
-                          side: BorderSide(
-                            color: isDark
-                                ? Colors.orange.shade400
-                                : Colors.orange.shade600,
-                          ),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                        ),
-                        onPressed: _isRestoringConfig
-                            ? null
-                            : _restablecerCredencialesConfig,
-                        icon: _isRestoringConfig
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.undo_rounded, size: 18),
-                        label: const Text('Restablecer a Config Original'),
-                      ),
-                      const SizedBox(width: 12),
-                    ],
-
-                    // Botón Aplicar en Caliente
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: ambColor,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 12,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      onPressed: _isApplyingOverride
-                          ? null
-                          : _aplicarOverrideCredenciales,
-                      icon: _isApplyingOverride
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.bolt_rounded, size: 18),
-                      label: const Text('Aplicar en Caliente (Override)'),
-                    ),
-                  ],
-                ),
-              ],
+              ),
             ),
           ),
         ],
@@ -2166,110 +2373,167 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Barra superior: Búsqueda, Filtro por ambiente, Contador y Refresco
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF252731) : const Color(0xFFF8FAFC),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: borderColor),
-            ),
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 10,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                // Campo de búsqueda
-                ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    minWidth: 220,
-                    maxWidth: 300,
-                  ),
-                  child: TextField(
-                    controller: _historySearchCtrl,
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: 'Buscar por usuario, ambiente o ID...',
-                      hintStyle: TextStyle(
-                        fontSize: 12.5,
-                        color: isDark ? Colors.white38 : Colors.grey.shade500,
-                      ),
-                      prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                      suffixIcon: _historySearchQuery.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Icons.clear_rounded, size: 16),
-                              tooltip: 'Limpiar búsqueda',
-                              onPressed: () {
-                                _historySearchCtrl.clear();
-                                setState(() => _historySearchQuery = '');
-                              },
-                            )
-                          : null,
-                      filled: true,
-                      fillColor: isDark
-                          ? const Color(0xFF1E1F25)
-                          : Colors.white,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(color: borderColor),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(color: borderColor),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(color: cs.primary, width: 1.5),
-                      ),
+          GuidedShowcase(
+            showcaseKey: _tourHistoryFiltersKey,
+            step: TourCatalog.serverHistoryFilters,
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0xFF252731)
+                    : const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: borderColor),
+              ),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  // Campo de búsqueda
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 220,
+                      maxWidth: 300,
                     ),
-                    onChanged: (val) {
-                      setState(() => _historySearchQuery = val);
-                    },
+                    child: TextField(
+                      controller: _historySearchCtrl,
+                      style: const TextStyle(fontSize: 13),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: 'Buscar por usuario, ambiente o ID...',
+                        hintStyle: TextStyle(
+                          fontSize: 12.5,
+                          color: isDark ? Colors.white38 : Colors.grey.shade500,
+                        ),
+                        prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                        suffixIcon: _historySearchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear_rounded, size: 16),
+                                tooltip: 'Limpiar búsqueda',
+                                onPressed: () {
+                                  _historySearchCtrl.clear();
+                                  setState(() => _historySearchQuery = '');
+                                },
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: isDark
+                            ? const Color(0xFF1E1F25)
+                            : Colors.white,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: borderColor),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: borderColor),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: cs.primary, width: 1.5),
+                        ),
+                      ),
+                      onChanged: (val) {
+                        setState(() => _historySearchQuery = val);
+                      },
+                    ),
                   ),
-                ),
 
-                // Filtro por ambiente & Contador
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      'Ambiente:',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 12.5,
-                        color: isDark ? Colors.white70 : Colors.black87,
+                  // Filtro por ambiente & Contador
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Ambiente:',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 12.5,
+                          color: isDark ? Colors.white70 : Colors.black87,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF1E1F25) : Colors.white,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: borderColor),
-                      ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<String>(
-                          value: _historyFilterAmbiente,
-                          isDense: true,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white : Colors.black87,
+                      const SizedBox(width: 8),
+                      MenuAnchor(
+                        style: MenuStyle(
+                          shape: WidgetStatePropertyAll(
+                            RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
                           ),
-                          items: ['Todos', ...AmbienteSelector.ambientes].map((
-                            a,
-                          ) {
-                            final ambColor = a == 'Todos'
-                                ? cs.primary
-                                : AmbienteSelector.colorForAmbiente(a);
-                            return DropdownMenuItem(
-                              value: a,
+                        ),
+                        menuChildren: ['Todos', ...AmbienteSelector.ambientes]
+                            .map((a) {
+                              final ambColor = a == 'Todos'
+                                  ? cs.primary
+                                  : AmbienteSelector.colorForAmbiente(a);
+                              final isSel = a == _historyFilterAmbiente;
+                              return MenuItemButton(
+                                onPressed: () {
+                                  setState(() => _historyFilterAmbiente = a);
+                                  _cargarHistorial(reset: true);
+                                },
+                                leadingIcon: Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: ambColor,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                trailingIcon: isSel
+                                    ? Icon(
+                                        Icons.check_rounded,
+                                        size: 14,
+                                        color: cs.primary,
+                                      )
+                                    : null,
+                                child: Text(
+                                  a,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: isSel
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                  ),
+                                ),
+                              );
+                            })
+                            .toList(),
+                        builder: (context, controller, child) {
+                          final ambColor = _historyFilterAmbiente == 'Todos'
+                              ? cs.primary
+                              : AmbienteSelector.colorForAmbiente(
+                                  _historyFilterAmbiente,
+                                );
+                          return InkWell(
+                            key: const ValueKey(
+                              'server_config_history_ambiente_btn',
+                            ),
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () {
+                              if (controller.isOpen) {
+                                controller.close();
+                              } else {
+                                controller.open();
+                              }
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? cs.surfaceContainerHigh
+                                    : cs.surface,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: borderColor),
+                              ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -2282,200 +2546,214 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
                                     ),
                                   ),
                                   const SizedBox(width: 8),
-                                  Text(a),
+                                  Text(
+                                    _historyFilterAmbiente,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Icon(
+                                    Icons.arrow_drop_down_rounded,
+                                    size: 18,
+                                    color: cs.onSurfaceVariant,
+                                  ),
                                 ],
                               ),
-                            );
-                          }).toList(),
-                          onChanged: (val) {
-                            if (val != null) {
-                              setState(() => _historyFilterAmbiente = val);
-                              _cargarHistorial(reset: true);
-                            }
-                          },
-                        ),
+                            ),
+                          );
+                        },
                       ),
-                    ),
-                    const SizedBox(width: 14),
+                      const SizedBox(width: 14),
 
-                    // Badge de conteo de eventos
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: cs.primary.withValues(alpha: 0.3),
+                      // Badge de conteo de eventos
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
                         ),
-                      ),
-                      child: Text(
-                        '${itemsFiltrados.length} / $_historyTotal eventos',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: cs.primary,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-
-                    // Botón refrescar
-                    IconButton.filledTonal(
-                      tooltip: 'Refrescar auditoría',
-                      style: IconButton.styleFrom(
-                        shape: RoundedRectangleBorder(
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.1),
                           borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: cs.primary.withValues(alpha: 0.3),
+                          ),
+                        ),
+                        child: Text(
+                          '${itemsFiltrados.length} / $_historyTotal eventos',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
                         ),
                       ),
-                      icon: _isLoadingHistory
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.refresh_rounded, size: 18),
-                      onPressed: _isLoadingHistory
-                          ? null
-                          : () => _cargarHistorial(reset: true),
-                    ),
-                  ],
-                ),
-              ],
+                      const SizedBox(width: 10),
+
+                      // Botón refrescar
+                      IconButton.filledTonal(
+                        tooltip: 'Refrescar auditoría',
+                        style: IconButton.styleFrom(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                        icon: _isLoadingHistory
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.refresh_rounded, size: 18),
+                        onPressed: _isLoadingHistory
+                            ? null
+                            : () => _cargarHistorial(reset: true),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),
 
           // Contenedor principal de la lista con Scroll Infinito (Carga Progresiva)
           Expanded(
-            child: _isLoadingHistory && _historyItems.isEmpty
-                ? const Center(child: CircularProgressIndicator())
-                : _historyError != null
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
+            child: GuidedShowcase(
+              showcaseKey: _tourHistoryListKey,
+              step: TourCatalog.serverHistoryList,
+              targetPadding: EdgeInsets.zero,
+              child: _isLoadingHistory && _historyItems.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : _historyError != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.error_outline_rounded,
+                              size: 40,
+                              color: Colors.redAccent,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              _historyError!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Colors.redAccent),
+                            ),
+                            const SizedBox(height: 14),
+                            FilledButton.icon(
+                              onPressed: () => _cargarHistorial(reset: true),
+                              icon: const Icon(Icons.refresh_rounded, size: 16),
+                              label: const Text('Reintentar'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : itemsFiltrados.isEmpty
+                  ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(
-                            Icons.error_outline_rounded,
-                            size: 40,
-                            color: Colors.redAccent,
+                          Icon(
+                            Icons.history_toggle_off_rounded,
+                            size: 52,
+                            color: Colors.grey.shade400,
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 10),
                           Text(
-                            _historyError!,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(color: Colors.redAccent),
-                          ),
-                          const SizedBox(height: 14),
-                          FilledButton.icon(
-                            onPressed: () => _cargarHistorial(reset: true),
-                            icon: const Icon(Icons.refresh_rounded, size: 16),
-                            label: const Text('Reintentar'),
+                            _historySearchQuery.isNotEmpty
+                                ? 'No se encontraron eventos coincidentes con "$_historySearchQuery"'
+                                : 'No hay registros de auditoría de credenciales',
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: isDark
+                                  ? Colors.white60
+                                  : Colors.grey.shade600,
+                            ),
                           ),
                         ],
                       ),
-                    ),
-                  )
-                : itemsFiltrados.isEmpty
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.history_toggle_off_rounded,
-                          size: 52,
-                          color: Colors.grey.shade400,
-                        ),
-                        const SizedBox(height: 10),
-                        Text(
-                          _historySearchQuery.isNotEmpty
-                              ? 'No se encontraron eventos coincidentes con "$_historySearchQuery"'
-                              : 'No hay registros de auditoría de credenciales',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: isDark
-                                ? Colors.white60
-                                : Colors.grey.shade600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                : ListView.builder(
-                    controller: _historyScrollCtrl,
-                    padding: const EdgeInsets.only(right: 6, bottom: 12),
-                    itemCount:
-                        itemsFiltrados.length +
-                        (_hasMoreHistory || _isLoadingMoreHistory ? 1 : 1),
-                    itemBuilder: (context, index) {
-                      // Pie de lista: Spinner de carga progresiva o fin del historial
-                      if (index == itemsFiltrados.length) {
-                        if (_isLoadingMoreHistory) {
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 16),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
+                    )
+                  : ListView.builder(
+                      controller: _historyScrollCtrl,
+                      padding: const EdgeInsets.only(right: 6, bottom: 12),
+                      itemCount:
+                          itemsFiltrados.length +
+                          (_hasMoreHistory || _isLoadingMoreHistory ? 1 : 1),
+                      itemBuilder: (context, index) {
+                        // Pie de lista: Spinner de carga progresiva o fin del historial
+                        if (index == itemsFiltrados.length) {
+                          if (_isLoadingMoreHistory) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 10),
-                                Text(
-                                  'Cargando más eventos...',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? Colors.white60
-                                        : Colors.black54,
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    'Cargando más eventos...',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: isDark
+                                          ? Colors.white60
+                                          : Colors.black54,
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          );
-                        }
+                                ],
+                              ),
+                            );
+                          }
 
-                        if (!_hasMoreHistory && itemsFiltrados.isNotEmpty) {
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 18),
-                            child: Center(
-                              child: Text(
-                                '— Fin del historial de auditoría (${itemsFiltrados.length} registros cargados) —',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontStyle: FontStyle.italic,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.grey.shade500,
+                          if (!_hasMoreHistory && itemsFiltrados.isNotEmpty) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 18),
+                              child: Center(
+                                child: Text(
+                                  '— Fin del historial de auditoría (${itemsFiltrados.length} registros cargados) —',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontStyle: FontStyle.italic,
+                                    color: isDark
+                                        ? Colors.white38
+                                        : Colors.grey.shade500,
+                                  ),
                                 ),
                               ),
-                            ),
-                          );
+                            );
+                          }
+
+                          return const SizedBox.shrink();
                         }
 
-                        return const SizedBox.shrink();
-                      }
-
-                      final item = itemsFiltrados[index];
-                      final isLast =
-                          index == itemsFiltrados.length - 1 &&
-                          !_hasMoreHistory;
-                      return _buildTimelineCard(
-                        item: item,
-                        isDark: isDark,
-                        cs: cs,
-                        borderColor: borderColor,
-                        isLast: isLast,
-                      );
-                    },
-                  ),
+                        final item = itemsFiltrados[index];
+                        final isLast =
+                            index == itemsFiltrados.length - 1 &&
+                            !_hasMoreHistory;
+                        return _buildTimelineCard(
+                          item: item,
+                          isDark: isDark,
+                          cs: cs,
+                          borderColor: borderColor,
+                          isLast: isLast,
+                        );
+                      },
+                    ),
+            ),
           ),
         ],
       ),
@@ -3060,176 +3338,186 @@ class _ServerConfigDialogState extends State<ServerConfigDialog>
                 ],
               ),
               const SizedBox(height: 20),
-              Container(
-                decoration: BoxDecoration(
-                  color: isDark ? const Color(0xFF1E1F25) : Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: borderColor),
-                ),
-                child: RadioGroup<fm.CursorStyle>(
-                  groupValue: currentStyle,
-                  onChanged: (val) async {
-                    if (val != null) {
-                      await editorCursorStore.setCursorStyle(val);
-                      final meta = kEditorCursorStyles
-                          .where((m) => m.style == val)
-                          .firstOrNull;
-                      AppToast.success(
-                        'Estilo de cursor cambiado a "${meta?.name ?? ''}"',
-                      );
-                    }
-                  },
-                  child: Column(
-                    children: [
-                      for (int i = 0; i < kEditorCursorStyles.length; i++) ...[
-                        if (i > 0)
-                          Divider(
-                            height: 1,
-                            thickness: 1,
-                            color: borderColor.withValues(alpha: 0.6),
-                          ),
-                        () {
-                          final meta = kEditorCursorStyles[i];
-                          final isSelected = meta.style == currentStyle;
+              GuidedShowcase(
+                showcaseKey: _tourEditorCursorKey,
+                step: TourCatalog.serverEditorCursor,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: isDark ? const Color(0xFF1E1F25) : Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: RadioGroup<fm.CursorStyle>(
+                    groupValue: currentStyle,
+                    onChanged: (val) async {
+                      if (val != null) {
+                        await editorCursorStore.setCursorStyle(val);
+                        final meta = kEditorCursorStyles
+                            .where((m) => m.style == val)
+                            .firstOrNull;
+                        AppToast.success(
+                          'Estilo de cursor cambiado a "${meta?.name ?? ''}"',
+                        );
+                      }
+                    },
+                    child: Column(
+                      children: [
+                        for (
+                          int i = 0;
+                          i < kEditorCursorStyles.length;
+                          i++
+                        ) ...[
+                          if (i > 0)
+                            Divider(
+                              height: 1,
+                              thickness: 1,
+                              color: borderColor.withValues(alpha: 0.6),
+                            ),
+                          () {
+                            final meta = kEditorCursorStyles[i];
+                            final isSelected = meta.style == currentStyle;
 
-                          return InkWell(
-                            onTap: () async {
-                              await editorCursorStore.setCursorStyle(
-                                meta.style,
-                              );
-                              AppToast.success(
-                                'Estilo de cursor cambiado a "${meta.name}"',
-                              );
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 14,
-                              ),
-                              child: Row(
-                                children: [
-                                  Radio<fm.CursorStyle>(
-                                    value: meta.style,
-                                    activeColor: cs.primary,
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Container(
-                                    width: 44,
-                                    height: 38,
-                                    decoration: BoxDecoration(
-                                      color: isDark
-                                          ? const Color(0xFF282A36)
-                                          : const Color(0xFFF1F3F9),
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(
+                            return InkWell(
+                              onTap: () async {
+                                await editorCursorStore.setCursorStyle(
+                                  meta.style,
+                                );
+                                AppToast.success(
+                                  'Estilo de cursor cambiado a "${meta.name}"',
+                                );
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 14,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Radio<fm.CursorStyle>(
+                                      value: meta.style,
+                                      activeColor: cs.primary,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Container(
+                                      width: 44,
+                                      height: 38,
+                                      decoration: BoxDecoration(
+                                        color: isDark
+                                            ? const Color(0xFF282A36)
+                                            : const Color(0xFFF1F3F9),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(
+                                          color: isSelected
+                                              ? cs.primary
+                                              : borderColor,
+                                          width: isSelected ? 1.5 : 1,
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        meta.icon,
+                                        size: 20,
                                         color: isSelected
                                             ? cs.primary
-                                            : borderColor,
-                                        width: isSelected ? 1.5 : 1,
+                                            : (isDark
+                                                  ? Colors.white70
+                                                  : Colors.black54),
                                       ),
                                     ),
-                                    child: Icon(
-                                      meta.icon,
-                                      size: 20,
-                                      color: isSelected
-                                          ? cs.primary
-                                          : (isDark
-                                                ? Colors.white70
-                                                : Colors.black54),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 16),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Text(
-                                              meta.name,
-                                              style: TextStyle(
-                                                fontSize: 13.5,
-                                                fontWeight: isSelected
-                                                    ? FontWeight.w700
-                                                    : FontWeight.w600,
-                                                color: isSelected
-                                                    ? cs.primary
-                                                    : (isDark
-                                                          ? Colors.white
-                                                          : Colors.black87),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 6,
-                                                    vertical: 2,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: isDark
-                                                    ? Colors.white10
-                                                    : Colors.black.withValues(
-                                                        alpha: 0.05,
-                                                      ),
-                                                borderRadius:
-                                                    BorderRadius.circular(4),
-                                              ),
-                                              child: Text(
-                                                meta.id,
+                                    const SizedBox(width: 16),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Text(
+                                                meta.name,
                                                 style: TextStyle(
-                                                  fontFamily: 'monospace',
-                                                  fontSize: 10.5,
-                                                  color: isDark
-                                                      ? Colors.white60
-                                                      : Colors.black54,
+                                                  fontSize: 13.5,
+                                                  fontWeight: isSelected
+                                                      ? FontWeight.w700
+                                                      : FontWeight.w600,
+                                                  color: isSelected
+                                                      ? cs.primary
+                                                      : (isDark
+                                                            ? Colors.white
+                                                            : Colors.black87),
                                                 ),
                                               ),
+                                              const SizedBox(width: 8),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 2,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: isDark
+                                                      ? Colors.white10
+                                                      : Colors.black.withValues(
+                                                          alpha: 0.05,
+                                                        ),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                ),
+                                                child: Text(
+                                                  meta.id,
+                                                  style: TextStyle(
+                                                    fontFamily: 'monospace',
+                                                    fontSize: 10.5,
+                                                    color: isDark
+                                                        ? Colors.white60
+                                                        : Colors.black54,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            meta.description,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: isDark
+                                                  ? Colors.white60
+                                                  : Colors.black54,
                                             ),
-                                          ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (isSelected)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 4,
                                         ),
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          meta.description,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: isDark
-                                                ? Colors.white60
-                                                : Colors.black54,
+                                        decoration: BoxDecoration(
+                                          color: cs.primary.withValues(
+                                            alpha: 0.15,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            12,
                                           ),
                                         ),
-                                      ],
-                                    ),
-                                  ),
-                                  if (isSelected)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 4,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: cs.primary.withValues(
-                                          alpha: 0.15,
-                                        ),
-                                        borderRadius: BorderRadius.circular(12),
-                                      ),
-                                      child: Text(
-                                        'Activo',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700,
-                                          color: cs.primary,
+                                        child: Text(
+                                          'Activo',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: cs.primary,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                ],
+                                  ],
+                                ),
                               ),
-                            ),
-                          );
-                        }(),
+                            );
+                          }(),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),

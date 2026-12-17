@@ -157,4 +157,179 @@ void main() {
       );
     },
   );
+
+  test(
+    'DeployTicketOrderItem excluido: resolvedExecutionOrder, activeExecutionOrder y roundtrip index.txt con prefijo !',
+    () {
+      const yamlConSplit = '''
+dbconfig:
+  tables:
+    - dml: merge
+      name: TABLA_UNO
+    - dml: insert
+      name: TABLA_DOS
+      split_file: true
+''';
+      const ticket = DeployTicket(
+        id: 't-excl-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Matriz',
+        numeroSolicitud: '1800',
+        usuarioCrea: 'EOLIVA',
+        sql: [
+          DeployTicketScript(nombre: '01_alter.sql', contenido: 'SELECT 1;'),
+          DeployTicketScript(nombre: '02_opcional.sql', contenido: 'SELECT 2;'),
+        ],
+        reverseSql: [
+          DeployTicketScript(nombre: 'datos.yaml', contenido: yamlConSplit),
+        ],
+        ordenEjecucion: [
+          DeployTicketOrderItem(
+            categoria: 'SQL',
+            nombre: '01_alter.sql',
+            nuOrden: 1,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'SQL',
+            nombre: '02_opcional.sql',
+            nuOrden: 0,
+            excluido: true,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 0,
+            splitPart: 1,
+            excluido: true,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'RSQL',
+            nombre: 'datos.yaml',
+            nuOrden: 2,
+            splitPart: 2,
+          ),
+        ],
+      );
+
+      final resolved = ticket.resolvedExecutionOrder();
+      expect(resolved.length, 4);
+      expect(resolved[0].identityKey, 'SQL::01_alter');
+      expect(resolved[0].excluido, isFalse);
+      expect(resolved[0].nuOrden, 1);
+
+      expect(resolved[1].identityKey, 'SQL::02_opcional');
+      expect(resolved[1].excluido, isTrue);
+      expect(resolved[1].nuOrden, 0);
+
+      expect(resolved[2].identityKey, 'RSQL::datos#P1');
+      expect(resolved[2].excluido, isTrue);
+      expect(resolved[2].nuOrden, 0);
+
+      expect(resolved[3].identityKey, 'RSQL::datos#P2');
+      expect(resolved[3].excluido, isFalse);
+      expect(resolved[3].nuOrden, 2);
+
+      final active = ticket.activeExecutionOrder();
+      expect(active.map((e) => e.identityKey).toList(), [
+        'SQL::01_alter',
+        'RSQL::datos#P2',
+      ]);
+      expect(active.map((e) => e.nuOrden).toList(), [1, 2]);
+
+      final indexTxt = ticket.toIndexTxt();
+      expect(
+        indexTxt,
+        contains(
+          'ORDEN:SQL|01_alter,!SQL|02_opcional,!RSQL|datos.yaml#P1,RSQL|datos.yaml#P2',
+        ),
+      );
+
+      final reparsed = DeployTicket.parseIndexTxt(indexTxt);
+      expect(reparsed.ordenEjecucion.length, 4);
+      expect(reparsed.ordenEjecucion[0].excluido, isFalse);
+      expect(reparsed.ordenEjecucion[0].nuOrden, 1);
+      expect(reparsed.ordenEjecucion[1].excluido, isTrue);
+      expect(reparsed.ordenEjecucion[1].nuOrden, 0);
+      expect(reparsed.ordenEjecucion[2].excluido, isTrue);
+      expect(reparsed.ordenEjecucion[2].splitPart, 1);
+      expect(reparsed.ordenEjecucion[2].nuOrden, 0);
+      expect(reparsed.ordenEjecucion[3].excluido, isFalse);
+      expect(reparsed.ordenEjecucion[3].splitPart, 2);
+      expect(reparsed.ordenEjecucion[3].nuOrden, 2);
+    },
+  );
+
+  test(
+    'DeployTicketService persiste exclusiones en SharedPreferences como fallback cuando el backend omite excluido',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((req) async {
+          // Simula un backend antiguo que no devuelve la clave `excluido` en ordenEjecucion
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': {
+                'id': 'tk-excl-fb-1',
+                'version': 2,
+                'autoriza': 'ARTORRES',
+                'tipoSolicitud': 'Normal',
+                'numeroSolicitud': '9901',
+                'usuarioCrea': 'EOLIVA',
+                'sql': [
+                  {'nombre': '01_a.sql', 'contenido': 'SELECT 1;'},
+                  {'nombre': '02_b.sql', 'contenido': 'SELECT 2;'},
+                ],
+                'ordenEjecucion': [
+                  {'categoria': 'SQL', 'nombre': '01_a.sql', 'nuOrden': 1},
+                  {'categoria': 'SQL', 'nombre': '02_b.sql', 'nuOrden': 0},
+                ],
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+
+      const toUpdate = DeployTicket(
+        id: 'tk-excl-fb-1',
+        version: 1,
+        autoriza: 'ARTORRES',
+        tipoSolicitud: 'Normal',
+        numeroSolicitud: '9901',
+        usuarioCrea: 'EOLIVA',
+        sql: [
+          DeployTicketScript(nombre: '01_a.sql', contenido: 'SELECT 1;'),
+          DeployTicketScript(nombre: '02_b.sql', contenido: 'SELECT 2;'),
+        ],
+        ordenEjecucion: [
+          DeployTicketOrderItem(
+            categoria: 'SQL',
+            nombre: '01_a.sql',
+            nuOrden: 1,
+          ),
+          DeployTicketOrderItem(
+            categoria: 'SQL',
+            nombre: '02_b.sql',
+            nuOrden: 0,
+            excluido: true,
+          ),
+        ],
+      );
+
+      final updated = await DeployTicketService.instance.update(toUpdate);
+      expect(updated.ordenEjecucion[0].excluido, isFalse);
+      expect(updated.ordenEjecucion[1].excluido, isTrue);
+      expect(updated.ordenEjecucion[1].nuOrden, 0);
+
+      final fetched = await DeployTicketService.instance.getById(
+        'tk-excl-fb-1',
+      );
+      expect(fetched.ordenEjecucion[0].excluido, isFalse);
+      expect(fetched.ordenEjecucion[1].excluido, isTrue);
+      expect(fetched.ordenEjecucion[1].nuOrden, 0);
+    },
+  );
 }

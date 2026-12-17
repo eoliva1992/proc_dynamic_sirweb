@@ -14,11 +14,15 @@ import '../services/bulk_backup_service.dart';
 import '../services/bulk_backup_selection_service.dart';
 import '../services/schema_service.dart';
 import '../services/sirweb_service.dart';
+import '../services/tour_service.dart';
 import '../widgets/ambiente_selector.dart';
 import '../widgets/object_source_page.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/constellation_background.dart';
 import '../widgets/floating_window.dart';
+import '../widgets/guided_tour/tour_catalog.dart';
+import '../widgets/guided_tour/tour_host.dart';
+import '../widgets/guided_tour/tour_tooltip_card.dart';
 
 /// Abre el backup masivo como ventana flotante: arrastrable, redimensionable,
 /// minimizable y con los mismos controles nativos que el comparador de
@@ -84,6 +88,10 @@ class _BulkBackupPageState extends State<BulkBackupPage>
   Duration _anim = Duration.zero;
   late final AnimationController _syncIconController;
   late final AnimationController _shimmerController;
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourCatalogKey = GlobalKey();
+  final GlobalKey _tourRunBtnKey = GlobalKey();
+  VoidCallback? _startWindowTour;
 
   @override
   void initState() {
@@ -109,7 +117,31 @@ class _BulkBackupPageState extends State<BulkBackupPage>
       }),
     );
     _loadFavoriteIds();
-    _searchController.addListener(() => setState(() {}));
+    _searchController.addListener(_onSearchChanged);
+  }
+
+  Timer? _searchDebounce;
+  String _searchQuery = '';
+  SchemaMetadata? _cachedSchemaMeta;
+  List<BulkBackupItem>? _cachedSchemaItems;
+  List<Procedimiento>? _cachedDynamicRef;
+  List<BulkBackupItem>? _cachedDynamicItems;
+
+  void _onSearchChanged() {
+    final next = _searchController.text.trim().toUpperCase();
+    if (next == _searchQuery) return;
+    _searchDebounce?.cancel();
+    if (next.isEmpty) {
+      setState(() => _searchQuery = '');
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+      if (!mounted) return;
+      final latest = _searchController.text.trim().toUpperCase();
+      if (latest != _searchQuery) {
+        setState(() => _searchQuery = latest);
+      }
+    });
   }
 
   Future<void> _loadFavoriteIds() async {
@@ -135,6 +167,8 @@ class _BulkBackupPageState extends State<BulkBackupPage>
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.removeListener(_onSearchChanged);
     FloatingWindowSlots.release(_slot);
     _searchController.dispose();
     _syncIconController.dispose();
@@ -231,7 +265,11 @@ class _BulkBackupPageState extends State<BulkBackupPage>
   }
 
   List<BulkBackupItem> _schemaItems(SchemaMetadata metadata) {
-    return [
+    if (identical(_cachedSchemaMeta, metadata) && _cachedSchemaItems != null) {
+      return _cachedSchemaItems!;
+    }
+    _cachedSchemaMeta = metadata;
+    _cachedSchemaItems = [
       ...metadata.tables.map(
         (name) => BulkBackupItem(
           name: name,
@@ -257,10 +295,16 @@ class _BulkBackupPageState extends State<BulkBackupPage>
         ),
       ),
     ];
+    return _cachedSchemaItems!;
   }
 
   List<BulkBackupItem> _dynamicItems() {
-    return _dynamicProcedures
+    if (identical(_cachedDynamicRef, _dynamicProcedures) &&
+        _cachedDynamicItems != null) {
+      return _cachedDynamicItems!;
+    }
+    _cachedDynamicRef = _dynamicProcedures;
+    _cachedDynamicItems = _dynamicProcedures
         .map(
           (procedure) => BulkBackupItem(
             name: procedure.cdProcedimiento,
@@ -270,10 +314,11 @@ class _BulkBackupPageState extends State<BulkBackupPage>
           ),
         )
         .toList();
+    return _cachedDynamicItems!;
   }
 
   List<BulkBackupItem> _visibleItems(SchemaMetadata metadata) {
-    final query = _searchController.text.trim().toUpperCase();
+    final query = _searchQuery;
     final all = [..._schemaItems(metadata), ..._dynamicItems()];
     return all
         .where(
@@ -835,154 +880,171 @@ class _BulkBackupPageState extends State<BulkBackupPage>
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): _close,
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.bulkBackup,
+      welcomeStep: TourCatalog.welcomeBulkBackup,
+      keysProvider: () => [_tourAmbienteKey, _tourCatalogKey, _tourRunBtnKey],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): _close,
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 12),
                         ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Backup Masivo de Objetos',
-                          icon: Icons.backup_table_outlined,
-                          accentColor: cs.primary,
-                          badge: 'BACKUP',
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Column(
-                                    children: [
-                                      const SizedBox(height: _kHeaderH),
-                                      Expanded(child: _buildCatalog(context)),
-                                    ],
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  width: w,
-                                  child: _buildHeader(context, isDark, cs),
-                                ),
-                              ],
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.18,
                             ),
+                            blurRadius: _minimized ? 16 : 40,
+                            offset: Offset(0, _minimized ? 4 : 16),
                           ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: 'Backup Masivo de Objetos',
+                              icon: Icons.backup_table_outlined,
+                              accentColor: cs.primary,
+                              badge: 'BACKUP',
+                              onRestore: _toggleMinimized,
+                              onClose: _close,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(
+                                      child: Column(
+                                        children: [
+                                          const SizedBox(height: _kHeaderH),
+                                          Expanded(
+                                            child: GuidedShowcase(
+                                              showcaseKey: _tourCatalogKey,
+                                              step: TourCatalog.bulkSelection,
+                                              targetPadding: EdgeInsets.zero,
+                                              child: _buildCatalog(context),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 0,
+                                      top: 0,
+                                      width: w,
+                                      child: _buildHeader(context, isDark, cs),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 44,
+                    width: 10,
+                    height: (h - 54).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            480.0,
+                            size.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            _kMinW,
+                            size.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            480.0,
+                            size.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(gripColor),
                         ),
-                ),
-              ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 44,
-                width: 10,
-                height: (h - 54).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        480.0,
-                        size.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        _kMinW,
-                        size.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        480.0,
-                        size.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: WindowGripPainter(gripColor)),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -1032,7 +1094,11 @@ class _BulkBackupPageState extends State<BulkBackupPage>
                         ),
                       ),
                       const SizedBox(width: 6),
-                      _headerBadge(context, _ambiente),
+                      GuidedShowcase(
+                        showcaseKey: _tourAmbienteKey,
+                        step: TourCatalog.bulkConfig,
+                        child: _headerBadge(context, _ambiente),
+                      ),
                       // La barra minimizada mide 300px: los badges extra no entran.
                       if (!_minimized) ...[
                         const SizedBox(width: 6),
@@ -1057,6 +1123,12 @@ class _BulkBackupPageState extends State<BulkBackupPage>
                   ),
                 ),
               ),
+              if (!_minimized)
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de backup masivo',
+                  style: TourHelpButtonStyle.headerAdaptive,
+                ),
               if (!_running)
                 WindowButton.titleBar(
                   icon: _minimized
@@ -1149,7 +1221,27 @@ class _BulkBackupPageState extends State<BulkBackupPage>
           );
         }
         if (!snapshot.hasData) {
-          return const Center(child: CircularProgressIndicator());
+          final cs = Theme.of(context).colorScheme;
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.5,
+                    color: cs.primary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'Cargando objetos del esquema...',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          );
         }
         final items = _visibleItems(snapshot.data!);
         final all = [..._schemaItems(snapshot.data!), ..._dynamicItems()];
@@ -1855,42 +1947,46 @@ class _BulkBackupPageState extends State<BulkBackupPage>
                           ),
                         ],
                 ),
-                child: ElevatedButton.icon(
-                  onPressed: (_running || _selected.isEmpty)
-                      ? null
-                      : () => _metadata.then(_runBackup),
-                  icon: Icon(
-                    _running
-                        ? Icons.hourglass_top_rounded
-                        : Icons.cloud_download_rounded,
-                    size: 16,
-                  ),
-                  label: Text(
-                    _running ? 'Procesando...' : 'Generar backup',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: (_running || _selected.isEmpty)
+                child: GuidedShowcase(
+                  showcaseKey: _tourRunBtnKey,
+                  step: TourCatalog.bulkRun,
+                  child: ElevatedButton.icon(
+                    onPressed: (_running || _selected.isEmpty)
                         ? null
-                        : Colors.transparent,
-                    foregroundColor: Colors.white,
-                    shadowColor: Colors.transparent,
-                    disabledBackgroundColor: isDark
-                        ? const Color(0xFF1E2638)
-                        : const Color(0xFFE2E8F0),
-                    disabledForegroundColor: isDark
-                        ? const Color(0xFF475569)
-                        : const Color(0xFF94A3B8),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 10,
+                        : () => _metadata.then(_runBackup),
+                    icon: Icon(
+                      _running
+                          ? Icons.hourglass_top_rounded
+                          : Icons.cloud_download_rounded,
+                      size: 16,
                     ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+                    label: Text(
+                      _running ? 'Procesando...' : 'Generar backup',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: (_running || _selected.isEmpty)
+                          ? null
+                          : Colors.transparent,
+                      foregroundColor: Colors.white,
+                      shadowColor: Colors.transparent,
+                      disabledBackgroundColor: isDark
+                          ? const Color(0xFF1E2638)
+                          : const Color(0xFFE2E8F0),
+                      disabledForegroundColor: isDark
+                          ? const Color(0xFF475569)
+                          : const Color(0xFF94A3B8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
                   ),
                 ),

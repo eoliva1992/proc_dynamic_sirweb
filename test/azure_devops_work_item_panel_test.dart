@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -120,7 +121,8 @@ MockClient _buildWorkItemMockClient({
         200,
       );
     }
-    if (path == '/tools/azure-devops/workitems/339737/adjuntos' &&
+    if ((path == '/tools/azure-devops/adjuntos/subir' ||
+            path == '/tools/azure-devops/workitems/339737/adjuntos') &&
         req.method == 'POST') {
       final fileName = 'pasted_capture.png';
       onUploadAttachment?.call(fileName);
@@ -133,7 +135,7 @@ MockClient _buildWorkItemMockClient({
             'url':
                 'https://dev.azure.com/org/proj/_apis/wit/attachments/att-pasted-1',
             'size': 128,
-            'relationIndex': 1,
+            'relationIndex': -1,
           },
         }),
         200,
@@ -611,8 +613,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Sin comentarios registrados.'), findsOneWidget);
 
-      // Pestaña Adjuntos: editor unificado con indicación clara + maximizar / restaurar
-      await tester.tap(find.text('Adjuntos (2)'));
+      // Pestaña Adjuntos: la imagen inline no se agrega a Adjuntos (sigue en 1)
+      await tester.tap(find.text('Adjuntos (1)'));
       await tester.pumpAndSettle();
       expect(find.text('evidencia_qa.txt'), findsOneWidget);
       expect(
@@ -758,6 +760,368 @@ void main() {
       );
 
       ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsWorkItemPanel oculta Prioridad cuando el tipo no la soporta y usa Dropdown con allowedValues cuando sí la define',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // 1) Tipo SIN Priority en metadata -> campo Prioridad oculto
+      AzureDevOpsService.setHttpClientForTesting(_buildWorkItemMockClient());
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AzureDevOpsWorkItemPanel(workItemId: 339737)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('wi_panel_priority_field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('wi_panel_priority_dropdown')),
+        findsNothing,
+      );
+
+      // 2) Tipo CON Priority y allowedValues: ['1', '3'] -> renderiza Dropdown acotado
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems/602' &&
+              req.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 602,
+                    'rev': 2,
+                    'workItemType': 'Bug',
+                    'title': 'Bug con prioridad restringida',
+                    'state': 'New',
+                    'priority': 1,
+                  },
+                  'description': '<p>Detalle</p>',
+                  'extraFields': const {},
+                  'relations': const [],
+                  'comments': const [],
+                  'attachments': const [],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/602/metadata') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Bug',
+                  'project': 'SirWeb',
+                  'states': [
+                    {'name': 'New', 'color': 'b2b2b2', 'category': 'Proposed'},
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Microsoft.VSTS.Common.Priority',
+                      'name': 'Priority',
+                      'type': 'integer',
+                      'alwaysRequired': false,
+                      'allowedValues': ['1', '3'],
+                    },
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.url.path == '/tools/azure-devops/workitems/602/pipelines') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': const [], 'releases': const []},
+              }),
+              200,
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: AzureDevOpsWorkItemPanel(
+              key: ValueKey('wi_panel_602'),
+              workItemId: 602,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Expandir la sección "PROPIEDADES Y CLASIFICACIÓN" para ver Area Path y Prioridad
+      final propiedadesHeader = find.text('PROPIEDADES Y CLASIFICACIÓN');
+      final scrollView = find.byType(Scrollable).last;
+      await tester.scrollUntilVisible(
+        propiedadesHeader,
+        250,
+        scrollable: scrollView,
+      );
+      await tester.pumpAndSettle();
+      if (find
+          .byKey(const ValueKey('wi_panel_priority_dropdown'))
+          .evaluate()
+          .isEmpty) {
+        await tester.tap(propiedadesHeader);
+        await tester.pumpAndSettle();
+      }
+
+      final dropdownFinder = find.byKey(
+        const ValueKey('wi_panel_priority_dropdown'),
+      );
+      expect(dropdownFinder, findsOneWidget);
+      await tester.tap(dropdownFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('—'), findsWidgets);
+      expect(find.text('1'), findsWidgets);
+      expect(find.text('3'), findsWidgets);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsWorkItemPanel guarda imagen pegada en Custom.Certification como HTML aunque metadata no sea type html',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      Map<String, dynamic>? sentPatchBody;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/505')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 505,
+                    'rev': 3,
+                    'project': 'SirWeb',
+                    'workItemType': 'Solicitud Mesa Ayuda',
+                    'title': 'INC-60581 | Error en producto TRP',
+                    'state': 'Prueba',
+                  },
+                  'description': '',
+                  'comments': const [],
+                  'attachments': const [],
+                  'relations': const [],
+                  'extraFields': {'Custom.Certification': ''},
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/505/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'project': 'SirWeb',
+                  'states': [
+                    {'name': 'Prueba', 'color': '007acc'},
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Custom.Certification',
+                      'name': 'Certification',
+                      'type': 'plainText',
+                      'allowedValues': const [],
+                    },
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/505/pipelines')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': const [], 'releases': const []},
+              }),
+              200,
+            );
+          }
+          if (req.method == 'PATCH' &&
+              req.url.path.endsWith('/workitems/505')) {
+            sentPatchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 505,
+                  'rev': 4,
+                  'project': 'SirWeb',
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'title': 'INC-60581 | Error en producto TRP',
+                  'state': 'Prueba',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AzureDevOpsWorkItemPanel(workItemId: 505)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      const imgUrl =
+          'https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-505?fileName=captura.png';
+      final certEditor = find.byWidgetPredicate(
+        (w) =>
+            w is DevOpsMarkdownEditor &&
+            w.referenceName == 'Custom.Certification',
+      );
+      expect(certEditor, findsOneWidget);
+      final certField = find.descendant(
+        of: certEditor,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(certField, '![captura.png]($imgUrl)');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Guardar cambios'));
+      await tester.pumpAndSettle();
+
+      expect(sentPatchBody, isNotNull);
+      final campos =
+          sentPatchBody!['camposAdicionalesJson'] as Map<String, dynamic>;
+      expect(
+        campos['Custom.Certification'],
+        contains('<img src="$imgUrl" alt="captura.png"'),
+      );
+      expect(campos['Custom.Certification'], isNot(contains('![captura.png]')));
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DevOpsMarkdownEditor muestra indicador de progreso al leer portapapeles y subir imagen y soporta PasteTextIntent (Win+V / clic derecho)',
+    (tester) async {
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+
+      final clipCompleter = Completer<ClipboardImagePayload?>();
+      final uploadCompleter = Completer<String?>();
+      addTearDown(() => ClipboardImageService.setImageReaderForTesting(null));
+      ClipboardImageService.setImageReaderForTesting(
+        () => clipCompleter.future,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: DevOpsMarkdownEditor(
+                title: 'Certificación',
+                hintText: 'Escribe evidencia...',
+                controller: controller,
+                onUploadImage: (fileName, bytes) => uploadCompleter.future,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Enfocar el TextField e invocar PasteTextIntent (cubre Ctrl+V, Win+V,
+      // Shift+Insert y clic derecho -> Pegar).
+      final textField = find.byType(TextField);
+      await tester.tap(textField);
+      await tester.pump();
+
+      final fieldCtx = tester.element(textField);
+      Actions.invoke(
+        fieldCtx,
+        const PasteTextIntent(SelectionChangedCause.keyboard),
+      );
+      await tester.pump();
+
+      // Etapa 1: leyendo imagen del portapapeles
+      expect(
+        find.byKey(const ValueKey('devops_md_image_progress')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('devops_md_image_progress')),
+          matching: find.byType(LinearProgressIndicator),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('devops_md_image_progress')),
+          matching: find.text('Leyendo imagen del portapapeles...'),
+        ),
+        findsOneWidget,
+      );
+
+      // Completar lectura del portapapeles -> pasa a etapa 2: subiendo imagen
+      clipCompleter.complete(
+        ClipboardImagePayload(
+          fileName: 'cert_evidencia.png',
+          bytes: Uint8List.fromList([137, 80, 78, 71, 13, 10, 26, 10]),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.byKey(const ValueKey('devops_md_image_progress')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('devops_md_image_progress')),
+          matching: find.text('Subiendo imagen...'),
+        ),
+        findsOneWidget,
+      );
+
+      // Completar subida -> desaparece el indicador y se inserta el Markdown
+      uploadCompleter.complete(
+        'https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-99?fileName=cert_evidencia.png',
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('devops_md_image_progress')),
+        findsNothing,
+      );
+      expect(
+        controller.text,
+        contains(
+          '![cert_evidencia.png](https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-99?fileName=cert_evidencia.png)',
+        ),
+      );
     },
   );
 }

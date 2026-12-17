@@ -17,6 +17,7 @@ import '../services/batch_transfer_service.dart'
 import '../services/bulk_backup_service.dart';
 import '../services/editor_cursor_store.dart';
 import '../services/schema_service.dart';
+import '../services/tour_service.dart';
 import '../screens/schema_object_diff_page.dart';
 import '_editor_plsql_checker.dart';
 import '_editor_plsql_completions.dart';
@@ -24,6 +25,9 @@ import '_editor_themes.dart';
 import 'ambiente_selector.dart';
 import 'app_toast.dart';
 import 'floating_window.dart' show showFloatingDialog;
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'code_editor_panel.dart'
     show
         showInfoEventoWindow,
@@ -455,12 +459,64 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
     });
   }
 
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourPkgNavKey = GlobalKey();
+  final GlobalKey _tourMinimapKey = GlobalKey();
+  final GlobalKey _tourWordWrapKey = GlobalKey();
+  final GlobalKey _tourFontSizeKey = GlobalKey();
+  final GlobalKey _tourUndoKey = GlobalKey();
+  final GlobalKey _tourRedoKey = GlobalKey();
+  final GlobalKey _tourFindKey = GlobalKey();
+  final GlobalKey _tourCopyKey = GlobalKey();
+  final GlobalKey _tourBackupKey = GlobalKey();
+  final GlobalKey _tourSnippetsKey = GlobalKey();
+  final GlobalKey _tourTransferKey = GlobalKey();
+  final GlobalKey _tourCompileKey = GlobalKey();
+  final GlobalKey _tourEditorKey = GlobalKey();
+  final GlobalKey _tourStatusKey = GlobalKey();
+
+  void _startObjectSourceTour({bool isAuto = false}) {
+    if (!mounted) return;
+    TourService.instance.startTour(
+      scope: TourScope.objectSource,
+      keys: [
+        _tourWelcomeKey,
+        _tourPkgNavKey,
+        _tourMinimapKey,
+        _tourWordWrapKey,
+        _tourFontSizeKey,
+        _tourUndoKey,
+        _tourRedoKey,
+        _tourFindKey,
+        _tourCopyKey,
+        _tourBackupKey,
+        _tourSnippetsKey,
+        _tourTransferKey,
+        _tourCompileKey,
+        _tourEditorKey,
+        _tourStatusKey,
+      ],
+      context: context,
+      isAuto: isAuto,
+    );
+  }
+
+  void _onTourServiceChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
     _subscribeHttpTraces();
     _loadPinnedPreference();
     _loadObjectSource();
+    TourService.instance.addListener(_onTourServiceChanged);
+    Future.delayed(const Duration(milliseconds: 500), () {
+      if (!mounted) return;
+      _startObjectSourceTour(isAuto: true);
+    });
   }
 
   void _loadPinnedPreference() {
@@ -643,6 +699,7 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
 
   @override
   void dispose() {
+    TourService.instance.removeListener(_onTourServiceChanged);
     _tabCtrl?.dispose();
     _resultsTabCtrl.dispose();
     _navSearchCtrl.dispose();
@@ -1720,43 +1777,65 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
 
     return Scaffold(
       appBar: _buildCompactHeader(isDark, hasTabs, typeColor, typeIcon),
-      body: Column(
+      body: Stack(
         children: [
-          _buildViewToolbar(isDark),
-          Expanded(
-            child: Stack(
-              children: [
-                _buildBody(isDark),
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 300),
-                    opacity: _data == null ? 1.0 : 0.0,
-                    child: IgnorePointer(
-                      ignoring: _data != null,
-                      child: const StatusCard(message: 'Cargando fuente...'),
+          Column(
+            children: [
+              _buildViewToolbar(isDark),
+              Expanded(
+                child: GuidedShowcase(
+                  showcaseKey: _tourEditorKey,
+                  step: TourCatalog.objSourceEditor,
+                  targetPadding: EdgeInsets.zero,
+                  child: IgnorePointer(
+                    ignoring: TourService.instance.isTourActive,
+                    child: Stack(
+                      children: [
+                        _buildBody(isDark),
+                        Positioned(
+                          left: 12,
+                          bottom: 12,
+                          child: AnimatedOpacity(
+                            duration: const Duration(milliseconds: 300),
+                            opacity: _data == null ? 1.0 : 0.0,
+                            child: IgnorePointer(
+                              ignoring: _data != null,
+                              child: const StatusCard(
+                                message: 'Cargando fuente...',
+                              ),
+                            ),
+                          ),
+                        ),
+                        // Overlay: abrirlo no debe redimensionar el editor.
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: _buildProblemsPanel(isDark),
+                        ),
+                        if (!_showProblems)
+                          ObjectSourceCollapsedHandle(
+                            onExpand: _onToggleResultsPanel,
+                            issues: _allActiveIssues,
+                            lastCompilation: _lastCompilation,
+                            httpTraceCount: _httpTraces.length,
+                          ),
+                      ],
                     ),
                   ),
                 ),
-                // Overlay: abrirlo no debe redimensionar el editor.
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: _buildProblemsPanel(isDark),
-                ),
-                if (!_showProblems)
-                  ObjectSourceCollapsedHandle(
-                    onExpand: _onToggleResultsPanel,
-                    issues: _allActiveIssues,
-                    lastCompilation: _lastCompilation,
-                    httpTraceCount: _httpTraces.length,
-                  ),
-              ],
-            ),
+              ),
+              GuidedShowcase(
+                showcaseKey: _tourStatusKey,
+                step: TourCatalog.objSourceHeader,
+                child: _buildStatusBar(isDark),
+              ),
+            ],
           ),
-          _buildStatusBar(isDark),
+          TourWelcomeAnchor(
+            showcaseKey: _tourWelcomeKey,
+            step: TourCatalog.welcomeObjectSource,
+          ),
         ],
       ),
     );
@@ -2040,168 +2119,199 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
   Widget _buildEmbedded(bool isDark, bool hasTabs) {
     final border = isDark ? const Color(0xFF3A3A3A) : const Color(0xFFDDE2EA);
     final typeColor = kTypeColors[widget.objectType] ?? const Color(0xFF0078D4);
-    return Column(
+    return Stack(
       children: [
-        // Header with tabs and action buttons
-        Container(
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: isDark ? const Color(0xFF252526) : const Color(0xFFF5F7FA),
-            border: Border(bottom: BorderSide(color: border)),
-          ),
-          child: Row(
-            children: [
-              if (hasTabs)
-                Expanded(
-                  child: TabBar(
-                    controller: _tabCtrl,
-                    tabs: [
-                      _TabWithBadge(
-                        'Especificación',
-                        errorCount: _specErrors,
-                        compact: true,
+        Column(
+          children: [
+            // Header with tabs and action buttons
+            Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0xFF252526)
+                    : const Color(0xFFF5F7FA),
+                border: Border(bottom: BorderSide(color: border)),
+              ),
+              child: Row(
+                children: [
+                  if (hasTabs)
+                    Expanded(
+                      child: TabBar(
+                        controller: _tabCtrl,
+                        tabs: [
+                          _TabWithBadge(
+                            'Especificación',
+                            errorCount: _specErrors,
+                            compact: true,
+                          ),
+                          _TabWithBadge(
+                            'Cuerpo',
+                            errorCount: _bodyErrors,
+                            compact: true,
+                          ),
+                        ],
+                        labelStyle: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        unselectedLabelStyle: const TextStyle(fontSize: 12),
+                        indicatorColor: typeColor,
+                        labelColor: typeColor,
+                        unselectedLabelColor: isDark
+                            ? Colors.white54
+                            : Colors.black54,
+                        indicatorSize: TabBarIndicatorSize.label,
+                        padding: EdgeInsets.zero,
+                        labelPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                        ),
                       ),
-                      _TabWithBadge(
-                        'Cuerpo',
-                        errorCount: _bodyErrors,
-                        compact: true,
+                    )
+                  else
+                    const Spacer(),
+                  if (_data != null) ...[
+                    IconButton(
+                      tooltip: 'Refrescar objeto',
+                      icon: _loading
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.5,
+                              ),
+                            )
+                          : const Icon(Icons.refresh_rounded, size: 16),
+                      onPressed: _loading ? null : _refreshObjectSource,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
                       ),
-                    ],
-                    labelStyle: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
                     ),
-                    unselectedLabelStyle: const TextStyle(fontSize: 12),
-                    indicatorColor: typeColor,
-                    labelColor: typeColor,
-                    unselectedLabelColor: isDark
-                        ? Colors.white54
-                        : Colors.black54,
-                    indicatorSize: TabBarIndicatorSize.label,
-                    padding: EdgeInsets.zero,
-                    labelPadding: const EdgeInsets.symmetric(horizontal: 12),
-                  ),
-                )
-              else
-                const Spacer(),
-              if (_data != null) ...[
-                IconButton(
-                  tooltip: 'Refrescar objeto',
-                  icon: _loading
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 1.5),
-                        )
-                      : const Icon(Icons.refresh_rounded, size: 16),
-                  onPressed: _loading ? null : _refreshObjectSource,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Copiar fuente',
-                  icon: const Icon(Icons.content_copy_outlined, size: 16),
-                  onPressed: _copyCurrentSource,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Generar backup SQL',
-                  icon: const Icon(Icons.download_outlined, size: 16),
-                  onPressed: _showBackupDialog,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Comparar entre ambientes',
-                  icon: const Icon(Icons.compare_arrows_rounded, size: 16),
-                  onPressed: _openDiff,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Buscar (Ctrl+F)',
-                  icon: const Icon(Icons.search_rounded, size: 16),
-                  onPressed: _triggerFind,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Snippets de usuario',
-                  icon: const Icon(Icons.code_rounded, size: 16),
-                  onPressed: _openSnippetsManager,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Plantillas de código predefinidas',
-                  icon: const Icon(Icons.auto_awesome_motion_rounded, size: 16),
-                  onPressed: _openPlantillasManager,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                ),
-                _buildCompileBtn(compact: true),
-              ],
-            ],
-          ),
-        ),
-        _buildViewToolbar(isDark),
-        Expanded(
-          child: Stack(
-            children: [
-              _buildBody(isDark),
-              Positioned(
-                left: 12,
-                bottom: 12,
-                child: AnimatedOpacity(
-                  duration: const Duration(milliseconds: 300),
-                  opacity: _data == null ? 1.0 : 0.0,
-                  child: IgnorePointer(
-                    ignoring: _data != null,
-                    child: const StatusCard(message: 'Cargando fuente...'),
+                    IconButton(
+                      tooltip: 'Copiar fuente',
+                      icon: const Icon(Icons.content_copy_outlined, size: 16),
+                      onPressed: _copyCurrentSource,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Generar backup SQL',
+                      icon: const Icon(Icons.download_outlined, size: 16),
+                      onPressed: _showBackupDialog,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Comparar entre ambientes',
+                      icon: const Icon(Icons.compare_arrows_rounded, size: 16),
+                      onPressed: _openDiff,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Buscar (Ctrl+F)',
+                      icon: const Icon(Icons.search_rounded, size: 16),
+                      onPressed: _triggerFind,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Snippets de usuario',
+                      icon: const Icon(Icons.code_rounded, size: 16),
+                      onPressed: _openSnippetsManager,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Plantillas de código predefinidas',
+                      icon: const Icon(
+                        Icons.auto_awesome_motion_rounded,
+                        size: 16,
+                      ),
+                      onPressed: _openPlantillasManager,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                    ),
+                    _buildCompileBtn(compact: true),
+                  ],
+                ],
+              ),
+            ),
+            _buildViewToolbar(isDark),
+            Expanded(
+              child: GuidedShowcase(
+                showcaseKey: _tourEditorKey,
+                step: TourCatalog.objSourceEditor,
+                targetPadding: EdgeInsets.zero,
+                child: IgnorePointer(
+                  ignoring: TourService.instance.isTourActive,
+                  child: Stack(
+                    children: [
+                      _buildBody(isDark),
+                      Positioned(
+                        left: 12,
+                        bottom: 12,
+                        child: AnimatedOpacity(
+                          duration: const Duration(milliseconds: 300),
+                          opacity: _data == null ? 1.0 : 0.0,
+                          child: IgnorePointer(
+                            ignoring: _data != null,
+                            child: const StatusCard(
+                              message: 'Cargando fuente...',
+                            ),
+                          ),
+                        ),
+                      ),
+                      // Overlay: abrirlo no debe redimensionar el editor.
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: _buildProblemsPanel(isDark),
+                      ),
+                      if (!_showProblems)
+                        ObjectSourceCollapsedHandle(
+                          onExpand: _onToggleResultsPanel,
+                          issues: _allActiveIssues,
+                          lastCompilation: _lastCompilation,
+                          httpTraceCount: _httpTraces.length,
+                        ),
+                    ],
                   ),
                 ),
               ),
-              // Overlay: abrirlo no debe redimensionar el editor.
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: _buildProblemsPanel(isDark),
-              ),
-              if (!_showProblems)
-                ObjectSourceCollapsedHandle(
-                  onExpand: _onToggleResultsPanel,
-                  issues: _allActiveIssues,
-                  lastCompilation: _lastCompilation,
-                  httpTraceCount: _httpTraces.length,
-                ),
-            ],
-          ),
+            ),
+            GuidedShowcase(
+              showcaseKey: _tourStatusKey,
+              step: TourCatalog.objSourceHeader,
+              child: _buildStatusBar(isDark),
+            ),
+          ],
         ),
-        _buildStatusBar(isDark),
+        TourWelcomeAnchor(
+          showcaseKey: _tourWelcomeKey,
+          step: TourCatalog.welcomeObjectSource,
+        ),
       ],
     );
   }
@@ -2353,82 +2463,126 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
         children: [
           // ── Vista ──────────────────────────────────────────────────────────
           if (isPackage)
-            _ViewerToggleBtn(
-              icon: Icons.account_tree_outlined,
-              tooltip: 'Navegador de subprogramas',
-              active: _showPackageNav,
-              onPressed: () =>
-                  setState(() => _showPackageNav = !_showPackageNav),
+            GuidedShowcase(
+              showcaseKey: _tourPkgNavKey,
+              step: TourCatalog.objBtnNav,
+              child: _ViewerToggleBtn(
+                icon: Icons.account_tree_outlined,
+                tooltip: 'Navegador de subprogramas',
+                active: _showPackageNav,
+                onPressed: () =>
+                    setState(() => _showPackageNav = !_showPackageNav),
+              ),
             ),
-          _ViewerToggleBtn(
-            icon: Icons.map_outlined,
-            tooltip: 'Minimap',
-            active: _minimap,
-            onPressed: () {
-              setState(() => _minimap = !_minimap);
-              _specCtrl?.runJavaScript(
-                'try{window.flutterMonaco.updateOptions({minimap:{enabled:$_minimap}});}catch(e){}',
-              );
-            },
+          GuidedShowcase(
+            showcaseKey: _tourMinimapKey,
+            step: TourCatalog.simpleTextBtnMinimap,
+            child: _ViewerToggleBtn(
+              icon: Icons.map_outlined,
+              tooltip: 'Minimap',
+              active: _minimap,
+              onPressed: () {
+                setState(() => _minimap = !_minimap);
+                _specCtrl?.runJavaScript(
+                  'try{window.flutterMonaco.updateOptions({minimap:{enabled:$_minimap}});}catch(e){}',
+                );
+              },
+            ),
           ),
-          _ViewerToggleBtn(
-            icon: Icons.wrap_text_rounded,
-            tooltip: 'Ajustar líneas',
-            active: _wordWrap,
-            onPressed: () {
-              setState(() => _wordWrap = !_wordWrap);
-              final v = _wordWrap ? 'on' : 'off';
-              _specCtrl?.runJavaScript(
-                'try{window.flutterMonaco.updateOptions({wordWrap:"$v"});}catch(e){}',
-              );
-            },
+          GuidedShowcase(
+            showcaseKey: _tourWordWrapKey,
+            step: TourCatalog.simpleTextBtnWordWrap,
+            child: _ViewerToggleBtn(
+              icon: Icons.wrap_text_rounded,
+              tooltip: 'Ajustar líneas',
+              active: _wordWrap,
+              onPressed: () {
+                setState(() => _wordWrap = !_wordWrap);
+                final v = _wordWrap ? 'on' : 'off';
+                _specCtrl?.runJavaScript(
+                  'try{window.flutterMonaco.updateOptions({wordWrap:"$v"});}catch(e){}',
+                );
+              },
+            ),
           ),
           const SizedBox(width: 4),
-          _buildFontSizePill(cs),
+          GuidedShowcase(
+            showcaseKey: _tourFontSizeKey,
+            step: TourCatalog.objBtnFontSize,
+            child: _buildFontSizePill(cs),
+          ),
           const SizedBox(width: 4),
           SizedBox(
             height: 16,
             child: VerticalDivider(color: cs.outlineVariant, width: 10),
           ),
           // ── Acciones ───────────────────────────────────────────────────────
-          _ViewerIconBtn(
-            icon: Icons.undo_rounded,
-            tooltip: 'Deshacer (Ctrl+Z)',
-            onPressed: _undoStack.isNotEmpty ? _undo : null,
+          GuidedShowcase(
+            showcaseKey: _tourUndoKey,
+            step: TourCatalog.objBtnUndo,
+            child: _ViewerIconBtn(
+              icon: Icons.undo_rounded,
+              tooltip: 'Deshacer (Ctrl+Z)',
+              onPressed: _undoStack.isNotEmpty ? _undo : null,
+            ),
           ),
-          _ViewerIconBtn(
-            icon: Icons.redo_rounded,
-            tooltip: 'Rehacer (Ctrl+Y)',
-            onPressed: _redoStack.isNotEmpty ? _redo : null,
+          GuidedShowcase(
+            showcaseKey: _tourRedoKey,
+            step: TourCatalog.objBtnRedo,
+            child: _ViewerIconBtn(
+              icon: Icons.redo_rounded,
+              tooltip: 'Rehacer (Ctrl+Y)',
+              onPressed: _redoStack.isNotEmpty ? _redo : null,
+            ),
           ),
-          _ViewerIconBtn(
-            icon: Icons.search_rounded,
-            tooltip: 'Buscar (Ctrl+F)',
-            onPressed: _triggerFind,
+          GuidedShowcase(
+            showcaseKey: _tourFindKey,
+            step: TourCatalog.objBtnFind,
+            child: _ViewerIconBtn(
+              icon: Icons.search_rounded,
+              tooltip: 'Buscar (Ctrl+F)',
+              onPressed: _triggerFind,
+            ),
           ),
           if (_data != null) ...[
-            _ViewerIconBtn(
-              icon: Icons.content_copy_outlined,
-              tooltip: 'Copiar fuente',
-              onPressed: _copyCurrentSource,
+            GuidedShowcase(
+              showcaseKey: _tourCopyKey,
+              step: TourCatalog.objBtnCopy,
+              child: _ViewerIconBtn(
+                icon: Icons.content_copy_outlined,
+                tooltip: 'Copiar fuente',
+                onPressed: _copyCurrentSource,
+              ),
             ),
-            _ViewerIconBtn(
-              icon: Icons.download_outlined,
-              tooltip: 'Generar backup SQL',
-              onPressed: _showBackupDialog,
+            GuidedShowcase(
+              showcaseKey: _tourBackupKey,
+              step: TourCatalog.objBtnBackup,
+              child: _ViewerIconBtn(
+                icon: Icons.download_outlined,
+                tooltip: 'Generar backup SQL',
+                onPressed: _showBackupDialog,
+              ),
             ),
-            _ViewerIconBtn(
-              icon: Icons.code_rounded,
-              tooltip: 'Snippets de usuario',
-              onPressed: _openSnippetsManager,
+            GuidedShowcase(
+              showcaseKey: _tourSnippetsKey,
+              step: TourCatalog.objBtnSnippets,
+              child: _ViewerIconBtn(
+                icon: Icons.code_rounded,
+                tooltip: 'Snippets de usuario',
+                onPressed: _openSnippetsManager,
+              ),
             ),
             if (widget.objectType != 'TABLE')
-              _ViewerIconBtn(
-                icon: Icons.move_up_rounded,
-                tooltip: _transferring
-                    ? 'Transfiriendo…'
-                    : 'Transferir a otro ambiente',
-                onPressed: _transferring ? null : _transferToAmbiente,
+              GuidedShowcase(
+                showcaseKey: _tourTransferKey,
+                step: TourCatalog.objBtnTransfer,
+                child: _ViewerIconBtn(
+                  icon: Icons.move_up_rounded,
+                  tooltip: _transferring
+                      ? 'Transfiriendo…'
+                      : 'Transferir a otro ambiente',
+                  onPressed: _transferring ? null : _transferToAmbiente,
+                ),
               ),
             SizedBox(
               height: 16,
@@ -2533,7 +2687,17 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
                 ),
               ),
             ),
-          if (_data != null) _buildCompileBtn(),
+          if (_data != null)
+            GuidedShowcase(
+              showcaseKey: _tourCompileKey,
+              step: TourCatalog.objBtnCompile,
+              child: _buildCompileBtn(),
+            ),
+          const SizedBox(width: 4),
+          TourHelpButton(
+            onPressed: () => _startObjectSourceTour(isAuto: false),
+            tooltip: 'Ver guía del editor de objetos Oracle',
+          ),
         ],
       ),
     );

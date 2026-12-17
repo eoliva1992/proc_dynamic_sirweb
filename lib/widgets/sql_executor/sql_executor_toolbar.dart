@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import '../../models/sql_execution.dart';
 import '../ambiente_selector.dart';
 import '../editor_split_container.dart';
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 import '../monaco_snippets.dart' show openSnippetsManager;
 import '../plantillas/plantillas_browser_dialog.dart';
 
@@ -67,6 +69,24 @@ class SqlExecutorToolbar extends StatelessWidget {
   final ValueChanged<int>? onMaxRowsChanged;
   final EditorSplitMode splitMode;
   final ValueChanged<EditorSplitMode>? onSplitModeChanged;
+  final VoidCallback? onStartTour;
+  final GlobalKey? tourAmbienteKey;
+  final GlobalKey? tourExecuteKey;
+  final GlobalKey? tourRunAllKey;
+  final GlobalKey? tourExplainKey;
+  final GlobalKey? tourNewFileKey;
+  final GlobalKey? tourOpenFileKey;
+  final GlobalKey? tourSaveFileKey;
+  final GlobalKey? tourSaveAsKey;
+  final GlobalKey? tourRevealKey;
+  final GlobalKey? tourSnippetsKey;
+  final GlobalKey? tourPlantillasKey;
+  final GlobalKey? tourShortcutsKey;
+  final GlobalKey? tourLimitsKey;
+  final GlobalKey? tourCommitKey;
+  final GlobalKey? tourRollbackKey;
+  final GlobalKey? tourClearOutputKey;
+  final GlobalKey? tourSplitKey;
 
   const SqlExecutorToolbar({
     super.key,
@@ -97,7 +117,30 @@ class SqlExecutorToolbar extends StatelessWidget {
     this.onMaxRowsChanged,
     this.splitMode = EditorSplitMode.none,
     this.onSplitModeChanged,
+    this.onStartTour,
+    this.tourAmbienteKey,
+    this.tourExecuteKey,
+    this.tourRunAllKey,
+    this.tourExplainKey,
+    this.tourNewFileKey,
+    this.tourOpenFileKey,
+    this.tourSaveFileKey,
+    this.tourSaveAsKey,
+    this.tourRevealKey,
+    this.tourSnippetsKey,
+    this.tourPlantillasKey,
+    this.tourShortcutsKey,
+    this.tourLimitsKey,
+    this.tourCommitKey,
+    this.tourRollbackKey,
+    this.tourClearOutputKey,
+    this.tourSplitKey,
   });
+
+  Widget _wrapTour(GlobalKey? key, TourStepContent step, Widget child) {
+    if (key == null) return child;
+    return GuidedShowcase(showcaseKey: key, step: step, child: child);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -126,63 +169,108 @@ class SqlExecutorToolbar extends StatelessWidget {
         child: Row(
           spacing: 6,
           children: [
-            AmbienteSelector(value: ambiente, onChanged: onAmbienteChanged),
+            _wrapTour(
+              tourAmbienteKey,
+              TourCatalog.sqlAmbiente,
+              AmbienteSelector(value: ambiente, onChanged: onAmbienteChanged),
+            ),
             if (statement != null) _buildKindChip(statement!, cs, isDark),
             if (hasUnexecutedChanges) _buildUnrunChangesDot(cs),
-            HeroExecuteBtn(
-              running: running,
-              onPressed: running ? null : onExecuteCurrent,
-              onCancel: onCancel,
-              tooltip: 'Ejecutar sentencia actual / selección (Ctrl+Enter)',
-              runStartedAt: runStartedAt,
+            _wrapTour(
+              tourExecuteKey,
+              TourCatalog.sqlBtnRunCurrent,
+              HeroExecuteBtn(
+                running: running,
+                onPressed: running ? null : onExecuteCurrent,
+                onCancel: onCancel,
+                tooltip: 'Ejecutar sentencia actual / selección (Ctrl+Enter)',
+                runStartedAt: runStartedAt,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.playlist_play_rounded,
-              tooltip: 'Ejecutar todo el script (F5)',
-              onPressed: running ? null : onExecuteAll,
+            _wrapTour(
+              tourRunAllKey,
+              TourCatalog.sqlBtnRunAll,
+              SqlToolBtn(
+                icon: Icons.playlist_play_rounded,
+                tooltip: 'Ejecutar todo el script (F5)',
+                onPressed: running ? null : onExecuteAll,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.account_tree_outlined,
-              tooltip: 'Plan de ejecución del SELECT actual / selección (F10)',
-              onPressed: running ? null : onExplainPlan,
+            _wrapTour(
+              tourExplainKey,
+              TourCatalog.sqlBtnExplain,
+              SqlToolBtn(
+                icon: Icons.account_tree_outlined,
+                tooltip:
+                    'Plan de ejecución del SELECT actual / selección (F10)',
+                onPressed: running ? null : onExplainPlan,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.note_add_outlined,
-              tooltip: 'Nuevo script limpio (Ctrl+N)',
-              onPressed: running ? null : onNewFile,
+            _wrapTour(
+              tourNewFileKey,
+              TourCatalog.sqlBtnNewFile,
+              SqlToolBtn(
+                icon: Icons.note_add_outlined,
+                tooltip: 'Nuevo script limpio (Ctrl+N)',
+                onPressed: running ? null : onNewFile,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.folder_open_rounded,
-              tooltip: 'Abrir archivo local (.sql / .txt)',
-              onPressed: running ? null : onOpenFile,
+            _wrapTour(
+              tourOpenFileKey,
+              TourCatalog.sqlBtnOpenFile,
+              SqlToolBtn(
+                icon: Icons.folder_open_rounded,
+                tooltip: 'Abrir archivo local (.sql / .txt)',
+                onPressed: running ? null : onOpenFile,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.save_outlined,
-              tooltip: currentFilePath != null
-                  ? 'Guardar en disco (Ctrl+S) — ${Uri.file(currentFilePath!).pathSegments.last}'
-                  : 'Guardar archivo local (Ctrl+S)',
-              onPressed: running ? null : onSaveFile,
+            _wrapTour(
+              tourSaveFileKey,
+              TourCatalog.sqlBtnSaveFile,
+              SqlToolBtn(
+                icon: Icons.save_outlined,
+                tooltip: currentFilePath != null
+                    ? 'Guardar en disco (Ctrl+S) — ${Uri.file(currentFilePath!).pathSegments.last}'
+                    : 'Guardar archivo local (Ctrl+S)',
+                onPressed: running ? null : onSaveFile,
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.save_as_outlined,
-              tooltip: 'Guardar como… (Ctrl+Shift+S)',
-              onPressed: running ? null : onSaveFileAs,
+            _wrapTour(
+              tourSaveAsKey,
+              TourCatalog.sqlBtnSaveAs,
+              SqlToolBtn(
+                icon: Icons.save_as_outlined,
+                tooltip: 'Guardar como… (Ctrl+Shift+S)',
+                onPressed: running ? null : onSaveFileAs,
+              ),
             ),
             if (currentFilePath != null && currentFilePath!.isNotEmpty)
-              SqlToolBtn(
-                icon: Icons.folder_shared_outlined,
-                tooltip: 'Abrir ubicación en el explorador\n$currentFilePath',
-                onPressed: running ? null : onRevealInExplorer,
+              _wrapTour(
+                tourRevealKey,
+                TourCatalog.sqlBtnReveal,
+                SqlToolBtn(
+                  icon: Icons.folder_shared_outlined,
+                  tooltip: 'Abrir ubicación en el explorador\n$currentFilePath',
+                  onPressed: running ? null : onRevealInExplorer,
+                ),
               ),
-            SqlToolBtn(
-              icon: Icons.code_rounded,
-              tooltip: 'Snippets de usuario',
-              onPressed: () => openSnippetsManager(context),
+            _wrapTour(
+              tourSnippetsKey,
+              TourCatalog.sqlBtnSnippets,
+              SqlToolBtn(
+                icon: Icons.code_rounded,
+                tooltip: 'Snippets de usuario',
+                onPressed: () => openSnippetsManager(context),
+              ),
             ),
-            SqlToolBtn(
-              icon: Icons.auto_awesome_motion_rounded,
-              tooltip: 'Plantillas de código predefinidas',
-              onPressed: () => showPlantillasBrowser(context),
+            _wrapTour(
+              tourPlantillasKey,
+              TourCatalog.sqlBtnPlantillas,
+              SqlToolBtn(
+                icon: Icons.auto_awesome_motion_rounded,
+                tooltip: 'Plantillas de código predefinidas',
+                onPressed: () => showPlantillasBrowser(context),
+              ),
             ),
             if (onResumeSnippet != null)
               SqlToolBtn(
@@ -192,42 +280,78 @@ class SqlExecutorToolbar extends StatelessWidget {
                 color: cs.primary,
                 onPressed: onResumeSnippet,
               ),
-            SqlToolBtn(
-              icon: Icons.keyboard_outlined,
-              tooltip: 'Atajos de teclado',
-              onPressed: () => showSqlShortcutsDialog(context),
+            _wrapTour(
+              tourShortcutsKey,
+              TourCatalog.sqlBtnShortcuts,
+              SqlToolBtn(
+                icon: Icons.keyboard_outlined,
+                tooltip: 'Atajos de teclado',
+                onPressed: () => showSqlShortcutsDialog(context),
+              ),
             ),
-            _SqlTimeoutSelector(
-              timeoutSeconds: timeoutSeconds,
-              enabled: !running,
-              onChanged: onTimeoutChanged,
-            ),
-            _SqlMaxRowsControl(
-              maxRows: maxRows,
-              enabled: !running,
-              onMaxRowsChanged: onMaxRowsChanged,
+            _wrapTour(
+              tourLimitsKey,
+              TourCatalog.sqlLimitsAndTx,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 6,
+                children: [
+                  _SqlTimeoutSelector(
+                    timeoutSeconds: timeoutSeconds,
+                    enabled: !running,
+                    onChanged: onTimeoutChanged,
+                  ),
+                  _SqlMaxRowsControl(
+                    maxRows: maxRows,
+                    enabled: !running,
+                    onMaxRowsChanged: onMaxRowsChanged,
+                  ),
+                ],
+              ),
             ),
             const SizedBox(width: 8),
             if (hasPendingChanges) ...[
-              SqlToolBtn(
-                icon: Icons.check_circle_outline_rounded,
-                tooltip: 'Confirmar cambios (COMMIT)',
-                color: const Color(0xFF3FB950),
-                onPressed: running ? null : onCommit,
+              _wrapTour(
+                tourCommitKey,
+                TourCatalog.sqlBtnCommit,
+                SqlToolBtn(
+                  icon: Icons.check_circle_outline_rounded,
+                  tooltip: 'Confirmar cambios (COMMIT)',
+                  color: const Color(0xFF3FB950),
+                  onPressed: running ? null : onCommit,
+                ),
               ),
-              SqlToolBtn(
-                icon: Icons.undo_rounded,
-                tooltip: 'Descartar cambios (ROLLBACK)',
-                color: const Color(0xFFE5484D),
-                onPressed: running ? null : onRollback,
+              _wrapTour(
+                tourRollbackKey,
+                TourCatalog.sqlBtnRollback,
+                SqlToolBtn(
+                  icon: Icons.undo_rounded,
+                  tooltip: 'Descartar cambios (ROLLBACK)',
+                  color: const Color(0xFFE5484D),
+                  onPressed: running ? null : onRollback,
+                ),
               ),
             ],
-            SqlToolBtn(
-              icon: Icons.cleaning_services_outlined,
-              tooltip: 'Limpiar salida',
-              onPressed: onClearOutput,
+            _wrapTour(
+              tourClearOutputKey,
+              TourCatalog.sqlBtnClearOutput,
+              SqlToolBtn(
+                icon: Icons.cleaning_services_outlined,
+                tooltip: 'Limpiar salida',
+                onPressed: onClearOutput,
+              ),
             ),
-            _buildSplitMenuBtn(cs, isDark),
+            _wrapTour(
+              tourSplitKey,
+              TourCatalog.sqlBtnSplit,
+              _buildSplitMenuBtn(cs, isDark),
+            ),
+            if (onStartTour != null)
+              SqlToolBtn(
+                icon: Icons.help_outline_rounded,
+                tooltip: 'Guía rápida del Ejecutor SQL',
+                onPressed: onStartTour,
+              ),
           ],
         ),
       ),
@@ -852,28 +976,47 @@ class HeroExecuteBtn extends StatefulWidget {
 class _HeroExecuteBtnState extends State<HeroExecuteBtn> {
   bool _hovered = false;
   Timer? _ticker;
-  Duration _elapsed = Duration.zero;
+  final ValueNotifier<Duration> _elapsedNotifier = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.running) {
+      _startTicker();
+    }
+  }
+
+  void _startTicker() {
+    final startedAt = widget.runStartedAt;
+    _elapsedNotifier.value = startedAt == null
+        ? Duration.zero
+        : DateTime.now().difference(startedAt);
+    _ticker?.cancel();
+    _ticker = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      final started = widget.runStartedAt;
+      if (!mounted || started == null) return;
+      _elapsedNotifier.value = DateTime.now().difference(started);
+    });
+  }
 
   @override
   void didUpdateWidget(HeroExecuteBtn old) {
     super.didUpdateWidget(old);
     if (widget.running && !old.running) {
-      _elapsed = Duration.zero;
-      _ticker?.cancel();
-      _ticker = Timer.periodic(const Duration(milliseconds: 200), (_) {
-        final startedAt = widget.runStartedAt;
-        if (!mounted || startedAt == null) return;
-        setState(() => _elapsed = DateTime.now().difference(startedAt));
-      });
+      _startTicker();
     } else if (!widget.running && old.running) {
       _ticker?.cancel();
       _ticker = null;
+      _elapsedNotifier.value = Duration.zero;
     }
   }
 
   @override
   void dispose() {
     _ticker?.cancel();
+    _elapsedNotifier.dispose();
     super.dispose();
   }
 
@@ -967,14 +1110,17 @@ class _HeroExecuteBtnState extends State<HeroExecuteBtn> {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          widget.runStartedAt == null
-                              ? 'Detener'
-                              : 'Detener (${(_elapsed.inMilliseconds / 1000).toStringAsFixed(1)}s)',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: cancelColor,
+                        ValueListenableBuilder<Duration>(
+                          valueListenable: _elapsedNotifier,
+                          builder: (_, elapsed, _) => Text(
+                            widget.runStartedAt == null
+                                ? 'Detener'
+                                : 'Detener (${(elapsed.inMilliseconds / 1000).toStringAsFixed(1)}s)',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: cancelColor,
+                            ),
                           ),
                         ),
                       ],

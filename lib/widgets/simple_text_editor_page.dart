@@ -8,8 +8,12 @@ import 'package:flutter_monaco/flutter_monaco.dart';
 import '../services/backup_service.dart';
 import '../services/editor_cursor_store.dart';
 import '../services/local_file_service.dart';
+import '../services/tour_service.dart';
 import '_editor_themes.dart';
 import 'app_toast.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'code_editor_panel.dart'
     show
         showAutorizacionesWindow,
@@ -72,6 +76,58 @@ class _SimpleTextEditorPageState extends State<SimpleTextEditorPage> {
   bool _dirty = false;
   bool _saving = false;
   late String _currentText = widget.initialText;
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourMinimapKey = GlobalKey();
+  final GlobalKey _tourWordWrapKey = GlobalKey();
+  final GlobalKey _tourThemeKey = GlobalKey();
+  final GlobalKey _tourSnippetsKey = GlobalKey();
+  final GlobalKey _tourInfoDatoKey = GlobalKey();
+  final GlobalKey _tourInfoEventoKey = GlobalKey();
+  final GlobalKey _tourAutorizacionesKey = GlobalKey();
+  final GlobalKey _tourUsosKey = GlobalKey();
+  final GlobalKey _tourGotoDefKey = GlobalKey();
+  final GlobalKey _tourNewDocKey = GlobalKey();
+  final GlobalKey _tourOpenFileKey = GlobalKey();
+  final GlobalKey _tourFormatKey = GlobalKey();
+  final GlobalKey _tourSaveKey = GlobalKey();
+  final GlobalKey _tourSaveAsKey = GlobalKey();
+  final GlobalKey _tourRevealKey = GlobalKey();
+  final GlobalKey _tourEditorKey = GlobalKey();
+  final GlobalKey _tourStatusKey = GlobalKey();
+
+  void _startTour({bool isAuto = false}) {
+    if (!mounted) return;
+    TourService.instance.startTour(
+      scope: TourScope.simpleTextEditor,
+      keys: [
+        _tourWelcomeKey,
+        _tourMinimapKey,
+        _tourWordWrapKey,
+        _tourThemeKey,
+        _tourSnippetsKey,
+        _tourInfoDatoKey,
+        _tourInfoEventoKey,
+        _tourAutorizacionesKey,
+        _tourUsosKey,
+        _tourGotoDefKey,
+        _tourNewDocKey,
+        _tourOpenFileKey,
+        _tourFormatKey,
+        _tourSaveKey,
+        _tourSaveAsKey,
+        _tourRevealKey,
+        _tourEditorKey,
+        _tourStatusKey,
+      ],
+      context: context,
+      isAuto: isAuto,
+    );
+  }
+
+  void _onTourServiceChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
 
   MonacoLanguage get _language {
     final path = widget.filePath.toLowerCase();
@@ -88,6 +144,11 @@ class _SimpleTextEditorPageState extends State<SimpleTextEditorPage> {
     editorThemeStore.addListener(_onThemeChanged);
     editorCursorStore.addListener(_onCursorChanged);
     snippetsRevision.addListener(_onSnippetsUpdated);
+    TourService.instance.addListener(_onTourServiceChanged);
+    Future.delayed(const Duration(milliseconds: 500), () {
+      if (!mounted) return;
+      _startTour(isAuto: true);
+    });
   }
 
   @override
@@ -103,6 +164,7 @@ class _SimpleTextEditorPageState extends State<SimpleTextEditorPage> {
     editorThemeStore.removeListener(_onThemeChanged);
     editorCursorStore.removeListener(_onCursorChanged);
     snippetsRevision.removeListener(_onSnippetsUpdated);
+    TourService.instance.removeListener(_onTourServiceChanged);
     try {
       _newAction?.dispose();
       _saveAction?.dispose();
@@ -448,27 +510,51 @@ class _SimpleTextEditorPageState extends State<SimpleTextEditorPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
+    final tourActive = TourService.instance.isTourActive;
+    return Stack(
       children: [
-        _buildToolbar(),
-        Expanded(
-          child: MonacoEditor(
-            initialText: widget.initialText,
-            options: EditorOptions(
-              language: _language,
-              theme: editorThemeStore.monacoTheme,
-              cursorStyle: editorCursorStore.cursorStyle,
-              minimap: MonacoMinimapOptions(enabled: _minimap),
-              lineNumbers: MonacoLineNumbers.on,
-              wordWrap: _wordWrap ? MonacoWordWrap.on : MonacoWordWrap.off,
-              extra: const {'fixedOverflowWidgets': true},
+        Column(
+          children: [
+            _buildToolbar(),
+            Expanded(
+              child: GuidedShowcase(
+                showcaseKey: _tourEditorKey,
+                step: TourCatalog.simpleTextEditor,
+                targetPadding: EdgeInsets.zero,
+                child: IgnorePointer(
+                  ignoring: tourActive,
+                  child: MonacoEditor(
+                    initialText: widget.initialText,
+                    interactionEnabled: !tourActive,
+                    options: EditorOptions(
+                      language: _language,
+                      theme: editorThemeStore.monacoTheme,
+                      cursorStyle: editorCursorStore.cursorStyle,
+                      minimap: MonacoMinimapOptions(enabled: _minimap),
+                      lineNumbers: MonacoLineNumbers.on,
+                      wordWrap: _wordWrap
+                          ? MonacoWordWrap.on
+                          : MonacoWordWrap.off,
+                      extra: const {'fixedOverflowWidgets': true},
+                    ),
+                    contentDebounce: const Duration(milliseconds: 200),
+                    onReady: _onReady,
+                    onContentChanged: _onContentChanged,
+                  ),
+                ),
+              ),
             ),
-            contentDebounce: const Duration(milliseconds: 200),
-            onReady: _onReady,
-            onContentChanged: _onContentChanged,
-          ),
+            GuidedShowcase(
+              showcaseKey: _tourStatusKey,
+              step: TourCatalog.simpleTextHeader,
+              child: _buildStatusBar(),
+            ),
+          ],
         ),
-        _buildStatusBar(),
+        TourWelcomeAnchor(
+          showcaseKey: _tourWelcomeKey,
+          step: TourCatalog.welcomeSimpleText,
+        ),
       ],
     );
   }
@@ -614,84 +700,153 @@ class _SimpleTextEditorPageState extends State<SimpleTextEditorPage> {
       child: Row(
         spacing: 5,
         children: [
-          _toolbarToggle(
-            icon: Icons.map_outlined,
-            tooltip: 'Minimap',
-            active: _minimap,
-            onPressed: () => setState(() => _minimap = !_minimap),
+          GuidedShowcase(
+            showcaseKey: _tourMinimapKey,
+            step: TourCatalog.simpleTextBtnMinimap,
+            child: _toolbarToggle(
+              icon: Icons.map_outlined,
+              tooltip: 'Minimap',
+              active: _minimap,
+              onPressed: () => setState(() => _minimap = !_minimap),
+            ),
           ),
-          _toolbarToggle(
-            icon: Icons.wrap_text_rounded,
-            tooltip: 'Ajustar líneas',
-            active: _wordWrap,
-            onPressed: () => setState(() => _wordWrap = !_wordWrap),
+          GuidedShowcase(
+            showcaseKey: _tourWordWrapKey,
+            step: TourCatalog.simpleTextBtnWordWrap,
+            child: _toolbarToggle(
+              icon: Icons.wrap_text_rounded,
+              tooltip: 'Ajustar líneas',
+              active: _wordWrap,
+              onPressed: () => setState(() => _wordWrap = !_wordWrap),
+            ),
           ),
           SizedBox(
             height: 18,
             child: VerticalDivider(color: cs.outlineVariant, width: 12),
           ),
-          _buildThemeSelector(cs),
-          _buildThemeToggleBtn(cs),
-          _toolbarButton(
-            icon: Icons.code_rounded,
-            tooltip: 'Snippets de usuario',
-            onPressed: _openSnippetsManager,
+          GuidedShowcase(
+            showcaseKey: _tourThemeKey,
+            step: TourCatalog.editorBtnTheme,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 5,
+              children: [_buildThemeSelector(cs), _buildThemeToggleBtn(cs)],
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.data_object_rounded,
-            tooltip: 'Consultar dato — InfoDato (Alt+D)',
-            onPressed: () => unawaited(_openInfoDatoWindow()),
+          GuidedShowcase(
+            showcaseKey: _tourSnippetsKey,
+            step: TourCatalog.editorBtnSnippets,
+            child: _toolbarButton(
+              icon: Icons.code_rounded,
+              tooltip: 'Snippets de usuario',
+              onPressed: _openSnippetsManager,
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.bolt_rounded,
-            tooltip: 'Consultar evento — InfoEvento (Alt+E)',
-            onPressed: () => unawaited(_openInfoEventoWindow()),
+          GuidedShowcase(
+            showcaseKey: _tourInfoDatoKey,
+            step: TourCatalog.editorBtnInfoDato,
+            child: _toolbarButton(
+              icon: Icons.data_object_rounded,
+              tooltip: 'Consultar dato — InfoDato (Alt+D)',
+              onPressed: () => unawaited(_openInfoDatoWindow()),
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.verified_user_outlined,
-            tooltip: 'Consultar autorizaciones de proceso (Alt+A)',
-            onPressed: () => unawaited(_openAutorizacionesWindow()),
+          GuidedShowcase(
+            showcaseKey: _tourInfoEventoKey,
+            step: TourCatalog.editorBtnInfoEvento,
+            child: _toolbarButton(
+              icon: Icons.bolt_rounded,
+              tooltip: 'Consultar evento — InfoEvento (Alt+E)',
+              onPressed: () => unawaited(_openInfoEventoWindow()),
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.travel_explore_rounded,
-            tooltip: 'Usos del procedimiento — tabla y campo (Alt+U)',
-            onPressed: () => unawaited(_openUsosProcedimientoWindow()),
+          GuidedShowcase(
+            showcaseKey: _tourAutorizacionesKey,
+            step: TourCatalog.editorBtnAutorizaciones,
+            child: _toolbarButton(
+              icon: Icons.verified_user_outlined,
+              tooltip: 'Consultar autorizaciones de proceso (Alt+A)',
+              onPressed: () => unawaited(_openAutorizacionesWindow()),
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.call_made_rounded,
-            tooltip: 'Ir a definición — tabla, proc, pkg, función, type (F12)',
-            onPressed: () => unawaited(_goToDefinitionAtCursor()),
+          GuidedShowcase(
+            showcaseKey: _tourUsosKey,
+            step: TourCatalog.editorBtnUsages,
+            child: _toolbarButton(
+              icon: Icons.travel_explore_rounded,
+              tooltip: 'Usos del procedimiento — tabla y campo (Alt+U)',
+              onPressed: () => unawaited(_openUsosProcedimientoWindow()),
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.note_add_outlined,
-            tooltip: 'Nuevo documento (Ctrl+N)',
-            onPressed: () => unawaited(_newDocument()),
+          GuidedShowcase(
+            showcaseKey: _tourGotoDefKey,
+            step: TourCatalog.simpleTextBtnLanguage,
+            child: _toolbarButton(
+              icon: Icons.call_made_rounded,
+              tooltip:
+                  'Ir a definición — tabla, proc, pkg, función, type (F12)',
+              onPressed: () => unawaited(_goToDefinitionAtCursor()),
+            ),
           ),
-          _toolbarButton(
-            icon: Icons.folder_open_rounded,
-            tooltip: 'Abrir archivo (.sql / .txt / .yaml)',
-            onPressed: () => unawaited(_openLocalFile()),
+          GuidedShowcase(
+            showcaseKey: _tourNewDocKey,
+            step: TourCatalog.sqlBtnNewFile,
+            child: _toolbarButton(
+              icon: Icons.note_add_outlined,
+              tooltip: 'Nuevo documento (Ctrl+N)',
+              onPressed: () => unawaited(_newDocument()),
+            ),
+          ),
+          GuidedShowcase(
+            showcaseKey: _tourOpenFileKey,
+            step: TourCatalog.editorBtnOpenLocal,
+            child: _toolbarButton(
+              icon: Icons.folder_open_rounded,
+              tooltip: 'Abrir archivo (.sql / .txt / .yaml)',
+              onPressed: () => unawaited(_openLocalFile()),
+            ),
           ),
           const Spacer(),
-          _toolbarButton(
-            icon: Icons.format_align_left,
-            tooltip: 'Formatear documento (Shift+Alt+F)',
-            onPressed: () =>
-                unawaited(_ctrl?.executeAction(MonacoAction.formatDocument)),
+          GuidedShowcase(
+            showcaseKey: _tourFormatKey,
+            step: TourCatalog.editorBtnFormat,
+            child: _toolbarButton(
+              icon: Icons.format_align_left,
+              tooltip: 'Formatear documento (Shift+Alt+F)',
+              onPressed: () =>
+                  unawaited(_ctrl?.executeAction(MonacoAction.formatDocument)),
+            ),
           ),
-          _buildSaveButton(),
-          _toolbarButton(
-            icon: Icons.save_as_outlined,
-            tooltip: 'Guardar como… (Ctrl+Shift+S)',
-            onPressed: () => unawaited(_saveAs()),
+          GuidedShowcase(
+            showcaseKey: _tourSaveKey,
+            step: TourCatalog.simpleTextBtnSave,
+            child: _buildSaveButton(),
+          ),
+          GuidedShowcase(
+            showcaseKey: _tourSaveAsKey,
+            step: TourCatalog.simpleTextBtnSaveAs,
+            child: _toolbarButton(
+              icon: Icons.save_as_outlined,
+              tooltip: 'Guardar como… (Ctrl+Shift+S)',
+              onPressed: () => unawaited(_saveAs()),
+            ),
           ),
           if (_currentFilePath.isNotEmpty)
-            _toolbarButton(
-              icon: Icons.folder_shared_outlined,
-              tooltip: 'Abrir ubicación en el explorador\n$_currentFilePath',
-              onPressed: () =>
-                  unawaited(BackupService.revealInExplorer(_currentFilePath)),
+            GuidedShowcase(
+              showcaseKey: _tourRevealKey,
+              step: TourCatalog.simpleTextBtnReveal,
+              child: _toolbarButton(
+                icon: Icons.folder_shared_outlined,
+                tooltip: 'Abrir ubicación en el explorador\n$_currentFilePath',
+                onPressed: () =>
+                    unawaited(BackupService.revealInExplorer(_currentFilePath)),
+              ),
             ),
+          const SizedBox(width: 4),
+          TourHelpButton(
+            onPressed: () => _startTour(isAuto: false),
+            tooltip: 'Ver guía del editor de texto',
+          ),
         ],
       ),
     );

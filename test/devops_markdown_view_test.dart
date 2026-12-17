@@ -207,5 +207,42 @@ SELECT 1 FROM DUAL;
         findsNothing,
       );
     });
+
+    testWidgets('updates rendered output cleanly when data changes', (
+      tester,
+    ) async {
+      final dataNotifier = ValueNotifier<String>('**Primera versión**');
+      addTearDown(dataNotifier.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<String>(
+              valueListenable: dataNotifier,
+              builder: (_, value, _) => DevOpsMarkdownView(data: value),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('Primera versión', findRichText: true),
+        findsOneWidget,
+      );
+
+      dataNotifier.value = '<p>Segunda <b>versión</b> HTML</p>';
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('Primera versión', findRichText: true),
+        findsNothing,
+      );
+      expect(
+        find.textContaining('Segunda', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.textContaining('HTML', findRichText: true), findsOneWidget);
+    });
   });
 }

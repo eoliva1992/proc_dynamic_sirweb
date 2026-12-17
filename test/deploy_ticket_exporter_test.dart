@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:proc_dynamic_sirweb/models/deploy_script_config.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
@@ -19,8 +20,22 @@ import 'package:proc_dynamic_sirweb/services/sql_executor_service.dart';
 class _FakeSchemaService implements SchemaService {
   final Map<String, ({String spec, String? body})> sources;
   final Map<String, List<({String name, String value})>> infos;
+  final Map<String, List<String>> primaryKeys;
 
-  _FakeSchemaService({this.sources = const {}, this.infos = const {}});
+  _FakeSchemaService({
+    this.sources = const {},
+    this.infos = const {},
+    this.primaryKeys = const {},
+  });
+
+  @override
+  Future<List<String>> getPrimaryKeyColumns(
+    String tableName, {
+    String? ambiente,
+    bool forceRefresh = false,
+  }) async {
+    return primaryKeys[tableName.toUpperCase()] ?? const [];
+  }
 
   @override
   Future<({String spec, String? body})> getObjectSource(
@@ -54,7 +69,19 @@ class _FakeSqlExecutorService implements SqlExecutorService {
   @override
   void Function(SqlHttpTraceEntry)? onHttpTrace;
 
-  _FakeSqlExecutorService();
+  final Map<String, SqlQueryResult>? resultsByAmbiente;
+  final Map<String, int>? failOnceWithOra12570Ambientes;
+  final List<String> queriedAmbientes = [];
+  final Map<String, int> _failuresRemaining = {};
+
+  _FakeSqlExecutorService({
+    this.resultsByAmbiente,
+    this.failOnceWithOra12570Ambientes,
+  }) {
+    if (failOnceWithOra12570Ambientes != null) {
+      _failuresRemaining.addAll(failOnceWithOra12570Ambientes!);
+    }
+  }
 
   @override
   Future<SqlQueryResult> executeSelect(
@@ -69,6 +96,20 @@ class _FakeSqlExecutorService implements SqlExecutorService {
     bool Function()? cancelado,
     void Function(SqlHttpTraceEntry)? onTrace,
   }) async {
+    queriedAmbientes.add(ambiente);
+    final rem = _failuresRemaining[ambiente] ?? 0;
+    if (rem > 0) {
+      _failuresRemaining[ambiente] = rem - 1;
+      throw Exception(
+        'Error de Oracle al ejecutar la sentencia: ORA-12570: Sesión de Red: error de lectura de paquete inesperado',
+      );
+    }
+    if (resultsByAmbiente != null) {
+      final matched =
+          resultsByAmbiente![ambiente] ??
+          resultsByAmbiente![ambiente.toUpperCase()];
+      if (matched != null) return matched;
+    }
     return const SqlQueryResult(
       columns: [
         SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
@@ -761,19 +802,827 @@ void main() {
     });
 
     test(
-      'formatSqlStringOrClob fragmenta cadenas mayores a 3000 caracteres en bloques TO_CLOB',
+      'MERGE con columns restringe UPDATE SET pero incluye TODAS las columnas en USING e INSERT',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'DESA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'IN_ACTIVO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'NU_ORDEN', dataType: 'NUMBER'),
+              ],
+              rows: [
+                [10, 'SEGURO ACTUALIZADO', 'S', 5],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 3,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'PRODUCTO': ['CD_PRODUCTO'],
+            },
+          ),
+        );
+
+        final dml = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'PRODUCTO',
+              columns: 'de_producto',
+              pkAdd: true,
+              filters: {'CD_PRODUCTO': '= 10'},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+
+        expect(
+          dml,
+          contains(
+            "USING (SELECT 10 AS CD_PRODUCTO, 'SEGURO ACTUALIZADO' AS DE_PRODUCTO, 'S' AS IN_ACTIVO, 5 AS NU_ORDEN FROM DUAL) S",
+          ),
+        );
+        expect(dml, contains('ON (T.CD_PRODUCTO = S.CD_PRODUCTO)'));
+        expect(dml, contains('UPDATE SET T.DE_PRODUCTO = S.DE_PRODUCTO'));
+        expect(dml, isNot(contains('T.IN_ACTIVO = S.IN_ACTIVO')));
+        expect(dml, isNot(contains('T.NU_ORDEN = S.NU_ORDEN')));
+        expect(
+          dml,
+          contains('INSERT (CD_PRODUCTO, DE_PRODUCTO, IN_ACTIVO, NU_ORDEN)'),
+        );
+        expect(
+          dml,
+          contains(
+            'VALUES (S.CD_PRODUCTO, S.DE_PRODUCTO, S.IN_ACTIVO, S.NU_ORDEN);',
+          ),
+        );
+      },
+    );
+
+    test(
+      'MERGE y UPDATE con columns_by_scope aplican columnas distintas por cada valor de IN y fallback a filters/columns',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'DESA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'IN_ACTIVO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'NU_ORDEN', dataType: 'NUMBER'),
+              ],
+              rows: [
+                [1, 'PROD UNO', 'S', 10],
+                [2, 'PROD DOS', 'N', 20],
+                [3, 'PROD TRES', 'S', 30],
+              ],
+              returnedRows: 3,
+              truncated: false,
+              durationMs: 3,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'PRODUCTO': ['CD_PRODUCTO'],
+            },
+          ),
+        );
+
+        final mergeDml = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'PRODUCTO',
+              columns: 'de_producto',
+              columnsByScope: {
+                'in:cd_producto=1': 'de_producto, in_activo',
+                'in:cd_producto=2': 'nu_orden',
+                'filters': 'in_activo',
+              },
+              pkAdd: true,
+              ins: {'CD_PRODUCTO': '1, 2, 3'},
+              filters: {'CD_ESTADO': "= 'A'"},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+
+        // Fila 1 (CD_PRODUCTO = 1): actualiza DE_PRODUCTO e IN_ACTIVO
+        expect(
+          mergeDml,
+          contains(
+            'UPDATE SET T.DE_PRODUCTO = S.DE_PRODUCTO, T.IN_ACTIVO = S.IN_ACTIVO',
+          ),
+        );
+        // Fila 2 (CD_PRODUCTO = 2): actualiza solo NU_ORDEN
+        expect(mergeDml, contains('UPDATE SET T.NU_ORDEN = S.NU_ORDEN'));
+        // Fila 3 (CD_PRODUCTO = 3 sin entrada propia): cae a scope `filters` (IN_ACTIVO)
+        expect(mergeDml, contains('UPDATE SET T.IN_ACTIVO = S.IN_ACTIVO'));
+
+        final updateDml = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.update,
+              name: 'PRODUCTO',
+              columns: 'de_producto',
+              columnsByScope: {
+                'in:cd_producto=1': 'de_producto',
+                'in:cd_producto=2': 'nu_orden',
+              },
+              pkAdd: true,
+              ins: {'CD_PRODUCTO': '1, 2, 3'},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+
+        expect(
+          updateDml,
+          contains("UPDATE PRODUCTO SET DE_PRODUCTO = 'PROD UNO'"),
+        );
+        expect(updateDml, contains('UPDATE PRODUCTO SET NU_ORDEN = 20'));
+        // Fila 3 sin scope propio ni filters -> cae a `columns` global (DE_PRODUCTO)
+        expect(
+          updateDml,
+          contains("UPDATE PRODUCTO SET DE_PRODUCTO = 'PROD TRES'"),
+        );
+      },
+    );
+
+    test(
+      'detectarColumnasActualizadas detecta solo columnas modificadas comparando origen vs destino directamente',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'Desa': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'CD_DATO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'IN_ACTIVO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'NU_ORDEN', dataType: 'NUMBER'),
+              ],
+              rows: [
+                [10, 1, 'SEGURO NUEVO', 'S', 5],
+                [10, 2, 'OTRO', 'N', 99],
+              ],
+              returnedRows: 2,
+              truncated: false,
+              durationMs: 4,
+            ),
+            'Prod': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'CD_DATO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'IN_ACTIVO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'NU_ORDEN', dataType: 'NUMBER'),
+              ],
+              rows: [
+                [10, 1, 'SEGURO ANTIGUO', 'S', 5],
+                [10, 2, 'OTRO', 'N', 10],
+              ],
+              returnedRows: 2,
+              truncated: false,
+              durationMs: 4,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'PRODUCTOBIENDATO': ['CD_PRODUCTO', 'CD_DATO'],
+            },
+          ),
+        );
+
+        final res = await exporter.detectarColumnasActualizadas(
+          table: const ReverseSqlTableConfig(
+            dml: ReverseSqlDml.merge,
+            name: 'PRODUCTOBIENDATO',
+            filters: {'CD_PRODUCTO': '= 10'},
+          ),
+          sourceAmbiente: 'Desa',
+          referenceAmbiente: 'Prod',
+        );
+
+        expect(fakeSql.queriedAmbientes, containsAll(['Desa', 'Prod']));
+        expect(res.referenceAmbiente, equals('Prod'));
+        expect(res.referenceLabel, equals('Prod'));
+        expect(res.matchedRows, equals(2));
+        expect(res.sourceOnlyRows, equals(0));
+        expect(res.updatedColumns, equals(['DE_PRODUCTO', 'NU_ORDEN']));
+      },
+    );
+
+    test(
+      'detectarColumnasActualizadas reporta filas nuevas cuando no existen en destino',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'Desa': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+              ],
+              rows: [
+                [99, 'NUEVO PRODUCTO'],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 2,
+            ),
+            'QA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+              ],
+              rows: [],
+              returnedRows: 0,
+              truncated: false,
+              durationMs: 2,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'PRODUCTO': ['CD_PRODUCTO'],
+            },
+          ),
+        );
+
+        final res = await exporter.detectarColumnasActualizadas(
+          table: const ReverseSqlTableConfig(
+            dml: ReverseSqlDml.update,
+            name: 'PRODUCTO',
+            filters: {'CD_PRODUCTO': '= 99'},
+          ),
+          sourceAmbiente: 'Desa',
+          referenceAmbiente: 'QA',
+        );
+
+        expect(fakeSql.queriedAmbientes, containsAll(['Desa', 'QA']));
+        expect(res.updatedColumns, isEmpty);
+        expect(res.sourceOnlyRows, equals(1));
+        expect(res.infoMessage, isNotNull);
+      },
+    );
+
+    test(
+      'detectarColumnasActualizadas reintenta automáticamente ante ORA-12570 transitorio',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          failOnceWithOra12570Ambientes: {'Prod': 1},
+          resultsByAmbiente: {
+            'Desa': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+              ],
+              rows: [
+                [10, 'NUEVO'],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 2,
+            ),
+            'Prod': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_PRODUCTO', dataType: 'VARCHAR2'),
+              ],
+              rows: [
+                [10, 'VIEJO'],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 2,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'PRODUCTO': ['CD_PRODUCTO'],
+            },
+          ),
+        );
+
+        final res = await exporter.detectarColumnasActualizadas(
+          table: const ReverseSqlTableConfig(
+            dml: ReverseSqlDml.merge,
+            name: 'PRODUCTO',
+            filters: {'CD_PRODUCTO': '= 10'},
+          ),
+          sourceAmbiente: 'Desa',
+          referenceAmbiente: 'Prod',
+        );
+
+        expect(fakeSql.queriedAmbientes, equals(['Desa', 'Prod', 'Prod']));
+        expect(res.updatedColumns, equals(['DE_PRODUCTO']));
+      },
+    );
+
+    test(
+      'formatSqlStringOrClob fragmenta cadenas largas en bloques TO_CLOB multilínea seguros para SQL*Plus',
       () {
-        final hugeText = 'X' * 6500;
+        final hugeText = 'X' * 3500;
         final formatted = DeployTicketExporterService.formatSqlStringOrClob(
           hugeText,
           isClob: true,
         );
         expect(
           formatted,
-          contains(
-            "TO_CLOB('${'X' * 3000}') || TO_CLOB('${'X' * 3000}') || TO_CLOB('${'X' * 500}')",
+          equals(
+            "TO_CLOB('${'X' * 1500}')\n"
+            "    || TO_CLOB('${'X' * 1500}')\n"
+            "    || TO_CLOB('${'X' * 500}')",
           ),
         );
+        for (final line in formatted.split('\n')) {
+          expect(line.length, lessThanOrEqualTo(2000));
+        }
+      },
+    );
+
+    test(
+      'formatSqlStringOrClob respeta límite seguro incluso con muchas comillas simples escapadas',
+      () {
+        final quotedText = "'" * 2000;
+        final formatted = DeployTicketExporterService.formatSqlStringOrClob(
+          quotedText,
+          isClob: false,
+        );
+        expect(formatted, contains('\n    || TO_CLOB('));
+        for (final line in formatted.split('\n')) {
+          expect(line.length, lessThanOrEqualTo(2000));
+        }
+      },
+    );
+
+    test(
+      'generarDmlDesdeTablas divide líneas en tablas anchas (~200 columnas) para evitar SP2-0027 y SP2-0341',
+      () async {
+        final cols = <SqlColumn>[
+          const SqlColumn(name: 'CD_ORDEN', dataType: 'NUMBER'),
+          for (var i = 1; i <= 200; i++)
+            SqlColumn(
+              name: 'COMPONENTE_PL_DEPENDENCIA_$i',
+              dataType: 'VARCHAR2',
+            ),
+        ];
+        final row = <dynamic>[
+          702810,
+          for (var i = 1; i <= 200; i++) i <= 4 ? 'VALOR_PARAMETRO_$i' : null,
+        ];
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'DESA': SqlQueryResult(
+              columns: cols,
+              rows: [row],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 4,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'ORDENCONFIGURACION': ['CD_ORDEN'],
+            },
+          ),
+        );
+
+        for (final dmlType in const [
+          ReverseSqlDml.merge,
+          ReverseSqlDml.insert,
+          ReverseSqlDml.update,
+        ]) {
+          final rawScript = await exporter.generarDmlDesdeTablas(
+            tables: [
+              ReverseSqlTableConfig(
+                dml: dmlType,
+                name: 'ORDENCONFIGURACION',
+                pkAdd: true,
+                filters: const {'CD_ORDEN': '= 702810'},
+              ),
+            ],
+            ambiente: 'DESA',
+          );
+
+          final finalScript = DeployScriptConfig.defaults().applyForCategory(
+            'RSQL',
+            rawScript,
+          );
+
+          for (final line in finalScript.split('\n')) {
+            final preview = line.length > 80
+                ? '${line.substring(0, 80)}...'
+                : line;
+            expect(
+              line.length,
+              lessThanOrEqualTo(2000),
+              reason:
+                  'Línea demasiado larga (${line.length} chars) en ${dmlType.name}: $preview',
+            );
+          }
+          expect(finalScript, contains('COMPONENTE_PL_DEPENDENCIA_1'));
+          expect(finalScript, contains('COMPONENTE_PL_DEPENDENCIA_200'));
+          expect(finalScript, contains('\n/\n'));
+        }
+      },
+    );
+
+    test(
+      'generarDmlDesdeTablas usa solo pk_columns en ON/WHERE cuando pk_add es false para MERGE, UPDATE y DELETE',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'DESA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'CD_RAMO', dataType: 'NUMBER'),
+                SqlColumn(name: 'CD_PRODUCTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'CD_FILTRO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'DE_VALOR', dataType: 'VARCHAR2'),
+              ],
+              rows: [
+                [10, 200, 'FILTRO_A', 'NUEVO_TEXTO'],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 2,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(
+            primaryKeys: {
+              'TABLA_PK': ['CD_RAMO', 'CD_PRODUCTO'],
+            },
+          ),
+        );
+
+        // MERGE con pk_add: false y pk_columns: CD_RAMO, DE_VALOR (una PK + una columna libre)
+        final mergeSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'TABLA_PK',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO, DE_VALOR',
+              filters: {'CD_FILTRO': "= 'FILTRO_A'"},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(
+          mergeSql,
+          contains('ON (T.CD_RAMO = S.CD_RAMO AND T.DE_VALOR = S.DE_VALOR)'),
+        );
+        expect(
+          mergeSql,
+          contains(
+            'UPDATE SET T.CD_PRODUCTO = S.CD_PRODUCTO, T.CD_FILTRO = S.CD_FILTRO',
+          ),
+        );
+        expect(mergeSql, isNot(contains('UPDATE SET T.CD_RAMO')));
+        expect(mergeSql, isNot(contains('UPDATE SET T.DE_VALOR')));
+
+        // UPDATE con pk_add: false y pk_columns: CD_RAMO
+        final updateSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.update,
+              name: 'TABLA_PK',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO',
+              filters: {'CD_FILTRO': "= 'FILTRO_A'"},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(updateSql, contains('WHERE CD_RAMO = 10;'));
+        expect(
+          updateSql,
+          contains(
+            "UPDATE TABLA_PK SET CD_PRODUCTO = 200, CD_FILTRO = 'FILTRO_A', DE_VALOR = 'NUEVO_TEXTO' WHERE CD_RAMO = 10;",
+          ),
+        );
+
+        // DELETE con pk_add: false y pk_columns: CD_RAMO, CD_PRODUCTO
+        final deleteSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.delete,
+              name: 'TABLA_PK',
+              pkAdd: false,
+              pkColumns: 'CD_RAMO, CD_PRODUCTO',
+              filters: {'CD_FILTRO': "= 'FILTRO_A'"},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(
+          deleteSql,
+          contains(
+            'DELETE FROM TABLA_PK WHERE CD_RAMO = 10 AND CD_PRODUCTO = 200;',
+          ),
+        );
+        expect(deleteSql, isNot(contains("CD_FILTRO = 'FILTRO_A'")));
+      },
+    );
+
+    test(
+      'EVENTOVALOR INSERT omite por defecto las 4 columnas excluidas cuando columns esta vacio y respeta columns/set_columns configurados en UI',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'DESA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'VERSION', dataType: 'NUMBER'),
+                SqlColumn(name: 'CD_EVENTO', dataType: 'NUMBER'),
+                SqlColumn(name: 'DE_INDICE_EVENTO', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'FE_EFECTIVA_EVENTO', dataType: 'DATE'),
+                SqlColumn(name: 'FE_TERMINO_EVENTO', dataType: 'DATE'),
+                SqlColumn(name: 'VA_DATO1', dataType: 'VARCHAR2'),
+                SqlColumn(name: 'VA_COMPONENTE', dataType: 'NUMBER'),
+                SqlColumn(name: 'FE_INICIO_REGISTRO', dataType: 'DATE'),
+                SqlColumn(name: 'FE_TERMINO_REGISTRO', dataType: 'DATE'),
+                SqlColumn(name: 'CD_USUARIO', dataType: 'VARCHAR2'),
+              ],
+              rows: [
+                [
+                  0,
+                  550,
+                  'IDX_AUTO_1',
+                  '2026-12-01',
+                  null,
+                  'A',
+                  1500,
+                  '2026-12-01',
+                  null,
+                  'ADMIN',
+                ],
+                [
+                  0,
+                  550,
+                  'IDX_AUTO_2',
+                  '2026-12-10',
+                  null,
+                  'B',
+                  2500,
+                  '2026-12-10',
+                  null,
+                  'ADMIN',
+                ],
+              ],
+              returnedRows: 2,
+              truncated: false,
+              durationMs: 2,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(),
+        );
+
+        // 1. columns vacío y sin override fijo -> omite las 4 columnas excluidas
+        //    y emite subquery dinámico por cada fila usando CD_EVENTO + DE_INDICE_EVENTO
+        final defaultSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'SIR.EVENTOVALOR',
+              filters: {'CD_EVENTO': '= 550'},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        final insertLines = defaultSql
+            .split('\n')
+            .where((line) => line.startsWith('INSERT INTO SIR.EVENTOVALOR'))
+            .toList();
+        expect(insertLines, hasLength(2));
+        for (final fullLine in insertLines) {
+          final colListSection = fullLine.split(' VALUES (').first;
+          expect(
+            colListSection,
+            'INSERT INTO SIR.EVENTOVALOR (VERSION, CD_EVENTO, FE_EFECTIVA_EVENTO, VA_DATO1, VA_COMPONENTE, CD_USUARIO)',
+          );
+          expect(colListSection, isNot(contains('FE_INICIO_REGISTRO')));
+          expect(colListSection, isNot(contains('FE_TERMINO_EVENTO')));
+          expect(colListSection, isNot(contains('FE_TERMINO_REGISTRO')));
+          expect(colListSection, isNot(contains('DE_INDICE_EVENTO')));
+        }
+        // Cada fila tiene su propio subquery emparejado por su DE_INDICE_EVENTO y fecha origen
+        expect(
+          defaultSql,
+          contains(
+            "NVL((SELECT GREATEST(TO_DATE('2026-12-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_AUTO_1'), "
+            "TO_DATE('2026-12-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS'))",
+          ),
+        );
+        expect(
+          defaultSql,
+          contains(
+            "NVL((SELECT GREATEST(TO_DATE('2026-12-10 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_AUTO_2'), "
+            "TO_DATE('2026-12-10 00:00:00', 'YYYY-MM-DD HH24:MI:SS'))",
+          ),
+        );
+
+        // 2. Subquery con fecha base personalizada SUBQUERY_VIGENCIA(TRUNC(SYSDATE))
+        final customBaseSubquerySql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'SIR.EVENTOVALOR',
+              columns: 'VERSION, CD_EVENTO, FE_EFECTIVA_EVENTO, VA_COMPONENTE',
+              filters: {'CD_EVENTO': '= 550'},
+              setColumns: {
+                'FE_EFECTIVA_EVENTO': 'SUBQUERY_VIGENCIA(TRUNC(SYSDATE))',
+              },
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(
+          customBaseSubquerySql,
+          contains(
+            "NVL((SELECT GREATEST(TRUNC(SYSDATE), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_AUTO_1'), TRUNC(SYSDATE))",
+          ),
+        );
+        expect(
+          customBaseSubquerySql,
+          contains(
+            "NVL((SELECT GREATEST(TRUNC(SYSDATE), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_AUTO_2'), TRUNC(SYSDATE))",
+          ),
+        );
+
+        // 3. columns configurado explícitamente desde UI + fecha fija en set_columns (sin subquery)
+        final customUiSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.insert,
+              name: 'EVENTOVALOR',
+              columns: 'VERSION, CD_EVENTO, FE_EFECTIVA_EVENTO, VA_COMPONENTE',
+              filters: {'CD_EVENTO': '= 550'},
+              setColumns: {
+                'FE_EFECTIVA_EVENTO': "TO_DATE('2026-12-18', 'YYYY-MM-DD')",
+              },
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(
+          customUiSql,
+          contains(
+            'INSERT INTO EVENTOVALOR (VERSION, CD_EVENTO, FE_EFECTIVA_EVENTO, VA_COMPONENTE)',
+          ),
+        );
+        expect(customUiSql, contains("TO_DATE('2026-12-18', 'YYYY-MM-DD')"));
+        expect(customUiSql, isNot(contains('MAX(FE_EFECTIVA_EVENTO)')));
+        expect(customUiSql, isNot(contains('VA_DATO1')));
+
+        // 4. MERGE especializado para EVENTOVALOR: mismo día hace UPDATE, distinto día / nuevo hace INSERT sin las 4 excluidas
+        final mergeSql = await exporter.generarDmlDesdeTablas(
+          tables: const [
+            ReverseSqlTableConfig(
+              dml: ReverseSqlDml.merge,
+              name: 'SIR.EVENTOVALOR',
+              filters: {'CD_EVENTO': '= 550'},
+            ),
+          ],
+          ambiente: 'DESA',
+        );
+        expect(mergeSql, contains('MERGE INTO SIR.EVENTOVALOR T'));
+        expect(
+          mergeSql,
+          contains(
+            'ON (T.CD_EVENTO = S.CD_EVENTO AND T.DE_INDICE_EVENTO = S.DE_INDICE_EVENTO AND TRUNC(T.FE_EFECTIVA_EVENTO) = TRUNC(S.FE_EFECTIVA_EVENTO))',
+          ),
+        );
+        expect(
+          mergeSql,
+          contains(
+            "CASE WHEN TRUNC(MAX(FE_EFECTIVA_EVENTO)) = TRUNC(TO_DATE('2026-12-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS')) "
+            "THEN MAX(FE_EFECTIVA_EVENTO) "
+            "ELSE GREATEST(TO_DATE('2026-12-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), MAX(FE_EFECTIVA_EVENTO) + 1) "
+            "END FROM SIR.EVENTOVALOR WHERE CD_EVENTO = 550 AND DE_INDICE_EVENTO = 'IDX_AUTO_1'",
+          ),
+        );
+        // UPDATE SET no debe tocar columnas del ON ni las 4 excluidas
+        final updateSetLines = mergeSql
+            .split('\n')
+            .where((line) => line.trimLeft().startsWith('UPDATE SET '))
+            .toList();
+        expect(updateSetLines, hasLength(2));
+        for (final setLine in updateSetLines) {
+          expect(setLine, contains('T.VA_COMPONENTE = S.VA_COMPONENTE'));
+          expect(setLine, isNot(contains('T.CD_EVENTO =')));
+          expect(setLine, isNot(contains('T.DE_INDICE_EVENTO =')));
+          expect(setLine, isNot(contains('T.FE_EFECTIVA_EVENTO =')));
+          expect(setLine, isNot(contains('T.FE_INICIO_REGISTRO =')));
+        }
+        // WHEN NOT MATCHED THEN INSERT omite las 4 columnas excluidas
+        final mergeInsertLines = mergeSql
+            .split('\n')
+            .where((line) => line.trimLeft().startsWith('INSERT ('))
+            .toList();
+        expect(mergeInsertLines, hasLength(2));
+        for (final insLine in mergeInsertLines) {
+          expect(
+            insLine.trim(),
+            'INSERT (VERSION, CD_EVENTO, FE_EFECTIVA_EVENTO, VA_DATO1, VA_COMPONENTE, CD_USUARIO)',
+          );
+          expect(insLine, isNot(contains('DE_INDICE_EVENTO')));
+          expect(insLine, isNot(contains('FE_INICIO_REGISTRO')));
+        }
+      },
+    );
+
+    test(
+      'consultarFeEfectivaVigenteEventoValor devuelve la fecha maxima vigente y maneja casos sin registros',
+      () async {
+        final fakeSql = _FakeSqlExecutorService(
+          resultsByAmbiente: {
+            'Prod': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'MAX_FE_EFECTIVA', dataType: 'DATE'),
+                SqlColumn(name: 'TOTAL_ROWS', dataType: 'NUMBER'),
+              ],
+              rows: [
+                ['2026-12-15', 3],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 4,
+            ),
+            'QA': const SqlQueryResult(
+              columns: [
+                SqlColumn(name: 'MAX_FE_EFECTIVA', dataType: 'DATE'),
+                SqlColumn(name: 'TOTAL_ROWS', dataType: 'NUMBER'),
+              ],
+              rows: [
+                [null, 0],
+              ],
+              returnedRows: 1,
+              truncated: false,
+              durationMs: 2,
+            ),
+          },
+        );
+        final exporter = DeployTicketExporterService(
+          sqlExecutorService: fakeSql,
+          schemaService: _FakeSchemaService(),
+        );
+
+        final found = await exporter.consultarFeEfectivaVigenteEventoValor(
+          table: const ReverseSqlTableConfig(
+            dml: ReverseSqlDml.insert,
+            name: 'EVENTOVALOR',
+            filters: {'CD_EVENTO': '= 550'},
+          ),
+          referenceAmbiente: 'Prod',
+        );
+        expect(found.hasError, isFalse);
+        expect(found.hasExistingRecord, isTrue);
+        expect(found.maxFeEfectiva, DateTime(2026, 12, 15));
+        expect(found.matchingRows, 3);
+
+        final empty = await exporter.consultarFeEfectivaVigenteEventoValor(
+          table: const ReverseSqlTableConfig(
+            dml: ReverseSqlDml.insert,
+            name: 'EVENTOVALOR',
+            filters: {'CD_EVENTO': '= 999'},
+          ),
+          referenceAmbiente: 'QA',
+        );
+        expect(empty.hasError, isFalse);
+        expect(empty.hasExistingRecord, isFalse);
+        expect(empty.matchingRows, 0);
       },
     );
 
@@ -1791,6 +2640,109 @@ dbconfig:
     );
 
     test(
+      'generarPublishHotfix persiste LastPublishSnapshot y regenerarPublishDesdeUltimo regenera .xlsx y pase_script_*.sql acumulando en publish/',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_regen_publish_test_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final publishDir = Directory(
+          '${tempDir.path}${Platform.pathSeparator}publish',
+        );
+
+        const ticket = DeployTicket(
+          id: 't-pub-regen-1',
+          version: 2,
+          autoriza: 'ARTORRES',
+          tipoSolicitud: 'Hotfix',
+          numeroSolicitud: 'CHN-3001',
+          usuarioCrea: 'EOLIVA',
+          hrEjecucion: '18:00',
+        );
+
+        final exporter = DeployTicketExporterService(
+          configService: DeployScriptConfigService.forTesting(
+            initialConfig: DeployScriptConfig.empty(),
+          ),
+        );
+
+        // Sin publicación previa retorna null
+        expect(
+          await exporter.regenerarPublishDesdeUltimo(ticket: ticket),
+          isNull,
+        );
+
+        // Primera publicación (simula Push Hotfix con 2 scripts seleccionados)
+        final firstRun = await exporter.generarPublishHotfix(
+          ticket: ticket,
+          exportedScripts: const [
+            ExportedDeployFile(
+              nombreArchivo: '01-eoliva-selected_one.sql',
+              rutaCompleta: 'C:/fake/01-eoliva-selected_one.sql',
+              categoria: 'SQL',
+              byteSize: 10,
+            ),
+            ExportedDeployFile(
+              nombreArchivo: '02-eoliva-selected_two.sql',
+              rutaCompleta: 'C:/fake/02-eoliva-selected_two.sql',
+              categoria: 'RN',
+              byteSize: 15,
+            ),
+          ],
+          publishDirectoryPath: publishDir.path,
+        );
+
+        final snapshot =
+            await DeployTicketExporterService.getLastPublishSnapshot(ticket.id);
+        expect(snapshot, isNotNull);
+        expect(snapshot!.publishDirectoryPath, equals(publishDir.path));
+        expect(
+          snapshot.scriptFileNames,
+          equals(['01-eoliva-selected_one.sql', '02-eoliva-selected_two.sql']),
+        );
+
+        // Esperar 1.1s para garantizar timestamp distinto y comprobar acumulación
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+
+        final regenerated = await exporter.regenerarPublishDesdeUltimo(
+          ticket: ticket,
+        );
+        expect(regenerated, isNotNull);
+        expect(regenerated, hasLength(2));
+
+        final firstExcel = firstRun.firstWhere((f) => f.categoria == 'EXCEL');
+        final regenExcel = regenerated!.firstWhere(
+          (f) => f.categoria == 'EXCEL',
+        );
+        expect(await File(firstExcel.rutaCompleta).exists(), isTrue);
+        expect(await File(regenExcel.rutaCompleta).exists(), isTrue);
+        expect(
+          regenExcel.nombreArchivo,
+          isNot(equals(firstExcel.nombreArchivo)),
+        );
+
+        final archive = ZipDecoder().decodeBytes(
+          await File(regenExcel.rutaCompleta).readAsBytes(),
+        );
+        final sharedStringsXml = utf8.decode(
+          archive.firstWhere((f) => f.name == 'xl/sharedStrings.xml').content
+              as List<int>,
+        );
+        expect(sharedStringsXml, contains('01-eoliva-selected_one.sql'));
+        expect(sharedStringsXml, contains('02-eoliva-selected_two.sql'));
+
+        final regenAudit = regenerated.firstWhere(
+          (f) => f.categoria == 'SCRIPT_AUDITORIA',
+        );
+        final auditContent = await File(regenAudit.rutaCompleta).readAsString();
+        expect(auditContent, contains('01-eoliva-selected_one.sql'));
+        expect(auditContent, contains('02-eoliva-selected_two.sql'));
+      },
+    );
+
+    test(
       'exportarTicket respeta ordenEjecucion, columna NU_ORDEN y reordenamiento/visibilidad de columnas en Excel y Auditoría',
       () async {
         final tempDir = await Directory.systemTemp.createTemp(
@@ -2011,6 +2963,140 @@ dbconfig:
             ],
           ),
           throwsArgumentError,
+        );
+      },
+    );
+
+    test(
+      'exportarTicket permite omitir Excel (includeExcel: false) manteniendo scripts y auditoría',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_sel_no_excel_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final ticket = DeployTicket(
+          id: 'sel-no-excel',
+          numeroSolicitud: '9001',
+          usuarioCrea: 'eoliva',
+          autoriza: 'jefe',
+          sql: [
+            DeployTicketScript(
+              nombre: 'script_uno',
+              contenido: 'SELECT 1 FROM DUAL;',
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService();
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+          includeExcel: false,
+          includeAuditScript: true,
+        );
+
+        expect(files.any((f) => f.categoria == 'EXCEL'), isFalse);
+        expect(files.any((f) => f.categoria == 'SCRIPT_AUDITORIA'), isTrue);
+        expect(files.where((f) => f.categoria == 'SQL'), hasLength(1));
+      },
+    );
+
+    test(
+      'exportarTicket permite omitir Auditoría (includeAuditScript: false) manteniendo scripts y Excel',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_sel_no_audit_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final ticket = DeployTicket(
+          id: 'sel-no-audit',
+          numeroSolicitud: '9002',
+          usuarioCrea: 'eoliva',
+          autoriza: 'jefe',
+          sql: [
+            DeployTicketScript(
+              nombre: 'script_dos',
+              contenido: 'SELECT 2 FROM DUAL;',
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService();
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+          includeExcel: true,
+          includeAuditScript: false,
+        );
+
+        expect(files.any((f) => f.categoria == 'EXCEL'), isTrue);
+        expect(files.any((f) => f.categoria == 'SCRIPT_AUDITORIA'), isFalse);
+        expect(files.where((f) => f.categoria == 'SQL'), hasLength(1));
+      },
+    );
+
+    test(
+      'exportarTicket permite exportar solo los scripts seleccionados sin Excel ni Auditoría',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_sel_only_script_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final ticket = DeployTicket(
+          id: 'sel-only-script',
+          numeroSolicitud: '9003',
+          usuarioCrea: 'eoliva',
+          autoriza: 'jefe',
+          sql: [
+            DeployTicketScript(
+              nombre: 'unico_script',
+              contenido: 'SELECT 3 FROM DUAL;',
+            ),
+          ],
+        );
+
+        final exporter = DeployTicketExporterService();
+        final files = await exporter.exportarTicket(
+          ticket: ticket,
+          targetDirectoryPath: tempDir.path,
+          includeExcel: false,
+          includeAuditScript: false,
+        );
+
+        expect(files, hasLength(1));
+        expect(files.first.categoria, 'SQL');
+        expect(files.first.nombreArchivo, startsWith('01-'));
+        expect(File(files.first.rutaCompleta).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'exportarTicket lanza error cuando no hay scripts ni Excel ni Auditoría seleccionados',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'deploy_export_sel_empty_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final ticket = DeployTicket(
+          id: 'sel-empty',
+          numeroSolicitud: '9004',
+          usuarioCrea: 'eoliva',
+          autoriza: 'jefe',
+        );
+
+        final exporter = DeployTicketExporterService();
+        await expectLater(
+          () => exporter.exportarTicket(
+            ticket: ticket,
+            targetDirectoryPath: tempDir.path,
+            includeExcel: false,
+            includeAuditScript: false,
+          ),
+          throwsA(isA<Exception>()),
         );
       },
     );

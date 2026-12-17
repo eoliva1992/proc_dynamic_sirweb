@@ -7,6 +7,8 @@ import '../models/deploy_ticket.dart';
 import '../models/reverse_sql_config.dart';
 import '../models/sql_execution.dart';
 import '../utils/ambiente_diff_resolver.dart';
+import '../utils/sql_plus_line_wrapper.dart';
+import 'app_log.dart';
 import 'backup_service.dart';
 import 'deploy_script_config_service.dart';
 import 'excel_exporter_service.dart';
@@ -49,6 +51,46 @@ class ExportedDeployFile {
   }
 }
 
+/// Snapshot persistido de la última publicación generada en `publish/` para un ticket.
+class LastPublishSnapshot {
+  final String publishDirectoryPath;
+  final List<String> scriptFileNames;
+  final DateTime savedAt;
+
+  const LastPublishSnapshot({
+    required this.publishDirectoryPath,
+    required this.scriptFileNames,
+    required this.savedAt,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'publishDirectoryPath': publishDirectoryPath,
+    'scriptFileNames': scriptFileNames,
+    'savedAt': savedAt.toIso8601String(),
+  };
+
+  static LastPublishSnapshot? fromJson(Map<String, dynamic> json) {
+    final dir = (json['publishDirectoryPath'] as String?)?.trim() ?? '';
+    final rawNames = json['scriptFileNames'];
+    if (dir.isEmpty || rawNames is! List) return null;
+    final names = rawNames
+        .whereType<String>()
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (names.isEmpty) return null;
+    final savedAtStr = json['savedAt'] as String?;
+    final savedAt =
+        (savedAtStr != null ? DateTime.tryParse(savedAtStr) : null) ??
+        DateTime.now();
+    return LastPublishSnapshot(
+      publishDirectoryPath: dir,
+      scriptFileNames: names,
+      savedAt: savedAt,
+    );
+  }
+}
+
 /// Versión base obtenida desde el ambiente destino para comparar cambios estilo Git.
 class DeployFileDiffBaseline {
   final String origText;
@@ -70,6 +112,53 @@ class DeployFileDiffBaseline {
     this.usedReplicaFallback = false,
     this.infoNote,
   });
+}
+
+/// Resultado de la detección automática de columnas actualizadas para una tabla
+/// Reverse SQL al comparar el ambiente origen frente a la base de datos destino.
+class DetectedUpdatedColumnsResult {
+  final List<String> updatedColumns;
+  final int matchedRows;
+  final int sourceOnlyRows;
+  final int sourceTotalRows;
+  final String sourceAmbiente;
+  final String referenceAmbiente;
+  final String referenceLabel;
+  final String? infoMessage;
+
+  const DetectedUpdatedColumnsResult({
+    this.updatedColumns = const [],
+    this.matchedRows = 0,
+    this.sourceOnlyRows = 0,
+    this.sourceTotalRows = 0,
+    required this.sourceAmbiente,
+    required this.referenceAmbiente,
+    required this.referenceLabel,
+    this.infoMessage,
+  });
+
+  bool get hasUpdates => updatedColumns.isNotEmpty;
+}
+
+/// Resultado de consultar la `FE_EFECTIVA_EVENTO` vigente en el ambiente destino
+/// para registros existentes de la tabla `EVENTOVALOR`.
+class EventoValorEffectiveDateLookupResult {
+  final DateTime? maxFeEfectiva;
+  final String? rawMaxValue;
+  final int matchingRows;
+  final String referenceAmbiente;
+  final String? error;
+
+  const EventoValorEffectiveDateLookupResult({
+    this.maxFeEfectiva,
+    this.rawMaxValue,
+    this.matchingRows = 0,
+    required this.referenceAmbiente,
+    this.error,
+  });
+
+  bool get hasExistingRecord => maxFeEfectiva != null;
+  bool get hasError => error != null && error!.trim().isNotEmpty;
 }
 
 /// Resultado de una exportación generada en un directorio temporal del sistema.
@@ -157,6 +246,57 @@ class DeployTicketExporterService {
 
   static String ticketExportRootDirPrefKey(String ticketId) =>
       'deploy_ticket_export_root_dir_$ticketId';
+
+  static String ticketLastPublishPrefKey(String ticketId) =>
+      'deploy_ticket_last_publish_$ticketId';
+
+  /// Guarda en [SharedPreferences] el último snapshot de scripts publicados en
+  /// `publish/` para un [ticketId], de modo que el usuario pueda regenerar
+  /// `.xlsx` y `pase_script_*.sql` posteriormente sin repetir el push.
+  static Future<void> saveLastPublishSnapshot({
+    required String ticketId,
+    required String publishDirectoryPath,
+    required List<String> scriptFileNames,
+  }) async {
+    final id = ticketId.trim();
+    final dir = publishDirectoryPath.trim();
+    final cleanNames = scriptFileNames
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (id.isEmpty || dir.isEmpty || cleanNames.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final snapshot = LastPublishSnapshot(
+        publishDirectoryPath: dir,
+        scriptFileNames: cleanNames,
+        savedAt: DateTime.now(),
+      );
+      await prefs.setString(
+        ticketLastPublishPrefKey(id),
+        jsonEncode(snapshot.toJson()),
+      );
+    } catch (_) {}
+  }
+
+  /// Obtiene el último snapshot de publicación en `publish/` guardado para
+  /// [ticketId], o `null` si nunca se ha publicado o los datos no son válidos.
+  static Future<LastPublishSnapshot?> getLastPublishSnapshot(
+    String ticketId,
+  ) async {
+    final id = ticketId.trim();
+    if (id.isEmpty) return null;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(ticketLastPublishPrefKey(id));
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      return LastPublishSnapshot.fromJson(decoded);
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Guarda la ruta del directorio raíz destino en [SharedPreferences]
   /// tanto a nivel global como asociada al [ticketId] si se proporciona.
@@ -288,6 +428,8 @@ class DeployTicketExporterService {
   /// relanzar la excepción.
   Future<TempDeployExportResult> exportarTicketATemporal({
     required DeployTicket ticket,
+    bool includeExcel = true,
+    bool includeAuditScript = true,
     void Function(DeployExportProgress progress)? onProgress,
   }) async {
     final tempDir = await Directory.systemTemp.createTemp('sirweb_pase_azdo_');
@@ -295,6 +437,8 @@ class DeployTicketExporterService {
       final files = await exportarTicket(
         ticket: ticket,
         targetDirectoryPath: tempDir.path,
+        includeExcel: includeExcel,
+        includeAuditScript: includeAuditScript,
         onProgress: onProgress,
       );
       return TempDeployExportResult(tempDirectory: tempDir, files: files);
@@ -303,7 +447,12 @@ class DeployTicketExporterService {
         if (await tempDir.exists()) {
           await tempDir.delete(recursive: true);
         }
-      } catch (_) {}
+      } catch (cleanupErr) {
+        AppLog.instance.warning(
+          'No se pudo limpiar el directorio temporal ${tempDir.path}: $cleanupErr',
+          source: 'DeployExporter',
+        );
+      }
       rethrow;
     }
   }
@@ -464,9 +613,16 @@ class DeployTicketExporterService {
   }
 
   /// Ejecuta la exportación integral de artefactos de un ticket en la carpeta destino seleccionada.
+  ///
+  /// Permite controlar mediante [includeExcel] e [includeAuditScript] si se
+  /// generan la planilla Excel (`pase_archivo_*.xlsx`) y el script SQL de
+  /// auditoría (`pase_script_*.sql`). Ambos están habilitados por defecto para
+  /// preservar compatibilidad con los llamadores existentes.
   Future<List<ExportedDeployFile>> exportarTicket({
     required DeployTicket ticket,
     required String targetDirectoryPath,
+    bool includeExcel = true,
+    bool includeAuditScript = true,
     void Function(DeployExportProgress progress)? onProgress,
   }) async {
     await configService.ensureLoaded();
@@ -502,7 +658,12 @@ class DeployTicketExporterService {
       await for (final entity in targetDir.list()) {
         try {
           await entity.delete(recursive: true);
-        } catch (_) {}
+        } catch (cleanupErr) {
+          AppLog.instance.warning(
+            'No se pudo eliminar ${entity.path} al limpiar destino: $cleanupErr',
+            source: 'DeployExporter',
+          );
+        }
       }
     } else {
       await targetDir.create(recursive: true);
@@ -532,10 +693,16 @@ class DeployTicketExporterService {
     final excelHeaders = columnsConfig.activeExcelColumnNames;
     final auditColumnNames = columnsConfig.activeAuditColumnNames;
 
-    final executionOrder = ticket.resolvedExecutionOrder();
+    final executionOrder = ticket.activeExecutionOrder();
+    if (executionOrder.isEmpty && !includeExcel && !includeAuditScript) {
+      throw Exception(
+        'No hay elementos seleccionados para exportar (ningún script, Excel ni script de auditoría).',
+      );
+    }
 
     // Calcular total aproximado de tareas para la barra de progreso
-    final totalItems = executionOrder.length + 2; // Excel + script de auditoría
+    final extraSteps = (includeExcel ? 1 : 0) + (includeAuditScript ? 1 : 0);
+    final totalItems = (executionOrder.length + extraSteps).clamp(1, 999999);
 
     var currentProgress = 0;
     void report(String msg) {
@@ -962,61 +1129,65 @@ class DeployTicketExporterService {
     // 10. Archivo Excel .xlsx
     // Nombre: pase_archivo_{timestamp}.xlsx
     // ─────────────────────────────────────────────────────────────────────────
-    report('Generando archivo Excel...');
-    final excelFileName = 'pase_archivo_$timestamp.xlsx';
-    final excelFilePath =
-        '${targetDir.path}${Platform.pathSeparator}$excelFileName';
+    if (includeExcel) {
+      report('Generando archivo Excel...');
+      final excelFileName = 'pase_archivo_$timestamp.xlsx';
+      final excelFilePath =
+          '${targetDir.path}${Platform.pathSeparator}$excelFileName';
 
-    final excelBytes = excelExporter.generateXlsx(
-      sheetName: 'Pase Git',
-      headers: excelHeaders,
-      rows: excelRows,
-    );
-    final excelFile = File(excelFilePath);
-    await excelFile.writeAsBytes(excelBytes);
+      final excelBytes = excelExporter.generateXlsx(
+        sheetName: 'Pase Git',
+        headers: excelHeaders,
+        rows: excelRows,
+      );
+      final excelFile = File(excelFilePath);
+      await excelFile.writeAsBytes(excelBytes);
 
-    exportedFiles.add(
-      ExportedDeployFile(
-        nombreArchivo: excelFileName,
-        rutaCompleta: excelFilePath,
-        categoria: 'EXCEL',
-        byteSize: excelBytes.length,
-      ),
-    );
+      exportedFiles.add(
+        ExportedDeployFile(
+          nombreArchivo: excelFileName,
+          rutaCompleta: excelFilePath,
+          categoria: 'EXCEL',
+          byteSize: excelBytes.length,
+        ),
+      );
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // 11. Script SQL para tabla PASEAMBIENTESCRIPT
     // Nombre: pase_script_{timestamp}.sql
     // ─────────────────────────────────────────────────────────────────────────
-    report('Generando script SQL de auditoría PASEAMBIENTESCRIPT...');
-    final auditFileName = 'pase_script_$timestamp.sql';
-    final auditFilePath =
-        '${targetDir.path}${Platform.pathSeparator}$auditFileName';
+    if (includeAuditScript) {
+      report('Generando script SQL de auditoría PASEAMBIENTESCRIPT...');
+      final auditFileName = 'pase_script_$timestamp.sql';
+      final auditFilePath =
+          '${targetDir.path}${Platform.pathSeparator}$auditFileName';
 
-    final rawAuditSql = _buildPaseAmbienteScriptSql(
-      ticket: ticket,
-      scriptsGenerados: scriptAuditEntries,
-      activeColumnNames: auditColumnNames,
-      now: now,
-      usuarioPase: usuarioMayus,
-      usuarioAutoriza: autorizaMayus,
-    );
-    final auditSql = configService.applyConfigForCategory(
-      'SCRIPT_AUDITORIA',
-      rawAuditSql,
-    );
+      final rawAuditSql = _buildPaseAmbienteScriptSql(
+        ticket: ticket,
+        scriptsGenerados: scriptAuditEntries,
+        activeColumnNames: auditColumnNames,
+        now: now,
+        usuarioPase: usuarioMayus,
+        usuarioAutoriza: autorizaMayus,
+      );
+      final auditSql = configService.applyConfigForCategory(
+        'SCRIPT_AUDITORIA',
+        rawAuditSql,
+      );
 
-    final auditFile = File(auditFilePath);
-    await auditFile.writeAsString(auditSql, encoding: utf8);
+      final auditFile = File(auditFilePath);
+      await auditFile.writeAsString(auditSql, encoding: utf8);
 
-    exportedFiles.add(
-      ExportedDeployFile(
-        nombreArchivo: auditFileName,
-        rutaCompleta: auditFilePath,
-        categoria: 'SCRIPT_AUDITORIA',
-        byteSize: auditSql.length,
-      ),
-    );
+      exportedFiles.add(
+        ExportedDeployFile(
+          nombreArchivo: auditFileName,
+          rutaCompleta: auditFilePath,
+          categoria: 'SCRIPT_AUDITORIA',
+          byteSize: auditSql.length,
+        ),
+      );
+    }
 
     report('Exportación finalizada con éxito.');
     return exportedFiles;
@@ -1060,7 +1231,12 @@ class DeployTicketExporterService {
     final fechaYmd = formatDateYmd(now);
     final fechaDdmmyyyy = formatDateDdmmyyyy(now);
 
-    final executionOrder = ticket.resolvedExecutionOrder();
+    final executionOrder = ticket.activeExecutionOrder();
+    if (executionOrder.isEmpty) {
+      throw Exception(
+        'No hay scripts o artefactos activos para generar (todos están excluidos o no hay selección).',
+      );
+    }
     final totalItems = executionOrder.length;
 
     var currentProgress = 0;
@@ -1517,7 +1693,66 @@ class DeployTicketExporterService {
       ),
     );
 
+    if (ticket.id.trim().isNotEmpty && scriptFiles.isNotEmpty) {
+      await saveLastPublishSnapshot(
+        ticketId: ticket.id,
+        publishDirectoryPath: publishDir.path,
+        scriptFileNames: scriptFiles.map((f) => f.nombreArchivo).toList(),
+      );
+    }
+
     return result;
+  }
+
+  /// Regenera los archivos de publicación (`pase_archivo_{timestamp}.xlsx` y
+  /// `pase_script_{timestamp}.sql`) en la carpeta `publish/` reutilizando los
+  /// scripts seleccionados de la última publicación persistida para [ticket].
+  ///
+  /// Retorna `null` si el ticket no tiene una publicación previa registrada.
+  Future<List<ExportedDeployFile>?> regenerarPublishDesdeUltimo({
+    required DeployTicket ticket,
+    String? overridePublishDirectoryPath,
+  }) async {
+    final snapshot = await getLastPublishSnapshot(ticket.id);
+    if (snapshot == null || snapshot.scriptFileNames.isEmpty) {
+      return null;
+    }
+
+    String targetPublishDir;
+    if (overridePublishDirectoryPath != null &&
+        overridePublishDirectoryPath.trim().isNotEmpty) {
+      targetPublishDir = overridePublishDirectoryPath.trim();
+    } else {
+      final exportRoot = await getExportRootDir(
+        ticket: ticket,
+        includeGlobalFallback: false,
+      );
+      if (exportRoot != null &&
+          exportRoot.trim().isNotEmpty &&
+          Directory(exportRoot.trim()).existsSync()) {
+        targetPublishDir =
+            '${exportRoot.trim()}${Platform.pathSeparator}publish';
+      } else {
+        targetPublishDir = snapshot.publishDirectoryPath;
+      }
+    }
+
+    final reconstructedScripts = snapshot.scriptFileNames
+        .map(
+          (name) => ExportedDeployFile(
+            nombreArchivo: name,
+            rutaCompleta: name,
+            categoria: 'SQL',
+            byteSize: 0,
+          ),
+        )
+        .toList();
+
+    return generarPublishHotfix(
+      ticket: ticket,
+      exportedScripts: reconstructedScripts,
+      publishDirectoryPath: targetPublishDir,
+    );
   }
 
   /// Crea la estructura de directorio local y genera los archivos base del ticket:
@@ -2139,6 +2374,396 @@ class DeployTicketExporterService {
     );
   }
 
+  /// Detecta automáticamente qué columnas no-clave han sido modificadas en
+  /// [sourceAmbiente] respecto a [referenceAmbiente] (por defecto Producción,
+  /// consultado automáticamente vla base de datos destino ([referenceAmbiente]).
+  ///
+  /// Consulta directamente la base de datos destino (sin redirigir `Prod` a
+  /// `Replica`) reutilizando los filtros configurados en [table], y compara
+  /// columna por columna.
+  Future<DetectedUpdatedColumnsResult> detectarColumnasActualizadas({
+    required ReverseSqlTableConfig table,
+    required String sourceAmbiente,
+    String? referenceAmbiente,
+    String owner = 'SIRWEB',
+    int maxRows = 200,
+  }) async {
+    final tableName = table.name.trim().toUpperCase();
+    final hasCustomSql = table.sql != null && table.sql!.trim().isNotEmpty;
+    if (tableName.isEmpty && !hasCustomSql) {
+      throw ArgumentError(
+        'Indica el nombre de la tabla antes de detectar columnas modificadas.',
+      );
+    }
+
+    final effectiveSource = sourceAmbiente.trim().isNotEmpty
+        ? sourceAmbiente.trim()
+        : 'Desa';
+    final effectiveRef =
+        (referenceAmbiente != null && referenceAmbiente.trim().isNotEmpty)
+        ? referenceAmbiente.trim()
+        : 'Prod';
+    final refLabel = effectiveRef;
+
+    if (effectiveSource.toLowerCase() == effectiveRef.toLowerCase()) {
+      return DetectedUpdatedColumnsResult(
+        sourceAmbiente: effectiveSource,
+        referenceAmbiente: effectiveRef,
+        referenceLabel: refLabel,
+        infoMessage:
+            'El ambiente origen ($effectiveSource) coincide con el destino ($refLabel).',
+      );
+    }
+
+    final whereClauses = buildWhereClausesForTable(table);
+    final String query;
+    if (hasCustomSql) {
+      query = table.sql!.trim();
+    } else {
+      final wherePart = whereClauses.isNotEmpty
+          ? ' WHERE ${whereClauses.join(' AND ')}'
+          : '';
+      final orderPart =
+          (table.orderBy != null && table.orderBy!.trim().isNotEmpty)
+          ? ' ORDER BY ${table.orderBy!.trim()}'
+          : '';
+      query = 'SELECT * FROM $tableName$wherePart$orderPart';
+    }
+
+    final effectiveOwner = owner.trim().isNotEmpty ? owner.trim() : 'SIRWEB';
+    final executionLimit =
+        (table.limit != null && table.limit! > 0 && table.limit! < maxRows)
+        ? table.limit!
+        : maxRows;
+
+    Future<SqlQueryResult> runSelectWithRetry(String amb) async {
+      const maxAttempts = 2;
+      for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await sqlExecutorService.executeSelect(
+            query,
+            owner: effectiveOwner,
+            ambiente: amb,
+            maxRows: executionLimit,
+          );
+        } catch (e) {
+          final isTransient = _isTransientOracleNetworkError(e);
+          if (isTransient && attempt < maxAttempts) {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+            continue;
+          }
+          throw Exception('Error consultando $amb: $e');
+        }
+      }
+      throw StateError('No se pudo ejecutar la consulta en $amb.');
+    }
+
+    // Ejecutar secuencialmente (origen y luego destino) con reintento automático
+    // ante errores transitorios de red Oracle (ej. ORA-12570, ORA-03113).
+    final sourceResult = await runSelectWithRetry(effectiveSource);
+    final refResult = await runSelectWithRetry(effectiveRef);
+
+    if (sourceResult.rows.isEmpty) {
+      return DetectedUpdatedColumnsResult(
+        sourceAmbiente: effectiveSource,
+        referenceAmbiente: effectiveRef,
+        referenceLabel: refLabel,
+        infoMessage:
+            'No se encontraron filas en $effectiveSource con los filtros configurados.',
+      );
+    }
+
+    if (refResult.rows.isEmpty) {
+      return DetectedUpdatedColumnsResult(
+        sourceTotalRows: sourceResult.rows.length,
+        sourceOnlyRows: sourceResult.rows.length,
+        sourceAmbiente: effectiveSource,
+        referenceAmbiente: effectiveRef,
+        referenceLabel: refLabel,
+        infoMessage:
+            'No existen filas coincidentes en $refLabel (${sourceResult.rows.length} fila(s) nuevas en $effectiveSource).',
+      );
+    }
+
+    final ignoredPks =
+        (table.ignorePk != null && table.ignorePk!.trim().isNotEmpty)
+        ? table.ignorePk!
+              .split(',')
+              .map((c) => c.trim().toUpperCase())
+              .where((c) => c.isNotEmpty)
+              .toSet()
+        : <String>{};
+
+    List<String> rawPks = [];
+    if (tableName.isNotEmpty) {
+      try {
+        rawPks = await schemaService.getPrimaryKeyColumns(
+          tableName,
+          ambiente: effectiveSource,
+        );
+      } catch (_) {
+        rawPks = [];
+      }
+    }
+
+    final activePks = rawPks
+        .map((k) => k.toUpperCase())
+        .where((k) => !ignoredPks.contains(k))
+        .toSet();
+
+    final filterNames = <String>{
+      ...table.filters.keys.map((k) => k.trim().toUpperCase()),
+      ...table.ins.keys.map((k) => k.trim().toUpperCase()),
+    };
+
+    final isPkAdd = table.pkAdd ?? true;
+    final selectedPkCols = (!isPkAdd)
+        ? table.parsedPkColumns.map((c) => c.toUpperCase()).toList()
+        : const <String>[];
+    final nonUpdatableCols = selectedPkCols.isNotEmpty
+        ? <String>{...selectedPkCols}
+        : <String>{...filterNames};
+    if (isPkAdd) {
+      nonUpdatableCols.addAll(activePks);
+    }
+
+    // Mapeo de columnas por nombre normalizado en ambos resultados
+    final sourceColIndex = <String, int>{};
+    for (var i = 0; i < sourceResult.columns.length; i++) {
+      sourceColIndex[sourceResult.columns[i].name.toUpperCase()] = i;
+    }
+    final refColIndex = <String, int>{};
+    for (var i = 0; i < refResult.columns.length; i++) {
+      refColIndex[refResult.columns[i].name.toUpperCase()] = i;
+    }
+
+    // Claves para emparejar filas entre origen y referencia:
+    // Si pk_add == false y hay pk_columns seleccionadas, usar esas llaves;
+    // de lo contrario, priorizar PKs activas presentes en ambos resultados y fallback a filtros.
+    List<String> matchKeys;
+    if (selectedPkCols.isNotEmpty) {
+      matchKeys = selectedPkCols
+          .where(
+            (k) => sourceColIndex.containsKey(k) && refColIndex.containsKey(k),
+          )
+          .toList();
+    } else {
+      matchKeys = activePks
+          .where(
+            (k) => sourceColIndex.containsKey(k) && refColIndex.containsKey(k),
+          )
+          .toList();
+    }
+    if (matchKeys.isEmpty) {
+      matchKeys = filterNames
+          .where(
+            (k) => sourceColIndex.containsKey(k) && refColIndex.containsKey(k),
+          )
+          .toList();
+    }
+
+    String buildRowKey(
+      List<dynamic> row,
+      List<SqlColumn> columns,
+      Map<String, int> colIdxMap,
+    ) {
+      return matchKeys
+          .map((k) {
+            final idx = colIdxMap[k]!;
+            return _formatSqlValue(row[idx], columns[idx].dataType);
+          })
+          .join('\u001F');
+    }
+
+    final changedColsSet = <String>{};
+    var matchedRows = 0;
+    var sourceOnlyRows = 0;
+
+    void compareRowPair(List<dynamic> srcRow, List<dynamic> refRow) {
+      for (var i = 0; i < sourceResult.columns.length; i++) {
+        final colName = sourceResult.columns[i].name.toUpperCase();
+        if (nonUpdatableCols.contains(colName) || activePks.contains(colName)) {
+          continue;
+        }
+        final refIdx = refColIndex[colName];
+        if (refIdx == null) continue;
+
+        final srcFormatted = _formatSqlValue(
+          srcRow[i],
+          sourceResult.columns[i].dataType,
+        );
+        final refFormatted = _formatSqlValue(
+          refRow[refIdx],
+          refResult.columns[refIdx].dataType,
+        );
+        if (srcFormatted != refFormatted) {
+          changedColsSet.add(colName);
+        }
+      }
+    }
+
+    if (matchKeys.isEmpty) {
+      if (sourceResult.rows.length == 1 && refResult.rows.length == 1) {
+        matchedRows = 1;
+        compareRowPair(sourceResult.rows.first, refResult.rows.first);
+      } else {
+        return DetectedUpdatedColumnsResult(
+          sourceTotalRows: sourceResult.rows.length,
+          sourceAmbiente: effectiveSource,
+          referenceAmbiente: effectiveRef,
+          referenceLabel: refLabel,
+          infoMessage:
+              'No se encontraron claves (PK o filtros) para emparejar múltiples filas entre $effectiveSource y $refLabel.',
+        );
+      }
+    } else {
+      final refByKey = <String, List<dynamic>>{};
+      for (final refRow in refResult.rows) {
+        final key = buildRowKey(refRow, refResult.columns, refColIndex);
+        refByKey.putIfAbsent(key, () => refRow);
+      }
+
+      for (final srcRow in sourceResult.rows) {
+        final key = buildRowKey(srcRow, sourceResult.columns, sourceColIndex);
+        final refRow = refByKey[key];
+        if (refRow == null) {
+          sourceOnlyRows++;
+          continue;
+        }
+        matchedRows++;
+        compareRowPair(srcRow, refRow);
+      }
+    }
+
+    // Preservar el orden original de las columnas en la tabla
+    final orderedUpdatedCols = sourceResult.columns
+        .map((c) => c.name.toUpperCase())
+        .where((c) => changedColsSet.contains(c))
+        .toList();
+
+    String? infoMessage;
+    if (orderedUpdatedCols.isEmpty) {
+      if (matchedRows == 0 && sourceOnlyRows > 0) {
+        infoMessage =
+            'Las $sourceOnlyRows fila(s) encontradas en $effectiveSource no existen aún en $refLabel.';
+      } else {
+        infoMessage =
+            'No se detectaron columnas modificadas frente a $refLabel ($matchedRows fila(s) comparadas).';
+      }
+    }
+
+    return DetectedUpdatedColumnsResult(
+      updatedColumns: orderedUpdatedCols,
+      matchedRows: matchedRows,
+      sourceOnlyRows: sourceOnlyRows,
+      sourceTotalRows: sourceResult.rows.length,
+      sourceAmbiente: effectiveSource,
+      referenceAmbiente: effectiveRef,
+      referenceLabel: refLabel,
+      infoMessage: infoMessage,
+    );
+  }
+
+  /// Consulta la máxima `FE_EFECTIVA_EVENTO` vigente (`FE_TERMINO_REGISTRO IS NULL`)
+  /// en [referenceAmbiente] para los filtros configurados en [table] sobre `EVENTOVALOR`.
+  Future<EventoValorEffectiveDateLookupResult>
+  consultarFeEfectivaVigenteEventoValor({
+    required ReverseSqlTableConfig table,
+    String? referenceAmbiente,
+    String owner = 'SIRWEB',
+  }) async {
+    final effectiveRef =
+        (referenceAmbiente != null && referenceAmbiente.trim().isNotEmpty)
+        ? referenceAmbiente.trim()
+        : 'Prod';
+    final tableName = table.name.trim().isNotEmpty
+        ? table.name.trim().toUpperCase()
+        : 'EVENTOVALOR';
+    final effectiveOwner = owner.trim().isNotEmpty ? owner.trim() : 'SIRWEB';
+
+    final whereClauses = <String>[
+      'FE_TERMINO_REGISTRO IS NULL',
+      ...buildWhereClausesForTable(table).where(
+        (clause) => !clause.toUpperCase().contains('FE_TERMINO_REGISTRO'),
+      ),
+    ];
+
+    final query =
+        'SELECT MAX(FE_EFECTIVA_EVENTO) AS MAX_FE_EFECTIVA, COUNT(*) AS TOTAL_ROWS '
+        'FROM $tableName WHERE ${whereClauses.join(' AND ')}';
+
+    try {
+      final result = await sqlExecutorService.executeSelect(
+        query,
+        owner: effectiveOwner,
+        ambiente: effectiveRef,
+        maxRows: 1,
+      );
+
+      if (result.rows.isEmpty) {
+        return EventoValorEffectiveDateLookupResult(
+          matchingRows: 0,
+          referenceAmbiente: effectiveRef,
+        );
+      }
+
+      final row = result.rows.first;
+      final rawMax = row.isNotEmpty ? row[0] : null;
+      final rawCount = row.length > 1 ? row[1] : null;
+      final count = rawCount is num
+          ? rawCount.toInt()
+          : (int.tryParse(rawCount?.toString().trim() ?? '') ?? 0);
+
+      DateTime? parsedMax;
+      String? rawMaxStr;
+      if (rawMax != null) {
+        if (rawMax is DateTime) {
+          parsedMax = rawMax;
+          rawMaxStr = EventoValorReverseSqlRules.formatDisplayDate(rawMax);
+        } else {
+          rawMaxStr = rawMax.toString().trim();
+          if (rawMaxStr.isNotEmpty && rawMaxStr.toUpperCase() != 'NULL') {
+            parsedMax = EventoValorReverseSqlRules.tryParseOracleDateExpr(
+              rawMaxStr,
+            );
+          } else {
+            rawMaxStr = null;
+          }
+        }
+      }
+
+      return EventoValorEffectiveDateLookupResult(
+        maxFeEfectiva: parsedMax,
+        rawMaxValue: rawMaxStr,
+        matchingRows: count,
+        referenceAmbiente: effectiveRef,
+      );
+    } catch (e) {
+      return EventoValorEffectiveDateLookupResult(
+        referenceAmbiente: effectiveRef,
+        error: 'No se pudo consultar $effectiveRef: $e',
+      );
+    }
+  }
+
+  /// Detecta errores transitorios de conexión/red Oracle (ej. conexión reciclada
+  /// del pool en el backend: ORA-12570, ORA-03113, ORA-03114, ORA-03135).
+  static bool _isTransientOracleNetworkError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('ora-12570') ||
+        msg.contains('ora-03113') ||
+        msg.contains('ora-03114') ||
+        msg.contains('ora-03135') ||
+        msg.contains('ora-01012') ||
+        msg.contains('ora-02396') ||
+        msg.contains('lectura de paquete') ||
+        msg.contains('sesión de red') ||
+        msg.contains('sesion de red') ||
+        msg.contains('end-of-file on communication channel') ||
+        msg.contains('closed connection') ||
+        msg.contains('connection reset');
+  }
+
   /// Construye las cláusulas WHERE a partir de la configuración de filtros de una tabla RSQL.
   static List<String> buildWhereClausesForTable(ReverseSqlTableConfig table) {
     final whereClauses = <String>[];
@@ -2288,6 +2913,28 @@ class DeployTicketExporterService {
     return buffer.toString();
   }
 
+  /// Versión pública de [_generarRsqlDesdeYaml] para reutilizar exactamente el
+  /// mismo motor de generación DML que usan `exportarTicket` y
+  /// `exportarScriptsHotfix` (sin reconstruir el YAML vía `toYaml()`).
+  Future<String> generarRsqlDesdeYamlPublico({
+    required String yamlContent,
+    required String ambiente,
+    String owner = 'SIR',
+    String? usuario,
+    List<ReverseSqlTableConfig>? tables,
+  }) {
+    final usuarioEfectivo = (usuario != null && usuario.trim().isNotEmpty)
+        ? usuario.trim().toUpperCase()
+        : 'SIRWEB';
+    return _generarRsqlDesdeYaml(
+      yamlContent: yamlContent,
+      ambiente: ambiente,
+      owner: owner,
+      usuario: usuarioEfectivo,
+      tables: tables,
+    );
+  }
+
   /// Genera DML a partir de una configuración YAML de Reverse SQL consultando la BD origen.
   /// Puede recibir un conjunto específico de [tables] a procesar.
   Future<String> _generarRsqlDesdeYaml({
@@ -2363,6 +3010,13 @@ class DeployTicketExporterService {
       }
 
       // 3. Identificar columnas a incluir
+      final isEventoValorTable = EventoValorReverseSqlRules.isEventoValorTable(
+        tableName,
+      );
+      final isEventoValorInsert =
+          isEventoValorTable && table.dml == ReverseSqlDml.insert;
+      final isEventoValorMerge =
+          isEventoValorTable && table.dml == ReverseSqlDml.merge;
       final filterCols =
           (table.columns != null && table.columns!.trim().isNotEmpty)
           ? table.columns!
@@ -2371,12 +3025,29 @@ class DeployTicketExporterService {
                 .where((c) => c.isNotEmpty)
                 .toSet()
           : <String>{};
+      final applyEventoValorDefaultExclusions =
+          (isEventoValorInsert || isEventoValorMerge) && filterCols.isEmpty;
+      final allColumnIndices = List<int>.generate(
+        result.columns.length,
+        (i) => i,
+      );
       final columnsToInclude = <int>[];
       for (var i = 0; i < result.columns.length; i++) {
         final colName = result.columns[i].name.toUpperCase();
+        if (applyEventoValorDefaultExclusions &&
+            EventoValorReverseSqlRules.recommendedExcludedColumns.contains(
+              colName,
+            )) {
+          continue;
+        }
         if (filterCols.isEmpty || filterCols.contains(colName)) {
           columnsToInclude.add(i);
         }
+      }
+      if (applyEventoValorDefaultExclusions) {
+        buffer.writeln(
+          '-- EVENTOVALOR: se omiten por defecto FE_INICIO_REGISTRO, FE_TERMINO_EVENTO, FE_TERMINO_REGISTRO y DE_INDICE_EVENTO (trigger PROC_ACT_EVENTOVAL_FE_TERMINO).',
+        );
       }
 
       // Columnas filtradas en la configuración YAML
@@ -2387,6 +3058,9 @@ class DeployTicketExporterService {
 
       // Obtener o inferir Primary Keys de la tabla
       final isPkAdd = table.pkAdd ?? false;
+      final selectedPkCols = (!isPkAdd)
+          ? table.parsedPkColumns.map((c) => c.toUpperCase()).toList()
+          : const <String>[];
       final ignoredPks =
           (table.ignorePk != null && table.ignorePk!.trim().isNotEmpty)
           ? table.ignorePk!
@@ -2414,17 +3088,20 @@ class DeployTicketExporterService {
           .toSet();
 
       // Columnas clave efectivas para el ON / WHERE:
-      // Si pkAdd == false: solo los filtros especificados en el YAML (si los hay).
-      // Si pkAdd == true: los filtros especificados + las Primary Keys faltantes de la tabla.
-      final effectiveKeys = <String>{...filterNames};
+      // - Si pkAdd == false y existen pk_columns: usar ÚNICAMENTE las columnas seleccionadas.
+      // - Si pkAdd == false sin pk_columns: solo los filtros especificados en el YAML (si los hay).
+      // - Si pkAdd == true: los filtros especificados + las Primary Keys faltantes de la tabla.
+      final effectiveKeys = selectedPkCols.isNotEmpty
+          ? <String>{...selectedPkCols}
+          : <String>{...filterNames};
       if (isPkAdd) {
         effectiveKeys.addAll(activePks);
       }
 
       // Si no hay ninguna columna clave ni filtro definido, usamos la primera columna disponible como fallback
-      if (effectiveKeys.isEmpty && columnsToInclude.isNotEmpty) {
+      if (effectiveKeys.isEmpty && allColumnIndices.isNotEmpty) {
         effectiveKeys.add(
-          result.columns[columnsToInclude.first].name.toUpperCase(),
+          result.columns[allColumnIndices.first].name.toUpperCase(),
         );
       }
 
@@ -2437,136 +3114,561 @@ class DeployTicketExporterService {
         }
       });
 
+      // Precomputar mapas de columnas por alcance (columns_by_scope) si existen
+      final normalizedScopeCols = <String, Set<String>>{};
+      table.columnsByScope.forEach((rawScopeKey, rawCols) {
+        final normKey = ReverseSqlTableConfig.normalizeScopeKey(rawScopeKey);
+        final parsedCols = rawCols
+            .split(',')
+            .map((c) => c.trim().toUpperCase())
+            .where((c) => c.isNotEmpty)
+            .toSet();
+        if (normKey.isNotEmpty && parsedCols.isNotEmpty) {
+          normalizedScopeCols[normKey] = parsedCols;
+        }
+      });
+
+      final colIndexByName = <String, int>{};
+      for (var i = 0; i < result.columns.length; i++) {
+        colIndexByName[result.columns[i].name.toUpperCase()] = i;
+      }
+
+      final activeScopes = normalizedScopeCols.isNotEmpty
+          ? table.resolveColumnScopes()
+          : const <ReverseSqlColumnScope>[];
+      final inScopesWithCols = activeScopes
+          .where(
+            (s) =>
+                s.kind == ReverseSqlScopeKind.inValue &&
+                normalizedScopeCols.containsKey(s.scopeKey),
+          )
+          .toList();
+
+      List<int> resolveUpdateColIndicesForRow(List<dynamic> row) {
+        Set<String>? matchedColNames;
+
+        if (normalizedScopeCols.isNotEmpty) {
+          // 1. Priorizar coincidencia exacta con un valor individual de `ins`
+          for (final scope in inScopesWithCols) {
+            final colUpper = scope.inColumn?.trim().toUpperCase();
+            if (colUpper == null) continue;
+            final colIdx = colIndexByName[colUpper];
+            if (colIdx == null) continue;
+            final rawRowVal = row[colIdx];
+            if (rawRowVal == null) continue;
+            final rowValStr = rawRowVal.toString().trim();
+            final formattedRowVal = _formatSqlValue(
+              rawRowVal,
+              result.columns[colIdx].dataType,
+            ).trim();
+            final scopeKeyVal = scope.scopeKey.substring(
+              scope.scopeKey.indexOf('=') + 1,
+            );
+            final scopeRawVal = (scope.inValue ?? '').trim();
+
+            if (rowValStr == scopeKeyVal ||
+                rowValStr.toUpperCase() == scopeKeyVal.toUpperCase() ||
+                formattedRowVal == scopeRawVal ||
+                formattedRowVal.toUpperCase() == scopeRawVal.toUpperCase()) {
+              matchedColNames = normalizedScopeCols[scope.scopeKey];
+              break;
+            }
+          }
+
+          // 2. Fallback a alcances generales configurados (sql, exists, not_ins, filters)
+          if (matchedColNames == null) {
+            for (final fallbackKey in const [
+              'sql',
+              'exists',
+              'not_ins',
+              'filters',
+            ]) {
+              if (normalizedScopeCols.containsKey(fallbackKey)) {
+                matchedColNames = normalizedScopeCols[fallbackKey];
+                break;
+              }
+            }
+          }
+        }
+
+        final candidateIndices = matchedColNames != null
+            ? allColumnIndices
+                  .where(
+                    (i) => matchedColNames!.contains(
+                      result.columns[i].name.toUpperCase(),
+                    ),
+                  )
+                  .toList()
+            : columnsToInclude;
+
+        return candidateIndices.where((i) {
+          final colName = result.columns[i].name.toUpperCase();
+          return !effectiveKeys.contains(colName) &&
+              !activePks.contains(colName);
+        }).toList();
+      }
+
       // 4. Generar sentencias según operación DML
       switch (table.dml) {
         case ReverseSqlDml.insert:
-          for (final row in result.rows) {
-            final colsStr = columnsToInclude
-                .map((i) => result.columns[i].name.toUpperCase())
-                .join(', ');
-            final valsStr = columnsToInclude
-                .map((i) {
-                  final colName = result.columns[i].name.toUpperCase();
-                  if (normalizedSetColumns.containsKey(colName)) {
-                    return normalizedSetColumns[colName]!;
-                  }
-                  return _formatSqlValue(row[i], result.columns[i].dataType);
-                })
-                .join(', ');
+          final rawFeEfectivaOverride =
+              normalizedSetColumns['FE_EFECTIVA_EVENTO'];
+          final useEventoValorDynamicSubquery =
+              isEventoValorInsert &&
+              EventoValorReverseSqlRules.isDynamicSubqueryMode(
+                rawFeEfectivaOverride,
+              );
+          final customSubqueryBaseExpr = useEventoValorDynamicSubquery
+              ? EventoValorReverseSqlRules.extractSubqueryBaseExpr(
+                  rawFeEfectivaOverride,
+                )
+              : null;
+          final cdEventoColIdx = useEventoValorDynamicSubquery
+              ? result.columns.indexWhere(
+                  (c) => c.name.toUpperCase() == 'CD_EVENTO',
+                )
+              : -1;
+          final deIndiceColIdx = useEventoValorDynamicSubquery
+              ? result.columns.indexWhere(
+                  (c) => c.name.toUpperCase() == 'DE_INDICE_EVENTO',
+                )
+              : -1;
+          if (useEventoValorDynamicSubquery) {
             buffer.writeln(
-              'INSERT INTO $tableName ($colsStr) VALUES ($valsStr);',
+              '-- EVENTOVALOR: FE_EFECTIVA_EVENTO calculada en tiempo de ejecución por fila con subquery sobre el registro previo (CD_EVENTO + DE_INDICE_EVENTO, alineado a PROC_ACT_EVENTOVAL_FE_TERMINO).',
             );
+          }
+
+          for (final row in result.rows) {
+            final insertPrefix = 'INSERT INTO $tableName (';
+            final colsStr = joinSqlItemsWrapped(
+              columnsToInclude.map((i) => result.columns[i].name.toUpperCase()),
+              firstLinePrefixLength: insertPrefix.length,
+            );
+            final header = '$insertPrefix$colsStr)';
+            final headerLastLen = sqlLastLineLength(header);
+            final valuesOnNewLine =
+                header.contains('\n') ||
+                headerLastLen + ' VALUES ('.length >= kSqlPlusSafeMaxLineLength;
+            final valuesPrefix = valuesOnNewLine ? '\nVALUES (' : ' VALUES (';
+            final valsStr = joinSqlItemsWrapped(
+              columnsToInclude.map((i) {
+                final colName = result.columns[i].name.toUpperCase();
+                if (useEventoValorDynamicSubquery &&
+                    colName == 'FE_EFECTIVA_EVENTO') {
+                  final rowDateSql = _formatSqlValue(
+                    row[i],
+                    result.columns[i].dataType,
+                  );
+                  final baseDateExpr =
+                      (customSubqueryBaseExpr != null &&
+                          customSubqueryBaseExpr.isNotEmpty)
+                      ? customSubqueryBaseExpr
+                      : (rowDateSql.toUpperCase() == 'NULL'
+                            ? 'TRUNC(SYSDATE)'
+                            : rowDateSql);
+                  final cdEventoSql = cdEventoColIdx >= 0
+                      ? _formatSqlValue(
+                          row[cdEventoColIdx],
+                          result.columns[cdEventoColIdx].dataType,
+                        )
+                      : null;
+                  final deIndiceRaw = deIndiceColIdx >= 0
+                      ? row[deIndiceColIdx]
+                      : null;
+                  final deIndiceSql = deIndiceColIdx >= 0
+                      ? _formatSqlValue(
+                          deIndiceRaw,
+                          result.columns[deIndiceColIdx].dataType,
+                        )
+                      : null;
+                  return EventoValorReverseSqlRules.buildRuntimeEffectiveDateSubquery(
+                    tableName: tableName,
+                    baseDateExpr: baseDateExpr,
+                    cdEventoSql: cdEventoSql,
+                    deIndiceEventoSql: deIndiceSql,
+                    deIndiceIsNull: deIndiceColIdx >= 0 && deIndiceRaw == null,
+                    reuseSameDayForMerge: false,
+                  );
+                }
+                if (normalizedSetColumns.containsKey(colName)) {
+                  return normalizedSetColumns[colName]!;
+                }
+                return _formatSqlValue(row[i], result.columns[i].dataType);
+              }),
+              firstLinePrefixLength: valuesOnNewLine
+                  ? 'VALUES ('.length
+                  : headerLastLen + ' VALUES ('.length,
+            );
+            buffer.writeln('$header$valuesPrefix$valsStr);');
           }
           break;
 
         case ReverseSqlDml.delete:
-          final wherePart = whereClauses.isNotEmpty
-              ? ' WHERE ${whereClauses.join(' AND ')}'
-              : '';
-          buffer.writeln('DELETE FROM $tableName$wherePart;');
+          if (!isPkAdd && selectedPkCols.isNotEmpty && result.rows.isNotEmpty) {
+            for (final row in result.rows) {
+              final rowWhereClauses = <String>[];
+              for (final pk in selectedPkCols) {
+                final pkColIdx = result.columns.indexWhere(
+                  (c) => c.name.toUpperCase() == pk,
+                );
+                if (pkColIdx >= 0) {
+                  final pkVal = _formatSqlValue(
+                    row[pkColIdx],
+                    result.columns[pkColIdx].dataType,
+                  );
+                  rowWhereClauses.add('$pk = $pkVal');
+                }
+              }
+              final effectiveWhereClauses = rowWhereClauses.isNotEmpty
+                  ? rowWhereClauses
+                  : whereClauses;
+              if (effectiveWhereClauses.isNotEmpty) {
+                final deletePrefix = 'DELETE FROM $tableName WHERE ';
+                final whereStr = joinSqlItemsWrapped(
+                  effectiveWhereClauses,
+                  separator: ' AND ',
+                  firstLinePrefixLength: deletePrefix.length,
+                );
+                buffer.writeln('$deletePrefix$whereStr;');
+              } else {
+                buffer.writeln('DELETE FROM $tableName;');
+              }
+            }
+          } else if (whereClauses.isNotEmpty) {
+            final deletePrefix = 'DELETE FROM $tableName WHERE ';
+            final whereStr = joinSqlItemsWrapped(
+              whereClauses,
+              separator: ' AND ',
+              firstLinePrefixLength: deletePrefix.length,
+            );
+            buffer.writeln('$deletePrefix$whereStr;');
+          } else {
+            buffer.writeln('DELETE FROM $tableName;');
+          }
           break;
 
         case ReverseSqlDml.update:
           // Separado de MERGE: genera sentencias UPDATE bajo las condiciones especificadas
           // Las Primary Keys y columnas de filtro NUNCA deben actualizarse en SET
-          final setColIndices = columnsToInclude.where((i) {
-            final colName = result.columns[i].name.toUpperCase();
-            return !effectiveKeys.contains(colName) &&
-                !activePks.contains(colName);
-          }).toList();
-
           for (final row in result.rows) {
-            final rowSetParts = setColIndices
-                .map((i) {
-                  final col = result.columns[i];
-                  final colName = col.name.toUpperCase();
-                  final valStr = normalizedSetColumns.containsKey(colName)
-                      ? normalizedSetColumns[colName]!
-                      : _formatSqlValue(row[i], col.dataType);
-                  return '$colName = $valStr';
-                })
-                .join(', ');
+            final setColIndices = resolveUpdateColIndicesForRow(row);
+            final updatePrefix = 'UPDATE $tableName SET ';
+            final rowSetParts = joinSqlItemsWrapped(
+              setColIndices.map((i) {
+                final col = result.columns[i];
+                final colName = col.name.toUpperCase();
+                final valStr = normalizedSetColumns.containsKey(colName)
+                    ? normalizedSetColumns[colName]!
+                    : _formatSqlValue(row[i], col.dataType);
+                return '$colName = $valStr';
+              }),
+              firstLinePrefixLength: updatePrefix.length,
+            );
 
             // Condición WHERE:
-            // Si pkAdd == false: usar únicamente los filtros configurados (whereClauses)
-            // Si pkAdd == true: agregar en el WHERE las PKs faltantes de la fila
-            final rowWhereClauses = <String>[...whereClauses];
-            if (isPkAdd) {
-              for (final pk in activePks) {
-                if (!filterNames.contains(pk)) {
-                  final pkColIdx = result.columns.indexWhere(
-                    (c) => c.name.toUpperCase() == pk,
+            // - Si pkAdd == false y hay pk_columns seleccionadas: usar ÚNICAMENTE esas columnas.
+            // - Si pkAdd == false sin pk_columns: usar únicamente los filtros configurados (whereClauses).
+            // - Si pkAdd == true: agregar en el WHERE las PKs faltantes de la fila.
+            final rowWhereClauses = <String>[];
+            if (!isPkAdd && selectedPkCols.isNotEmpty) {
+              for (final pk in selectedPkCols) {
+                final pkColIdx = result.columns.indexWhere(
+                  (c) => c.name.toUpperCase() == pk,
+                );
+                if (pkColIdx >= 0) {
+                  final pkVal = _formatSqlValue(
+                    row[pkColIdx],
+                    result.columns[pkColIdx].dataType,
                   );
-                  if (pkColIdx >= 0) {
-                    final pkVal = _formatSqlValue(
-                      row[pkColIdx],
-                      result.columns[pkColIdx].dataType,
+                  rowWhereClauses.add('$pk = $pkVal');
+                }
+              }
+            } else {
+              rowWhereClauses.addAll(whereClauses);
+              if (isPkAdd) {
+                for (final pk in activePks) {
+                  if (!filterNames.contains(pk)) {
+                    final pkColIdx = result.columns.indexWhere(
+                      (c) => c.name.toUpperCase() == pk,
                     );
-                    rowWhereClauses.add('$pk = $pkVal');
+                    if (pkColIdx >= 0) {
+                      final pkVal = _formatSqlValue(
+                        row[pkColIdx],
+                        result.columns[pkColIdx].dataType,
+                      );
+                      rowWhereClauses.add('$pk = $pkVal');
+                    }
                   }
                 }
               }
             }
 
-            String whereStr;
-            if (rowWhereClauses.isNotEmpty) {
-              whereStr = rowWhereClauses.join(' AND ');
-            } else {
-              final pkColIndex = columnsToInclude.first;
-              final pkCol = result.columns[pkColIndex];
-              whereStr =
-                  '${pkCol.name.toUpperCase()} = ${_formatSqlValue(row[pkColIndex], pkCol.dataType)}';
-            }
+            final effectiveWhereClauses = rowWhereClauses.isNotEmpty
+                ? rowWhereClauses
+                : [
+                    () {
+                      final pkColIndex = columnsToInclude.first;
+                      final pkCol = result.columns[pkColIndex];
+                      return '${pkCol.name.toUpperCase()} = ${_formatSqlValue(row[pkColIndex], pkCol.dataType)}';
+                    }(),
+                  ];
+
+            final setPart = '$updatePrefix$rowSetParts';
+            final setLastLen = sqlLastLineLength(setPart);
+            final singleLineWhere = effectiveWhereClauses.join(' AND ');
+            final whereOnNewLine =
+                setPart.contains('\n') ||
+                setLastLen + ' WHERE '.length + singleLineWhere.length + 1 >
+                    kSqlPlusSafeMaxLineLength;
+            final whereStr = joinSqlItemsWrapped(
+              effectiveWhereClauses,
+              separator: ' AND ',
+              firstLinePrefixLength: whereOnNewLine
+                  ? 'WHERE '.length
+                  : setLastLen + ' WHERE '.length,
+            );
 
             buffer.writeln(
-              'UPDATE $tableName SET $rowSetParts WHERE $whereStr;',
+              whereOnNewLine
+                  ? '$setPart\nWHERE $whereStr;'
+                  : '$setPart WHERE $whereStr;',
             );
           }
           break;
 
         case ReverseSqlDml.merge:
+          if (isEventoValorMerge) {
+            final rawFeEfectivaOverride =
+                normalizedSetColumns['FE_EFECTIVA_EVENTO'];
+            final useEventoValorDynamicSubquery =
+                EventoValorReverseSqlRules.isDynamicSubqueryMode(
+                  rawFeEfectivaOverride,
+                );
+            final customSubqueryBaseExpr = useEventoValorDynamicSubquery
+                ? EventoValorReverseSqlRules.extractSubqueryBaseExpr(
+                    rawFeEfectivaOverride,
+                  )
+                : null;
+            final cdEventoColIdx = result.columns.indexWhere(
+              (c) => c.name.toUpperCase() == 'CD_EVENTO',
+            );
+            final deIndiceColIdx = result.columns.indexWhere(
+              (c) => c.name.toUpperCase() == 'DE_INDICE_EVENTO',
+            );
+            final feEfectivaColIdx = result.columns.indexWhere(
+              (c) => c.name.toUpperCase() == 'FE_EFECTIVA_EVENTO',
+            );
+
+            // Columnas proyectadas en USING: las incluidas en INSERT + llaves del ON (CD_EVENTO, DE_INDICE_EVENTO, FE_EFECTIVA_EVENTO)
+            final usingColIndices = <int>[...columnsToInclude];
+            for (final keyIdx in [
+              cdEventoColIdx,
+              deIndiceColIdx,
+              feEfectivaColIdx,
+            ]) {
+              if (keyIdx >= 0 && !usingColIndices.contains(keyIdx)) {
+                usingColIndices.add(keyIdx);
+              }
+            }
+
+            // Columnas que NUNCA se actualizan en WHEN MATCHED THEN UPDATE SET:
+            // llaves del ON (ORA-38104) + las 4 columnas gestionadas por el trigger
+            const mergeOnAndProtectedCols = <String>{
+              'CD_EVENTO',
+              'DE_INDICE_EVENTO',
+              'FE_EFECTIVA_EVENTO',
+              'FE_INICIO_REGISTRO',
+              'FE_TERMINO_EVENTO',
+              'FE_TERMINO_REGISTRO',
+            };
+            final updateColIndices = columnsToInclude
+                .where(
+                  (i) => !mergeOnAndProtectedCols.contains(
+                    result.columns[i].name.toUpperCase(),
+                  ),
+                )
+                .toList();
+
+            buffer.writeln(
+              '-- EVENTOVALOR MERGE: si existe registro del mismo día (CD_EVENTO + DE_INDICE_EVENTO + TRUNC(FE_EFECTIVA_EVENTO)) hace UPDATE; si es otro día o no existe hace INSERT (trigger PROC_ACT_EVENTOVAL_FE_TERMINO).',
+            );
+
+            for (final row in result.rows) {
+              final cdEventoSql = cdEventoColIdx >= 0
+                  ? _formatSqlValue(
+                      row[cdEventoColIdx],
+                      result.columns[cdEventoColIdx].dataType,
+                    )
+                  : null;
+              final deIndiceRaw = deIndiceColIdx >= 0
+                  ? row[deIndiceColIdx]
+                  : null;
+              final deIndiceIsNull = deIndiceColIdx >= 0 && deIndiceRaw == null;
+              final deIndiceSql = deIndiceColIdx >= 0
+                  ? _formatSqlValue(
+                      deIndiceRaw,
+                      result.columns[deIndiceColIdx].dataType,
+                    )
+                  : null;
+
+              final selectCols = joinSqlItemsWrapped(
+                usingColIndices.map((i) {
+                  final colName = result.columns[i].name.toUpperCase();
+                  if (useEventoValorDynamicSubquery &&
+                      colName == 'FE_EFECTIVA_EVENTO') {
+                    final rowDateSql = _formatSqlValue(
+                      row[i],
+                      result.columns[i].dataType,
+                    );
+                    final baseDateExpr =
+                        (customSubqueryBaseExpr != null &&
+                            customSubqueryBaseExpr.isNotEmpty)
+                        ? customSubqueryBaseExpr
+                        : (rowDateSql.toUpperCase() == 'NULL'
+                              ? 'TRUNC(SYSDATE)'
+                              : rowDateSql);
+                    final subq =
+                        EventoValorReverseSqlRules.buildRuntimeEffectiveDateSubquery(
+                          tableName: tableName,
+                          baseDateExpr: baseDateExpr,
+                          cdEventoSql: cdEventoSql,
+                          deIndiceEventoSql: deIndiceSql,
+                          deIndiceIsNull: deIndiceIsNull,
+                          reuseSameDayForMerge: true,
+                        );
+                    return '$subq AS $colName';
+                  }
+                  final valExpr = normalizedSetColumns.containsKey(colName)
+                      ? normalizedSetColumns[colName]!
+                      : _formatSqlValue(row[i], result.columns[i].dataType);
+                  return '$valExpr AS $colName';
+                }),
+                firstLinePrefixLength: 'USING (SELECT '.length,
+              );
+
+              final evOnItems = <String>[];
+              if (cdEventoColIdx >= 0) {
+                evOnItems.add('T.CD_EVENTO = S.CD_EVENTO');
+              }
+              if (deIndiceColIdx >= 0) {
+                evOnItems.add(
+                  deIndiceIsNull
+                      ? 'T.DE_INDICE_EVENTO IS NULL'
+                      : 'T.DE_INDICE_EVENTO = S.DE_INDICE_EVENTO',
+                );
+              }
+              if (feEfectivaColIdx >= 0) {
+                evOnItems.add(
+                  'TRUNC(T.FE_EFECTIVA_EVENTO) = TRUNC(S.FE_EFECTIVA_EVENTO)',
+                );
+              }
+              final evOnClause = joinSqlItemsWrapped(
+                evOnItems,
+                separator: ' AND ',
+                firstLinePrefixLength: 'ON ('.length,
+              );
+
+              final updateCols = joinSqlItemsWrapped(
+                updateColIndices.map(
+                  (i) =>
+                      'T.${result.columns[i].name.toUpperCase()} = S.${result.columns[i].name.toUpperCase()}',
+                ),
+                firstLinePrefixLength: '  UPDATE SET '.length,
+              );
+              final insertCols = joinSqlItemsWrapped(
+                columnsToInclude.map(
+                  (i) => result.columns[i].name.toUpperCase(),
+                ),
+                firstLinePrefixLength: '  INSERT ('.length,
+              );
+              final insertVals = joinSqlItemsWrapped(
+                columnsToInclude.map(
+                  (i) => 'S.${result.columns[i].name.toUpperCase()}',
+                ),
+                firstLinePrefixLength: '  VALUES ('.length,
+              );
+
+              final usingLine = 'USING (SELECT $selectCols';
+              final usingSuffix =
+                  sqlLastLineLength(usingLine) + ' FROM DUAL) S'.length >
+                      kSqlPlusSafeMaxLineLength
+                  ? '\n  FROM DUAL) S'
+                  : ' FROM DUAL) S';
+
+              buffer.writeln('MERGE INTO $tableName T');
+              buffer.writeln('$usingLine$usingSuffix');
+              buffer.writeln('ON ($evOnClause)');
+              if (updateCols.isNotEmpty) {
+                buffer.writeln('WHEN MATCHED THEN');
+                buffer.writeln('  UPDATE SET $updateCols');
+              }
+              buffer.writeln('WHEN NOT MATCHED THEN');
+              buffer.writeln('  INSERT ($insertCols)');
+              buffer.writeln('  VALUES ($insertVals);');
+            }
+            break;
+          }
+
           // Cláusula ON: sólo los filtros si pkAdd == false; filtros + PKs si pkAdd == true
           final onKeys = result.columns
               .map((c) => c.name.toUpperCase())
               .where((name) => effectiveKeys.contains(name))
               .toList();
 
-          final onClause = onKeys.isNotEmpty
-              ? onKeys.map((k) => 'T.$k = S.$k').join(' AND ')
-              : 'T.${result.columns[columnsToInclude.first].name.toUpperCase()} = S.${result.columns[columnsToInclude.first].name.toUpperCase()}';
+          final onItems = onKeys.isNotEmpty
+              ? onKeys.map((k) => 'T.$k = S.$k').toList()
+              : [
+                  'T.${result.columns[allColumnIndices.first].name.toUpperCase()} = S.${result.columns[allColumnIndices.first].name.toUpperCase()}',
+                ];
+          final onClause = joinSqlItemsWrapped(
+            onItems,
+            separator: ' AND ',
+            firstLinePrefixLength: 'ON ('.length,
+          );
 
-          // Las Primary Keys y columnas usadas en el ON NUNCA se actualizan en SET
-          final updateCols = columnsToInclude
-              .where((i) {
-                final colName = result.columns[i].name.toUpperCase();
-                return !effectiveKeys.contains(colName) &&
-                    !activePks.contains(colName);
-              })
-              .map(
+          // Las Primary Keys y columnas usadas en el ON NUNCA se actualizan en SET.
+          // `table.columns` / `table.columnsByScope` restringe únicamente el UPDATE SET;
+          // tanto el USING como el WHEN NOT MATCHED THEN INSERT incluyen todas las columnas.
+          for (final row in result.rows) {
+            final updateCols = joinSqlItemsWrapped(
+              resolveUpdateColIndicesForRow(row).map(
                 (i) =>
                     'T.${result.columns[i].name.toUpperCase()} = S.${result.columns[i].name.toUpperCase()}',
-              )
-              .join(', ');
+              ),
+              firstLinePrefixLength: '  UPDATE SET '.length,
+            );
 
-          for (final row in result.rows) {
-            final selectCols = columnsToInclude
-                .map((i) {
-                  final colName = result.columns[i].name.toUpperCase();
-                  final valExpr = normalizedSetColumns.containsKey(colName)
-                      ? normalizedSetColumns[colName]!
-                      : _formatSqlValue(row[i], result.columns[i].dataType);
-                  return '$valExpr AS $colName';
-                })
-                .join(', ');
-            final insertCols = columnsToInclude
-                .map((i) => result.columns[i].name.toUpperCase())
-                .join(', ');
-            final insertVals = columnsToInclude
-                .map((i) => 'S.${result.columns[i].name.toUpperCase()}')
-                .join(', ');
+            final selectCols = joinSqlItemsWrapped(
+              allColumnIndices.map((i) {
+                final colName = result.columns[i].name.toUpperCase();
+                final valExpr = normalizedSetColumns.containsKey(colName)
+                    ? normalizedSetColumns[colName]!
+                    : _formatSqlValue(row[i], result.columns[i].dataType);
+                return '$valExpr AS $colName';
+              }),
+              firstLinePrefixLength: 'USING (SELECT '.length,
+            );
+            final insertCols = joinSqlItemsWrapped(
+              allColumnIndices.map((i) => result.columns[i].name.toUpperCase()),
+              firstLinePrefixLength: '  INSERT ('.length,
+            );
+            final insertVals = joinSqlItemsWrapped(
+              allColumnIndices.map(
+                (i) => 'S.${result.columns[i].name.toUpperCase()}',
+              ),
+              firstLinePrefixLength: '  VALUES ('.length,
+            );
+
+            final usingLine = 'USING (SELECT $selectCols';
+            final usingSuffix =
+                sqlLastLineLength(usingLine) + ' FROM DUAL) S'.length >
+                    kSqlPlusSafeMaxLineLength
+                ? '\n  FROM DUAL) S'
+                : ' FROM DUAL) S';
 
             buffer.writeln('MERGE INTO $tableName T');
-            buffer.writeln('USING (SELECT $selectCols FROM DUAL) S');
+            buffer.writeln('$usingLine$usingSuffix');
             buffer.writeln('ON ($onClause)');
             if (updateCols.isNotEmpty) {
               buffer.writeln('WHEN MATCHED THEN');
@@ -2603,33 +3705,19 @@ class DeployTicketExporterService {
     return formatSqlStringOrClob(val.toString(), isClob: isClob);
   }
 
-  /// Formatea una cadena para SQL. Si es tipo CLOB o mide más de 3000 caracteres,
-  /// la divide en trozos de hasta 3000 caracteres unidos por ` || ` con `TO_CLOB('...')`
-  /// para evitar el error `ORA-01704: literal de cadena demasiado largo`.
+  /// Formatea una cadena para SQL/SQL*Plus. Si supera [chunkSize] (en caracteres
+  /// escapados), la divide en trozos `TO_CLOB('...')` unidos en líneas separadas
+  /// con `||` para evitar `ORA-01704`, `SP2-0027` y `SP2-0341`.
   static String formatSqlStringOrClob(
     String str, {
     bool isClob = false,
-    int chunkSize = 3000,
+    int chunkSize = kSqlPlusSafeClobChunkSize,
   }) {
-    // Si la cadena excede el tamaño de fragmento, fragmentar con TO_CLOB('...')
-    if (str.length > chunkSize) {
-      final parts = <String>[];
-      for (var i = 0; i < str.length; i += chunkSize) {
-        final end = (i + chunkSize < str.length) ? i + chunkSize : str.length;
-        final chunk = str.substring(i, end).replaceAll("'", "''");
-        parts.add("TO_CLOB('$chunk')");
-      }
-      return parts.join(' || ');
-    }
-
-    final safe = str.replaceAll("'", "''");
-    // Si es CLOB de <= 3000 caracteres, envolver con TO_CLOB('...')
-    if (isClob) {
-      return "TO_CLOB('$safe')";
-    }
-
-    // Literal estándar entre comillas simples
-    return "'$safe'";
+    return formatSqlStringOrClobWrapped(
+      str,
+      isClob: isClob,
+      chunkSize: chunkSize,
+    );
   }
 
   /// Normaliza valores de fecha/hora (incluyendo ISO 8601 con 'T', zonas horarias o milisegundos)

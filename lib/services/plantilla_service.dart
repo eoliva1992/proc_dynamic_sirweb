@@ -22,6 +22,7 @@ class PlantillaService {
 
   static const String _cacheKey = 'user_plantillas_cache';
   static http.Client _client = http.Client();
+  static Duration requestTimeout = const Duration(seconds: 20);
 
   @visibleForTesting
   static void setHttpClientForTesting(http.Client? client) {
@@ -113,7 +114,9 @@ class PlantillaService {
       },
     );
 
-    final res = await _client.get(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .get(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     if (res.statusCode >= 200 && res.statusCode < 300) {
       final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
       List<dynamic> list = [];
@@ -146,7 +149,9 @@ class PlantillaService {
     try {
       final baseUrl = await getBaseUrl();
       final uri = Uri.parse('$baseUrl/${Uri.encodeComponent(id)}');
-      final res = await _client.get(uri, headers: const {'Accept': '*/*'});
+      final res = await _client
+          .get(uri, headers: const {'Accept': '*/*'})
+          .timeout(requestTimeout);
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
         if (decoded is Map<String, dynamic>) {
@@ -157,7 +162,10 @@ class PlantillaService {
         }
       }
       return null;
-    } catch (_) {
+    } catch (e) {
+      AppLog.instance.warning(
+        'Error al obtener plantilla $id desde servidor; usando caché local: $e',
+      );
       final cached = await loadCached();
       return cached.where((p) => p.id == id).firstOrNull;
     }
@@ -191,11 +199,13 @@ class PlantillaService {
           : plantilla.ownerUser.trim(),
     );
     final baseUrl = await getBaseUrl();
-    final res = await _client.post(
-      Uri.parse(baseUrl),
-      headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
-      body: jsonEncode(payload.toCreateJson()),
-    );
+    final res = await _client
+        .post(
+          Uri.parse(baseUrl),
+          headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
+          body: jsonEncode(payload.toCreateJson()),
+        )
+        .timeout(requestTimeout);
 
     if (res.statusCode >= 200 && res.statusCode < 300) {
       final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
@@ -235,11 +245,15 @@ class PlantillaService {
     final effectiveUser = currentUser.trim();
     final baseUrl = await getBaseUrl();
     final uri = Uri.parse('$baseUrl/${Uri.encodeComponent(plantilla.id)}');
-    final res = await _client.put(
-      uri,
-      headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
-      body: jsonEncode(plantilla.toUpdateJson(modifiedByUser: effectiveUser)),
-    );
+    final res = await _client
+        .put(
+          uri,
+          headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
+          body: jsonEncode(
+            plantilla.toUpdateJson(modifiedByUser: effectiveUser),
+          ),
+        )
+        .timeout(requestTimeout);
 
     if (res.statusCode >= 200 && res.statusCode < 300) {
       final dynamic decoded = jsonDecode(utf8.decode(res.bodyBytes));
@@ -285,7 +299,9 @@ class PlantillaService {
     if (!plantilla.isPersisted) return false;
     final baseUrl = await getBaseUrl();
     final uri = Uri.parse('$baseUrl/${Uri.encodeComponent(plantilla.id)}');
-    final res = await _client.delete(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .delete(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
 
     final ok = res.statusCode >= 200 && res.statusCode < 300;
     if (ok) {

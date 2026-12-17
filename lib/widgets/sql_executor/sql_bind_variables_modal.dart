@@ -293,22 +293,36 @@ class _SqlBindVariablesModalState extends State<SqlBindVariablesModal> {
                               width: 140,
                               child: Row(
                                 children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 3,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: cs.primary.withValues(alpha: 0.12),
-                                      borderRadius: BorderRadius.circular(5),
-                                    ),
-                                    child: Text(
-                                      ':$varName',
-                                      style: TextStyle(
-                                        fontFamily: 'Consolas',
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        color: cs.primary,
+                                  Flexible(
+                                    child: Tooltip(
+                                      message: ':$varName',
+                                      waitDuration: const Duration(
+                                        milliseconds: 400,
+                                      ),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 3,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: cs.primary.withValues(
+                                            alpha: 0.12,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            5,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          ':$varName',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontFamily: 'Consolas',
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: cs.primary,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -337,27 +351,32 @@ class _SqlBindVariablesModalState extends State<SqlBindVariablesModal> {
                                   width: 0.8,
                                 ),
                               ),
-                              child: DropdownButtonHideUnderline(
-                                child: DropdownButton<String>(
-                                  value: currentType,
-                                  isDense: true,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: cs.onSurface,
+                              child: Tooltip(
+                                message: 'Tipo de dato Oracle para :$varName',
+                                child: DropdownButtonHideUnderline(
+                                  child: DropdownButton<String>(
+                                    value: currentType,
+                                    isDense: true,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onSurface,
+                                    ),
+                                    items: [
+                                      for (final t in _tiposOracle)
+                                        DropdownMenuItem(
+                                          value: t,
+                                          child: Text(t),
+                                        ),
+                                    ],
+                                    onChanged: (newVal) {
+                                      if (newVal != null) {
+                                        setState(
+                                          () => _types[varName] = newVal,
+                                        );
+                                      }
+                                    },
                                   ),
-                                  items: [
-                                    for (final t in _tiposOracle)
-                                      DropdownMenuItem(
-                                        value: t,
-                                        child: Text(t),
-                                      ),
-                                  ],
-                                  onChanged: (newVal) {
-                                    if (newVal != null) {
-                                      setState(() => _types[varName] = newVal);
-                                    }
-                                  },
                                 ),
                               ),
                             ),

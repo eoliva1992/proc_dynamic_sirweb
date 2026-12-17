@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,6 +19,7 @@ import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/devops_markdown_editor
 
 Map<String, dynamic> _detailPayload({
   int id = 301,
+  String? project,
   String workItemType = 'Solicitud Mesa Ayuda',
   String state = 'Prueba',
   String? certValue = '<p>Pendiente de evidencia QA</p>',
@@ -26,6 +28,7 @@ Map<String, dynamic> _detailPayload({
     'summary': {
       'id': id,
       'rev': 7,
+      'project': ?project,
       'workItemType': workItemType,
       'title': 'Pase rápido #$id',
       'state': state,
@@ -425,6 +428,271 @@ void main() {
   );
 
   testWidgets(
+    'showAzureDevOpsCertificationDialog sube imagen inline por /adjuntos/subir propagando project sin alterar expectedRev del PATCH',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      String? uploadBody;
+      Map<String, dynamic>? sentPatchBody;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/303/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _metadataPayload(workItemType: 'Solicitud Mesa Ayuda'),
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/303')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _detailPayload(id: 303, project: 'CoreSalud'),
+              }),
+              200,
+            );
+          }
+          if (req.method == 'POST' &&
+              req.url.path.endsWith('/adjuntos/subir')) {
+            uploadBody = latin1.decode(req.bodyBytes);
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'message': "Archivo 'evidencia.png' subido exitosamente.",
+                'data': {
+                  'id': 'att-cert-1',
+                  'fileName': 'evidencia.png',
+                  'url':
+                      'https://dev.azure.com/org/CoreSalud/_apis/wit/attachments/att-cert-1',
+                  'size': 4,
+                  'comment': null,
+                  'relationIndex': -1,
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'PATCH' &&
+              req.url.path.endsWith('/workitems/303')) {
+            sentPatchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 303,
+                  'rev': 8,
+                  'project': 'CoreSalud',
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'title': 'Pase rápido #303',
+                  'state': 'Prueba',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsCertificationDialog(
+                      ctx,
+                      workItemId: 303,
+                      workItemTitle: 'Pase rápido #303',
+                      workItemType: 'Solicitud Mesa Ayuda',
+                    );
+                  },
+                  child: const Text('Abrir certificación'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir certificación'));
+      await tester.pumpAndSettle();
+
+      final editor = tester.widget<DevOpsMarkdownEditor>(
+        find.byType(DevOpsMarkdownEditor),
+      );
+      expect(editor.onUploadImage, isNotNull);
+
+      final url = await editor.onUploadImage!(
+        'evidencia.png',
+        Uint8List.fromList([137, 80, 78, 71]),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        url,
+        'https://dev.azure.com/org/CoreSalud/_apis/wit/attachments/att-cert-1',
+      );
+      expect(uploadBody, contains('name="project"'));
+      expect(uploadBody, contains('CoreSalud'));
+      expect(uploadBody, contains('name="workItemId"'));
+      expect(uploadBody, contains('303'));
+
+      final certField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(
+        certField,
+        'Evidencia adjunta: ![evidencia]($url)',
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Guardar certificación'));
+      await tester.pumpAndSettle();
+
+      expect(sentPatchBody, isNotNull);
+      // /adjuntos/subir no modifica el Work Item, por lo que rev sigue siendo 7.
+      expect(sentPatchBody!['expectedRev'], 7);
+      final campos =
+          sentPatchBody!['camposAdicionalesJson'] as Map<String, dynamic>;
+      expect(
+        campos['Custom.Certificacion'],
+        contains(
+          '<img src="https://dev.azure.com/org/CoreSalud/_apis/wit/attachments/att-cert-1" alt="evidencia"',
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsCertificationDialog convierte imagen pegada a HTML aunque metadata de Custom.Certification venga sin type html',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Map<String, dynamic>? sentPatchBody;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/309/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'states': [
+                    {
+                      'name': 'Prueba',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [
+                    {
+                      'referenceName': 'Custom.Certification',
+                      'name': 'Certification',
+                      'type': 'plainText',
+                      'alwaysRequired': false,
+                      'allowedValues': [],
+                    },
+                  ],
+                },
+              }),
+              200,
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/309')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _detailPayload(id: 309, project: 'SirWeb'),
+              }),
+              200,
+            );
+          }
+          if (req.method == 'PATCH' &&
+              req.url.path.endsWith('/workitems/309')) {
+            sentPatchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'id': 309,
+                  'rev': 8,
+                  'project': 'SirWeb',
+                  'workItemType': 'Solicitud Mesa Ayuda',
+                  'title': 'Pase #309',
+                  'state': 'Prueba',
+                },
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsCertificationDialog(
+                      ctx,
+                      workItemId: 309,
+                      workItemTitle: 'Pase #309',
+                      workItemType: 'Solicitud Mesa Ayuda',
+                    );
+                  },
+                  child: const Text('Abrir certificación 309'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir certificación 309'));
+      await tester.pumpAndSettle();
+
+      const imgUrl =
+          'https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-309?fileName=captura.png';
+      final certField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(certField, '![captura.png]($imgUrl)');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Guardar certificación'));
+      await tester.pumpAndSettle();
+
+      expect(sentPatchBody, isNotNull);
+      final campos =
+          sentPatchBody!['camposAdicionalesJson'] as Map<String, dynamic>;
+      expect(
+        campos['Custom.Certification'],
+        contains('<img src="$imgUrl" alt="captura.png"'),
+      );
+      expect(campos['Custom.Certification'], isNot(contains('![captura.png]')));
+    },
+  );
+
+  testWidgets(
     'DeployTicketCardMenu muestra Cambiar estado y condiciona Certificación según callback',
     (tester) async {
       final ticket = DeployTicket(
@@ -648,6 +916,123 @@ void main() {
 
       expect(find.text('2 mensajes'), findsOneWidget);
       expect(find.text('Erick Oliva'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsCommentsDialog exige confirmación antes de eliminar y refresca histórico al confirmar',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      int deleteCalls = 0;
+      int? deletedCommentId;
+      bool mutatedCalled = false;
+      final commentsStore = <Map<String, dynamic>>[
+        {
+          'id': 11,
+          'text': '<p>Comentario de Ana QA</p>',
+          'createdBy': 'Ana QA',
+          'createdByEmail': 'ana@empresa.com',
+          'createdDate': '2026-12-05T10:00:00Z',
+        },
+        {
+          'id': 12,
+          'text': '<p>Comentario propio a eliminar</p>',
+          'createdBy': 'Elvis Oliva',
+          'createdByEmail': 'eoliva@empresa.com',
+          'createdDate': '2026-12-06T11:00:00Z',
+        },
+      ];
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/306')) {
+            final payload = _detailPayload(id: 306);
+            payload['comments'] = List<Map<String, dynamic>>.from(
+              commentsStore,
+            );
+            return http.Response(
+              jsonEncode({'success': true, 'data': payload}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'DELETE' &&
+              req.url.path.contains('/workitems/306/comentarios/')) {
+            deleteCalls++;
+            deletedCommentId = int.tryParse(req.url.pathSegments.last);
+            commentsStore.removeWhere((c) => c['id'] == deletedCommentId);
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'deleted': true},
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsCommentsDialog(
+                      ctx,
+                      workItemId: 306,
+                      ticketDespliegueId: 'tk-306',
+                      onMutated: () => mutatedCalled = true,
+                    );
+                  },
+                  child: const Text('Abrir comentarios 306'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir comentarios 306'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('2 mensajes'), findsOneWidget);
+      final deleteButtons = find.byTooltip('Eliminar comentario');
+      expect(deleteButtons, findsNWidgets(2));
+
+      // 1) Abrir confirmación en comentario de otro autor y cancelar → no debe llamar DELETE
+      await tester.tap(deleteButtons.first);
+      await tester.pumpAndSettle();
+      expect(find.text('Eliminar comentario'), findsOneWidget);
+      expect(
+        find.textContaining('Este comentario pertenece a otro usuario'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+
+      expect(deleteCalls, 0);
+      expect(find.text('2 mensajes'), findsOneWidget);
+
+      // 2) Abrir confirmación en el segundo comentario y confirmar → debe llamar DELETE y refrescar
+      await tester.tap(deleteButtons.last);
+      await tester.pumpAndSettle();
+      expect(find.text('Eliminar comentario'), findsOneWidget);
+      await tester.tap(find.text('Eliminar'));
+      await tester.pumpAndSettle();
+
+      expect(deleteCalls, 1);
+      expect(deletedCommentId, 12);
+      expect(mutatedCalled, isTrue);
+      expect(find.text('1 mensaje'), findsOneWidget);
+      expect(find.textContaining('Comentario propio a eliminar'), findsNothing);
     },
   );
 

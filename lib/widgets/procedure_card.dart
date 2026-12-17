@@ -4,15 +4,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/procedimiento.dart';
 import '../providers/procedimientos_provider.dart';
-import '../services/backup_service.dart';
 import '../services/favorites_service.dart';
+import '../services/notification_service.dart';
 import 'app_toast.dart';
 import 'code_editor_panel.dart' show showEjecutarProcedimientoWindow;
 import 'config_badge.dart';
+import 'dynamic_backup_dialog.dart';
 import 'procedure_env_status_dialog.dart';
+import 'procedure_technical_details_dialog.dart';
+import 'usuario_dialog.dart';
 
 class ProcedureCard extends StatefulWidget {
   final Procedimiento procedimiento;
+  final String? ambiente;
   final VoidCallback onTap;
   final VoidCallback? onOpenInNewTab;
   final VoidCallback? onViewSource;
@@ -22,6 +26,7 @@ class ProcedureCard extends StatefulWidget {
   const ProcedureCard({
     super.key,
     required this.procedimiento,
+    this.ambiente,
     required this.onTap,
     this.onOpenInNewTab,
     this.onViewSource,
@@ -174,22 +179,27 @@ class _ProcedureCardState extends State<ProcedureCard> {
   }
 
   Future<void> _backupProcedure() async {
-    try {
-      final savedPath = await BackupService.exportar(
-        widget.procedimiento,
-        procedimientosProvider.ambiente,
-        procedimientosProvider.cdUsuario,
+    if (procedimientosProvider.cdUsuario.trim().isEmpty) {
+      await showUsuarioDialog(
+        context,
+        onSaved: () {
+          if (procedimientosProvider.cdUsuario.isNotEmpty) {
+            NotificationService.instance.updateUser(
+              procedimientosProvider.cdUsuario,
+            );
+          }
+          unawaited(_backupProcedure());
+        },
       );
-      if (savedPath == null || !mounted) return;
-      AppToast.successWithAction(
-        'Backup exportado correctamente',
-        detail: savedPath,
-        actionLabel: 'Abrir ubicación',
-        onAction: () => unawaited(BackupService.revealInExplorer(savedPath)),
-      );
-    } catch (e) {
-      AppToast.error('Error al exportar backup: $e');
+      return;
     }
+
+    await showDynamicBackupDialog(
+      context,
+      procedimiento: widget.procedimiento,
+      ambiente: widget.ambiente ?? procedimientosProvider.ambiente,
+      cdUsuario: procedimientosProvider.cdUsuario,
+    );
   }
 
   /// Abre la ventana de ejecución desde la consulta.
@@ -216,12 +226,34 @@ class _ProcedureCardState extends State<ProcedureCard> {
     );
   }
 
+  void _showTechnicalDetails() {
+    unawaited(
+      showProcedureTechnicalDetailsDialog(
+        context,
+        procedimiento: widget.procedimiento,
+        ambiente: procedimientosProvider.ambiente,
+        onOpenInEditor: widget.onTap,
+        onStatusChanged: widget.onStatusChanged,
+      ),
+    );
+  }
+
   void _showContextMenu(TapUpDetails details) {
     final pos = details.globalPosition;
     showMenu<_CardAction>(
       context: context,
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
+        const PopupMenuItem(
+          value: _CardAction.technicalDetails,
+          child: Row(
+            children: [
+              Icon(Icons.info_outline_rounded, size: 14),
+              SizedBox(width: 8),
+              Text('Detalles técnicos', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
         const PopupMenuItem(
           value: _CardAction.viewSource,
           child: Row(
@@ -300,6 +332,7 @@ class _ProcedureCardState extends State<ProcedureCard> {
       ],
     ).then((action) {
       if (!mounted) return;
+      if (action == _CardAction.technicalDetails) _showTechnicalDetails();
       if (action == _CardAction.viewSource) widget.onViewSource?.call();
       if (action == _CardAction.envStatus) _showEnvStatus();
       if (action == _CardAction.ejecutar) _ejecutarProcedimiento();
@@ -478,6 +511,25 @@ class _ProcedureCardState extends State<ProcedureCard> {
                         duration: const Duration(milliseconds: 150),
                         opacity: _hovered ? 1.0 : 0.25,
                         child: Tooltip(
+                          message: 'Detalles técnicos',
+                          child: InkWell(
+                            onTap: _showTechnicalDetails,
+                            borderRadius: BorderRadius.circular(4),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: Icon(
+                                Icons.info_outline_rounded,
+                                size: 14,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      AnimatedOpacity(
+                        duration: const Duration(milliseconds: 150),
+                        opacity: _hovered ? 1.0 : 0.25,
+                        child: Tooltip(
                           message: 'Estado en todos los ambientes',
                           child: InkWell(
                             onTap: _showEnvStatus,
@@ -642,6 +694,7 @@ class _FavStar extends StatelessWidget {
 }
 
 enum _CardAction {
+  technicalDetails,
   viewSource,
   envStatus,
   ejecutar,

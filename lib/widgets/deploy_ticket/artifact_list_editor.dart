@@ -650,6 +650,23 @@ class _ArtifactListEditorState extends State<ArtifactListEditor> {
                                     ),
                                   ),
                                   const SizedBox(width: 4),
+                                  if (widget.onItemTap != null) ...[
+                                    Tooltip(
+                                      message: 'Abrir "$item"',
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(12),
+                                        onTap: () => widget.onItemTap!(item),
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(2),
+                                          child: Icon(
+                                            Icons.open_in_new_rounded,
+                                            size: 13,
+                                            color: widget.color,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                   Tooltip(
                                     message: 'Copiar "$item"',
                                     child: InkWell(

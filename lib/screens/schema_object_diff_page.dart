@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, LogicalKeyboardKey;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/app_log.dart';
 import '../services/backup_service.dart';
@@ -130,6 +131,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     _error = null;
     _sourceMissing = false;
     _targetMissing = false;
+    _editSide = DiffEditSide.none;
   }
 
   Future<String?> _fetchObjectStatus(String ambiente) async {
@@ -201,6 +203,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   bool get _isPackage => widget.objectType == 'PACKAGE';
 
   // ── Compilación ────────────────────────────────────────────────────────────
+  bool _errorsExpanded = false;
   bool _compiling = false;
   List<({int line, int position, String text, String attribute})>
   _compilationErrors = [];
@@ -572,6 +575,8 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       _loading = true;
       _error = null;
       _sourceMissing = false;
+      // Al comparar se oculta el modo edición para maximizar el espacio del diff.
+      _editSide = DiffEditSide.none;
       _targetMissing = false;
     });
     try {
@@ -614,6 +619,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
         _targetData = tgtData;
         _sourceCode = src;
         _modifiedText = tgt;
+        _editSide = DiffEditSide.none;
         _currentOriginal = src;
         _history.clear();
         _loading = false;
@@ -1331,6 +1337,12 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     searchQuery: _searchQuery,
     editableSide: _editSide,
     onEditLine: _editLine,
+    leftTitle:
+        'ORIGEN · $_sourceAmbiente${_sourceStatus != null ? ' ($_sourceStatus)' : ''}',
+    rightTitle:
+        'DESTINO · $_targetAmbiente${_targetStatus != null ? ' ($_targetStatus)' : ''}',
+    leftAccentColor: AmbienteSelector.colorForAmbiente(_sourceAmbiente),
+    rightAccentColor: AmbienteSelector.colorForAmbiente(_targetAmbiente),
   );
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1456,17 +1468,23 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                   duration: _anim,
                   curve: Curves.easeOutCubic,
                   decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1E1E1E) : Colors.white,
+                    color: isDark ? cs.surfaceContainerHigh : cs.surface,
                     borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 12),
+                      _maximized ? 6 : (_minimized ? 8 : 14),
+                    ),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(
+                        alpha: isDark ? 0.35 : 0.60,
+                      ),
+                      width: 1.0,
                     ),
                     boxShadow: [
                       BoxShadow(
                         color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.18,
+                          alpha: isDark ? 0.55 : 0.18,
                         ),
-                        blurRadius: _minimized ? 16 : 40,
-                        offset: Offset(0, _minimized ? 4 : 16),
+                        blurRadius: _minimized ? 16 : 36,
+                        offset: Offset(0, _minimized ? 4 : 14),
                       ),
                     ],
                   ),
@@ -1602,7 +1620,8 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   // ── Barra de título (arrastrable) ──────────────────────────────────────────
 
   Widget _buildHeader(bool isDark, ColorScheme cs) {
-    final divColor = cs.outlineVariant;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
+    final hasDiff = _sourceCode != null && _error == null && !_loading;
 
     return MouseRegion(
       cursor: (_maximized || _minimized)
@@ -1623,7 +1642,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
               height: _kHeaderH,
               // Sin padding a la derecha: los botones de ventana deben quedar
               // pegados al borde, como en una ventana nativa.
-              padding: const EdgeInsets.fromLTRB(10, 0, 0, 0),
+              padding: const EdgeInsets.fromLTRB(12, 0, 0, 0),
               decoration: BoxDecoration(
                 color: isDark
                     ? const Color(0xFF161B22)
@@ -1634,14 +1653,6 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
               ),
               child: Row(
                 children: [
-                  // Título: un único hijo flexible que absorbe todo el espacio
-                  // libre. (Si se usara `Flexible` + `Spacer` ambos se
-                  // repartirían el espacio y el sobrante del título quedaría
-                  // sin asignar, despegando los botones del borde derecho.)
-                  //
-                  // El doble clic (maximizar) se limita a esta zona: si
-                  // cubriera los botones, su `onTap` esperaría el timeout del
-                  // doble clic (~300 ms) antes de responder.
                   Expanded(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
@@ -1650,6 +1661,26 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                           : _toggleMaximized,
                       child: Row(
                         children: [
+                          Container(
+                            width: 24,
+                            height: 24,
+                            decoration: BoxDecoration(
+                              color: cs.primary.withValues(
+                                alpha: isDark ? 0.18 : 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: cs.primary.withValues(alpha: 0.35),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: Icon(
+                              Icons.difference_rounded,
+                              size: 14,
+                              color: cs.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
                           if (!compact && !_minimized) ...[
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -1657,20 +1688,20 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.blue.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(4),
+                                color: cs.primary.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(5),
                                 border: Border.all(
-                                  color: Colors.blue.shade400,
+                                  color: cs.primary.withValues(alpha: 0.35),
                                   width: 0.8,
                                 ),
                               ),
                               child: Text(
                                 'SCHEMA DIFF',
                                 style: TextStyle(
-                                  color: Colors.blue.shade400,
+                                  color: cs.primary,
                                   fontSize: 9,
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 0.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.6,
                                 ),
                               ),
                             ),
@@ -1679,22 +1710,32 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                           Flexible(
                             child: Text(
                               widget.objectName,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.15,
+                                color: cs.onSurface,
                               ),
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
+                              horizontal: 6,
+                              vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: cs.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(3),
+                              color: isDark
+                                  ? cs.surfaceContainerHighest.withValues(
+                                      alpha: 0.65,
+                                    )
+                                  : cs.surfaceContainerHigh,
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: cs.outlineVariant.withValues(alpha: 0.5),
+                                width: 0.7,
+                              ),
                             ),
                             child: Text(
                               widget.objectType + _bodyNote,
@@ -1702,9 +1743,65 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                                 fontSize: 10,
                                 color: cs.onSurfaceVariant,
                                 fontWeight: FontWeight.w600,
+                                letterSpacing: 0.3,
                               ),
                             ),
                           ),
+                          if (hasDiff && !compact && !_minimized) ...[
+                            const SizedBox(width: 8),
+                            ListenableBuilder(
+                              listenable: _diffCtrl,
+                              builder: (_, _) {
+                                final tot = _diffCtrl.totalHunks;
+                                final identical =
+                                    tot == 0 && _missingAmbiente == null;
+                                final badgeColor = identical
+                                    ? (isDark
+                                          ? const Color(0xFF3FB950)
+                                          : const Color(0xFF1A7F37))
+                                    : cs.primary;
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: badgeColor.withValues(
+                                      alpha: isDark ? 0.16 : 0.10,
+                                    ),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: badgeColor.withValues(alpha: 0.38),
+                                      width: 0.7,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        identical
+                                            ? Icons.check_circle_rounded
+                                            : Icons.compare_arrows_rounded,
+                                        size: 11,
+                                        color: badgeColor,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        identical
+                                            ? 'Idénticos'
+                                            : '$tot ${tot == 1 ? 'cambio' : 'cambios'}',
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          color: badgeColor,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -1758,9 +1855,11 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       SegmentedButton<String>(
         style: SegmentedButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 10),
-          minimumSize: const Size(0, 26),
+          minimumSize: const Size(0, 28),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          textStyle: const TextStyle(fontSize: 11),
+          visualDensity: VisualDensity.compact,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          textStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
         ),
         showSelectedIcon: false,
         segments: const [
@@ -1772,33 +1871,69 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       ),
       const SizedBox(width: 8),
     ],
-    // Comparar
+    // Comparar / Recomparar
     Tooltip(
       message: compact
           ? 'Volver a comparar  ($_sourceAmbiente vs $_targetAmbiente)'
-          : '',
-      child: FilledButton.icon(
-        onPressed: _loading ? null : _load,
-        icon: _loading
-            ? const SizedBox(
-                width: 12,
-                height: 12,
-                child: CircularProgressIndicator(
-                  strokeWidth: 1.5,
-                  color: Colors.white,
+          : 'Comparar $_sourceAmbiente vs $_targetAmbiente',
+      child: compact
+          ? FilledButton.tonalIcon(
+              onPressed: _loading ? null : _load,
+              icon: _loading
+                  ? SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.5,
+                        color: cs.primary,
+                      ),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 14),
+              label: const Text(
+                'Recomparar',
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+              ),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
                 ),
-              )
-            : const Icon(Icons.compare_arrows, size: 13),
-        label: Text(
-          compact ? 'Recomparar' : 'Comparar',
-          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-        ),
-        style: FilledButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          minimumSize: const Size(0, 32),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-      ),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+            )
+          : FilledButton.icon(
+              onPressed: _loading ? null : _load,
+              icon: _loading
+                  ? const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.5,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.compare_arrows_rounded, size: 15),
+              label: const Text(
+                'Comparar',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
+                minimumSize: const Size(0, 32),
+                elevation: 0,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+            ),
     ),
   ];
 
@@ -1806,25 +1941,40 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   Widget _swapButton(ColorScheme cs) => Tooltip(
     message: 'Intercambiar origen y destino',
     child: InkWell(
-      borderRadius: BorderRadius.circular(4),
+      borderRadius: BorderRadius.circular(6),
       onTap: _swapAmbientes,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 7),
-        child: Icon(Icons.swap_horiz, size: 18, color: cs.onSurfaceVariant),
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.all(5),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: cs.outlineVariant.withValues(alpha: 0.55),
+            width: 0.8,
+          ),
+        ),
+        child: Icon(
+          Icons.swap_horiz_rounded,
+          size: 16,
+          color: cs.onSurfaceVariant,
+        ),
       ),
     ),
   );
 
   Widget _buildSearchControl(ColorScheme cs) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final matches = _searchMatches;
     final count = matches.length;
     final position = count == 0 ? 0 : _searchIndex + 1;
+    final hasQuery = _searchQuery.trim().isNotEmpty;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         SizedBox(
-          width: 170,
-          height: 30,
+          width: 175,
+          height: 28,
           child: TextField(
             controller: _searchCtrl,
             focusNode: _searchFocusNode,
@@ -1833,45 +1983,104 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
               _moveSearch(1);
               _searchFocusNode.requestFocus();
             },
-            style: const TextStyle(fontSize: 11),
+            style: const TextStyle(fontSize: 11.5),
             decoration: InputDecoration(
               isDense: true,
-              hintText: 'Buscar en comparar',
-              hintStyle: const TextStyle(fontSize: 11),
-              prefixIcon: const Icon(Icons.search, size: 15),
-              suffixIcon: _searchQuery.isEmpty
+              filled: true,
+              fillColor: isDark
+                  ? cs.surfaceContainerHighest.withValues(alpha: 0.40)
+                  : cs.surface,
+              hintText: 'Buscar en diff...',
+              hintStyle: TextStyle(
+                fontSize: 11,
+                color: cs.onSurfaceVariant.withValues(alpha: 0.6),
+              ),
+              prefixIcon: Icon(
+                Icons.search_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+              prefixIconConstraints: const BoxConstraints(
+                minWidth: 28,
+                minHeight: 28,
+              ),
+              suffixIcon: !hasQuery
                   ? null
-                  : IconButton(
-                      tooltip: 'Limpiar búsqueda',
-                      onPressed: () {
+                  : InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () {
                         _searchCtrl.clear();
                         _setSearchQuery('');
                       },
-                      icon: const Icon(Icons.close, size: 14),
-                      visualDensity: VisualDensity.compact,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 13,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
                     ),
-              contentPadding: const EdgeInsets.symmetric(horizontal: 7),
-              border: const OutlineInputBorder(),
+              suffixIconConstraints: const BoxConstraints(
+                minWidth: 24,
+                minHeight: 24,
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 8,
+                vertical: 6,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.6),
+                ),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(
+                  color: cs.outlineVariant.withValues(
+                    alpha: isDark ? 0.45 : 0.70,
+                  ),
+                ),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: cs.primary, width: 1.4),
+              ),
             ),
           ),
         ),
-        if (_searchQuery.trim().isNotEmpty) ...[
-          const SizedBox(width: 4),
-          Text(
-            '$position/$count',
-            style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+        if (hasQuery) ...[
+          const SizedBox(width: 5),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            decoration: BoxDecoration(
+              color: (count == 0 ? cs.error : cs.primary).withValues(
+                alpha: 0.12,
+              ),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              '$position/$count',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                fontFamily: 'Consolas',
+                color: count == 0 ? cs.error : cs.primary,
+              ),
+            ),
           ),
-          IconButton(
+          _tbBtn(
             tooltip: 'Coincidencia anterior',
-            onPressed: count == 0 ? null : () => _moveSearch(-1),
-            icon: const Icon(Icons.keyboard_arrow_up, size: 16),
-            visualDensity: VisualDensity.compact,
+            icon: Icons.keyboard_arrow_up_rounded,
+            size: 16,
+            onTap: count == 0 ? () {} : () => _moveSearch(-1),
           ),
-          IconButton(
+          _tbBtn(
             tooltip: 'Siguiente coincidencia',
-            onPressed: count == 0 ? null : () => _moveSearch(1),
-            icon: const Icon(Icons.keyboard_arrow_down, size: 16),
-            visualDensity: VisualDensity.compact,
+            icon: Icons.keyboard_arrow_down_rounded,
+            size: 16,
+            onTap: count == 0 ? () {} : () => _moveSearch(1),
           ),
         ],
       ],
@@ -2027,47 +2236,208 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
 
   /// Contenido bajo la toolbar: carga, error, placeholder o el visor de diff.
   Widget _buildContent(bool isDark, ColorScheme cs) {
+    final srcColor = AmbienteSelector.colorForAmbiente(_sourceAmbiente);
+    final tgtColor = AmbienteSelector.colorForAmbiente(_targetAmbiente);
     if (_loading) {
-      return const Center(
-        child: CircularProgressIndicator(color: Color(0xFF0078D4)),
+      return Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          decoration: BoxDecoration(
+            color: isDark
+                ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                : cs.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 26,
+                height: 26,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.5,
+                  color: cs.primary,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Comparando ${widget.objectName}',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _sourceAmbiente,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: srcColor,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Icon(
+                      Icons.compare_arrows_rounded,
+                      size: 14,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  Text(
+                    _targetAmbiente,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: tgtColor,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       );
     }
     if (_error != null) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.info_outline, size: 36, color: Colors.orange.shade400),
-            const SizedBox(height: 10),
-            Text(_error!, style: TextStyle(color: cs.onSurface, fontSize: 13)),
-          ],
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 440),
+          margin: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(22),
+          decoration: BoxDecoration(
+            color: isDark
+                ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                : cs.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: Colors.orange.shade400.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: Colors.orange.shade400.withValues(alpha: 0.14),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.warning_amber_rounded,
+                  size: 24,
+                  color: Colors.orange.shade400,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: cs.onSurface,
+                  fontSize: 13,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.tonalIcon(
+                key: const ValueKey('schema_diff_retry_btn'),
+                onPressed: _load,
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: const Text('Reintentar'),
+                style: FilledButton.styleFrom(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
     if (_sourceCode == null) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.compare_arrows,
-              size: 48,
-              color: cs.onSurfaceVariant.withValues(alpha: 0.35),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+          decoration: BoxDecoration(
+            color: isDark
+                ? cs.surfaceContainerHighest.withValues(alpha: 0.28)
+                : cs.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.6),
             ),
-            const SizedBox(height: 12),
-            Text(
-              'Seleccioná el ambiente y presioná Comparar',
-              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              _objectTypeName,
-              style: TextStyle(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.55),
-                fontSize: 11,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 52,
+                height: 52,
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: isDark ? 0.16 : 0.10),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: cs.primary.withValues(alpha: 0.30)),
+                ),
+                child: Icon(
+                  Icons.compare_arrows_rounded,
+                  size: 26,
+                  color: cs.primary,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 14),
+              Text(
+                'Listo para comparar',
+                style: TextStyle(
+                  color: cs.onSurface,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Seleccioná los ambientes arriba y presioná Comparar para inspeccionar diferencias.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: cs.onSurfaceVariant,
+                  fontSize: 12.5,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHigh.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Text(
+                  '$_sourceAmbiente → $_targetAmbiente · $_objectTypeName',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -2080,7 +2450,16 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
         Expanded(
           child: Column(
             children: [
+              if (_editSide != DiffEditSide.none)
+                _buildEditingBanner(isDark, cs),
               if (_missingAmbiente != null) _buildMissingBanner(isDark, cs),
+              if (_missingAmbiente == null)
+                ListenableBuilder(
+                  listenable: _diffCtrl,
+                  builder: (_, _) => _diffCtrl.totalHunks == 0
+                      ? _buildIdenticalBanner(isDark, cs)
+                      : const SizedBox.shrink(),
+                ),
               Expanded(child: _buildDiffViewer()),
               if (_compilationErrors.isNotEmpty) _buildErrorsPanel(isDark, cs),
             ],
@@ -2090,28 +2469,152 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     );
   }
 
-  /// Aviso cuando el objeto existe en un ambiente pero no en el otro, con la
-  /// acción para transferirlo (crearlo) en el ambiente donde falta.
-  Widget _buildMissingBanner(bool isDark, ColorScheme cs) {
-    final destino = _missingAmbiente!;
-    final accent = Colors.orange.shade400;
+  /// Banner compacto que solo aparece cuando el usuario entra explícitamente
+  /// en modo edición. Al presionar Comparar/Recomparar se oculta automáticamente.
+  Widget _buildEditingBanner(bool isDark, ColorScheme cs) {
+    final isSource = _editSide == DiffEditSide.source;
+    final amb = isSource ? _sourceAmbiente : _targetAmbiente;
+    final role = isSource ? 'ORIGEN' : 'DESTINO';
+    final accent = AmbienteSelector.colorForAmbiente(amb);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: accent.withValues(alpha: isDark ? 0.10 : 0.14),
+        color: accent.withValues(alpha: isDark ? 0.14 : 0.09),
         border: Border(
-          bottom: BorderSide(color: accent.withValues(alpha: 0.4)),
+          bottom: BorderSide(color: accent.withValues(alpha: 0.35)),
         ),
       ),
       child: Row(
         children: [
-          Icon(Icons.info_outline, size: 16, color: accent),
+          Icon(Icons.edit_note_rounded, size: 16, color: accent),
           const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Modo edición activo en $role ($amb) · Editá cualquier línea y presioná Enter para confirmar.',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: cs.onSurface,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 10),
+          FilledButton.tonalIcon(
+            onPressed: _stopEditing,
+            icon: const Icon(Icons.check_rounded, size: 14),
+            label: const Text(
+              'Listo',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+            ),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              minimumSize: const Size(0, 26),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(6),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Confirmación discreta cuando ambos ambientes son idénticos en la vista actual.
+  Widget _buildIdenticalBanner(bool isDark, ColorScheme cs) {
+    final okColor = isDark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37);
+    final canSwitchPart =
+        _isPackage && (_sourceData?.body?.isNotEmpty ?? false);
+    final otherPart = _part == 'BODY' ? 'SPEC' : 'BODY';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: okColor.withValues(alpha: isDark ? 0.12 : 0.08),
+        border: Border(
+          bottom: BorderSide(color: okColor.withValues(alpha: 0.32)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.check_circle_outline_rounded, size: 15, color: okColor),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _focusedProcName != null
+                  ? 'Sin diferencias en $_focusedProcName entre $_sourceAmbiente y $_targetAmbiente.'
+                  : 'Sin diferencias entre $_sourceAmbiente y $_targetAmbiente en esta vista.',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: okColor,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (canSwitchPart) ...[
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: () => _switchPart(otherPart),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                minimumSize: const Size(0, 24),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                'Ver $otherPart',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: okColor,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Aviso cuando el objeto existe en un ambiente pero no en el otro, con la
+  /// acción para transferirlo (crearlo) en el ambiente donde falta.
+  Widget _buildMissingBanner(bool isDark, ColorScheme cs) {
+    final destino = _missingAmbiente!;
+    final accent = isDark ? Colors.amber.shade300 : Colors.amber.shade800;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: isDark
+            ? Colors.amber.shade900.withValues(alpha: 0.25)
+            : Colors.amber.shade50.withValues(alpha: 0.90),
+        border: Border(
+          bottom: BorderSide(
+            color: (isDark ? Colors.amber.shade700 : Colors.amber.shade300)
+                .withValues(alpha: 0.6),
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Icon(Icons.info_outline_rounded, size: 15, color: accent),
+          ),
+          const SizedBox(width: 10),
           Expanded(
             child: Text(
               '$_objectTypeName ${widget.objectName} no existe en $destino. '
               'Podés transferirlo desde $_presentAmbiente.',
-              style: TextStyle(color: cs.onSurface, fontSize: 12),
+              style: TextStyle(
+                color: cs.onSurface,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
           const SizedBox(width: 12),
@@ -2129,12 +2632,19 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                 : const Icon(Icons.cloud_upload_outlined, size: 14),
             label: Text(
               _transferring ? 'Transfiriendo…' : 'Transferir a $destino',
-              style: const TextStyle(fontSize: 11),
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
             ),
             style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               minimumSize: Size.zero,
+              elevation: 0,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
             ),
           ),
         ],
@@ -2232,31 +2742,37 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     Color srcColor,
     Color tgtColor,
   ) {
-    final divColor = cs.outlineVariant;
+    final divColor = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
     final hasDiff = _sourceCode != null && _error == null && !_loading;
+    final primaryBarBg = isDark
+        ? const Color(0xFF151A21)
+        : const Color(0xFFF8FAFC);
+    final secondaryBarBg = isDark
+        ? const Color(0xFF11161D)
+        : const Color(0xFFF1F5F9);
 
-    // Sin comparación cargada: toolbar reducida con sólo los controles para
-    // lanzar la comparación.
+    // Sin comparación cargada: barra limpia con los selectores de ambiente y Comparar.
     if (!hasDiff) {
       return Container(
-        height: 42,
+        height: 46,
         decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF151A21) : const Color(0xFFF8FAFC),
-          border: Border(
-            top: BorderSide(color: divColor.withValues(alpha: 0.55)),
-            bottom: BorderSide(color: divColor),
-          ),
+          color: primaryBarBg,
+          border: Border(bottom: BorderSide(color: divColor)),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) => SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             scrollDirection: Axis.horizontal,
             child: ConstrainedBox(
-              constraints: BoxConstraints(minWidth: constraints.maxWidth - 8),
+              constraints: BoxConstraints(
+                minWidth: (constraints.maxWidth - 20).clamp(
+                  0.0,
+                  double.infinity,
+                ),
+              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const SizedBox(width: 8),
                   _ambBadgeWithStatus(
                     amb: _sourceAmbiente,
                     color: srcColor,
@@ -2270,9 +2786,8 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                     role: 'DESTINO',
                     isSource: false,
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 12),
                   ..._compareControls(cs),
-                  const SizedBox(width: 8),
                 ],
               ),
             ),
@@ -2281,469 +2796,69 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       );
     }
 
-    return Container(
-      height: 42,
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF151A21) : const Color(0xFFF8FAFC),
-        border: Border(
-          top: BorderSide(color: divColor.withValues(alpha: 0.55)),
-          bottom: BorderSide(color: divColor),
-        ),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) => SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-          scrollDirection: Axis.horizontal,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minWidth: constraints.maxWidth - 8),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // ── Lado izquierdo: ORIGEN ────────────────────────────────────────
-                const SizedBox(width: 8),
-                _ambBadgeWithStatus(
-                  amb: _sourceAmbiente,
-                  color: srcColor,
-                  role: 'ORIGEN',
-                  isSource: true,
+    // Con comparación activa: toolbar estructurada en 2 niveles claros.
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // ── Nivel 1: Contexto (ambientes, parte, recomparar, reemplazar) + Compilar ──
+        Container(
+          height: 44,
+          decoration: BoxDecoration(
+            color: primaryBarBg,
+            border: Border(
+              bottom: BorderSide(color: divColor.withValues(alpha: 0.7)),
+            ),
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: (constraints.maxWidth - 20).clamp(
+                    0.0,
+                    double.infinity,
+                  ),
                 ),
-                const SizedBox(width: 4),
-
-                // ←← copia todo DESTINO→ORIGEN
-                _tbBtn(
-                  tooltip: 'Copiar TODO: DESTINO→ORIGEN  (Alt+Shift+←)',
-                  icon: Icons.keyboard_double_arrow_left,
-                  color: srcColor,
-                  onTap: _applyAllToSource,
-                ),
-
-                // ← copia hunk actual DESTINO→ORIGEN
-                _tbBtn(
-                  tooltip: 'Aplicar cambio actual: DESTINO→ORIGEN  (Alt+←)',
-                  icon: Icons.chevron_left,
-                  color: srcColor,
-                  size: 20,
-                  onTap: _applyCurrentHunkToSource,
-                ),
-
-                // ── Navegación central ────────────────────────────────────────────
-                _vSep(divColor),
-                _tbBtn(
-                  tooltip: 'Cambio anterior  (Alt+↑)',
-                  icon: Icons.keyboard_arrow_up,
-                  onTap: _prevChange,
-                ),
-
-                // Contador de hunks
-                ListenableBuilder(
-                  listenable: _diffCtrl,
-                  builder: (_, _) {
-                    final tot = _diffCtrl.totalHunks;
-                    final cur = _diffCtrl.currentHunk;
-                    return Container(
-                      constraints: const BoxConstraints(
-                        minWidth: 52,
-                        minHeight: 26,
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(
-                          color: cs.primary.withValues(alpha: 0.22),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _ambBadgeWithStatus(
+                          amb: _sourceAmbiente,
+                          color: srcColor,
+                          role: 'ORIGEN',
+                          isSource: true,
                         ),
-                      ),
-                      child: tot == 0
-                          ? Text(
-                              '✓ Sin cambios',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: Colors.green.shade500,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            )
-                          : Text(
-                              '${cur + 1} / $tot',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: cs.onSurface,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                    );
-                  },
-                ),
-
-                _tbBtn(
-                  tooltip: 'Siguiente cambio  (Alt+↓)',
-                  icon: Icons.keyboard_arrow_down,
-                  onTap: _nextChange,
-                ),
-                _vSep(divColor),
-
-                // → copia hunk actual ORIGEN→DESTINO
-                _tbBtn(
-                  tooltip: 'Aplicar cambio actual: ORIGEN→DESTINO  (Alt+→)',
-                  icon: Icons.chevron_right,
-                  color: tgtColor,
-                  size: 20,
-                  onTap: _applyCurrentHunkToTarget,
-                ),
-
-                // →→ copia todo ORIGEN→DESTINO
-                _tbBtn(
-                  tooltip: 'Copiar TODO: ORIGEN→DESTINO  (Alt+Shift+→)',
-                  icon: Icons.keyboard_double_arrow_right,
-                  color: tgtColor,
-                  onTap: _applyAllToTarget,
-                ),
-
-                const SizedBox(width: 4),
-                _ambBadgeWithStatus(
-                  amb: _targetAmbiente,
-                  color: tgtColor,
-                  role: 'DESTINO',
-                  isSource: false,
-                ),
-
-                _vSep(divColor),
-                _replaceMenu(cs),
-
-                // ── Separador principal ───────────────────────────────────────────
-                const SizedBox(width: 8),
-
-                // Chip de foco activo (solo PACKAGE, cuando hay foco)
-                if (_focusedProcName != null) ...[
-                  _vSep(divColor),
-                  Tooltip(
-                    message:
-                        'Viendo solo: $_focusedProcName  –  Clic × para ver el paquete completo',
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 7,
-                      ),
-                      padding: const EdgeInsets.fromLTRB(7, 2, 4, 2),
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.13),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: cs.primary.withValues(alpha: 0.45),
-                          width: 0.8,
+                        _swapButton(cs),
+                        _ambBadgeWithStatus(
+                          amb: _targetAmbiente,
+                          color: tgtColor,
+                          role: 'DESTINO',
+                          isSource: false,
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.center_focus_strong,
-                            size: 11,
-                            color: cs.primary,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            _focusedProcName!,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontFamily: 'Consolas',
-                              fontWeight: FontWeight.w700,
-                              color: cs.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 3),
-                          GestureDetector(
-                            onTap: _clearFocus,
-                            child: Icon(
-                              Icons.close,
-                              size: 12,
-                              color: cs.primary.withValues(alpha: 0.7),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-
-                _vSep(divColor),
-
-                // Toggle sidebar (solo PACKAGE)
-                if (_isPackage) ...[
-                  Tooltip(
-                    message: _sidebarVisible
-                        ? 'Ocultar panel de navegación'
-                        : 'Mostrar panel de navegación',
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(4),
-                      onTap: () =>
-                          setState(() => _sidebarVisible = !_sidebarVisible),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 6,
-                        ),
-                        child: Icon(
-                          _sidebarVisible
-                              ? Icons.view_sidebar
-                              : Icons.view_sidebar_outlined,
-                          size: 14,
-                          color: _sidebarVisible
-                              ? Theme.of(context).colorScheme.primary
-                              : cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
-                  _vSep(divColor),
-                ],
-
-                // Solo diffs / Código completo
-                Tooltip(
-                  message: _showAllLines
-                      ? 'Mostrar solo diffs'
-                      : 'Mostrar código completo',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: () {
-                      setState(() => _showAllLines = !_showAllLines);
-                      unawaited(_saveDiffViewPreferences());
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            _showAllLines
-                                ? Icons.article_outlined
-                                : Icons.difference_outlined,
-                            size: 14,
-                            color: _showAllLines
-                                ? Colors.amber.shade600
-                                : cs.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            _showAllLines ? 'Completo' : 'Solo diffs',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: _showAllLines
-                                  ? Colors.amber.shade600
-                                  : cs.onSurfaceVariant,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                _vSep(divColor),
-
-                // SBS / Unified
-                Tooltip(
-                  message: _sideBySide
-                      ? 'Vista unificada'
-                      : 'Vista dividida (lado a lado)',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: () {
-                      setState(() => _sideBySide = !_sideBySide);
-                      unawaited(_saveDiffViewPreferences());
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            _sideBySide
-                                ? Icons.view_agenda_outlined
-                                : Icons.view_sidebar_outlined,
-                            size: 14,
-                            color: cs.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            _sideBySide ? 'Dividida' : 'Unificada',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                _vSep(divColor),
-
-                _buildSearchControl(cs),
-
-                _vSep(divColor),
-
-                // Editar origen / destino en la misma ventana, incluso en foco
-                _srcTgtMenu(
-                  cs,
-                  tooltip: 'Editar código (Origen / Destino)',
-                  icon: Icons.edit_outlined,
-                  srcIcon: Icons.edit_note_outlined,
-                  tgtIcon: Icons.edit_outlined,
-                  srcLabel: 'Editar Origen',
-                  tgtLabel: 'Editar Destino',
-                  onSelected: _setEditSide,
-                ),
-                if (_editSide != DiffEditSide.none) ...[
-                  Text(
-                    'Enter para confirmar',
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: cs.onSurfaceVariant,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Tooltip(
-                    message: 'Salir del modo edición',
-                    child: IconButton(
-                      onPressed: _stopEditing,
-                      icon: const Icon(Icons.check, size: 15),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  ),
-                ],
-                _vSep(divColor),
-
-                // Undo con badge
-                Tooltip(
-                  message: _history.isEmpty
-                      ? 'Nada que deshacer'
-                      : 'Deshacer  Ctrl+Z  (${_history.length} operaciones)',
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: _history.isEmpty ? null : _undo,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          Icon(
-                            Icons.undo,
-                            size: 16,
-                            color: _history.isEmpty
-                                ? cs.onSurfaceVariant.withValues(alpha: 0.3)
-                                : Colors.amber.shade600,
-                          ),
-                          if (_history.isNotEmpty)
-                            Positioned(
-                              top: -4,
-                              right: -6,
-                              child: Container(
-                                width: 13,
-                                height: 13,
-                                decoration: BoxDecoration(
-                                  color: Colors.amber.shade600,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Center(
-                                  child: Text(
-                                    '${_history.length}',
-                                    style: const TextStyle(
-                                      fontSize: 7,
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                _vSep(divColor),
-
-                // Backup — menú con Origen y Destino (oculto en modo foco)
-                if (_focusedProcName == null) ...[
-                  _srcTgtMenu(
-                    cs,
-                    tooltip: 'Backup del objeto (Origen / Destino)',
-                    icon: Icons.save_alt_outlined,
-                    srcIcon: Icons.download_outlined,
-                    tgtIcon: Icons.download_outlined,
-                    srcLabel: 'Backup Origen',
-                    tgtLabel: 'Backup Destino',
-                    onSelected: (isSource) => isSource
-                        ? _backup(text: _currentOriginal, isSource: true)
-                        : _backup(text: _modifiedText, isSource: false),
-                  ),
-                ], // fin if _focusedProcName == null (backup)
-
-                _vSep(divColor),
-
-                // Controles de comparación (re-comparar / cambiar ambiente o parte)
-                _replaceMenu(cs),
-                _vSep(divColor),
-                ..._compareControls(cs, compact: true),
-
-                _vSep(divColor),
-
-                // Compilar — oculto cuando hay foco en un procedimiento puntual
-                if (_focusedProcName != null)
-                  Tooltip(
-                    message:
-                        'Estás viendo solo "$_focusedProcName".\n'
-                        'Salí del foco (×) para compilar el destino completo.',
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 5,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.warning_amber_rounded,
-                            size: 14,
-                            color: Colors.orange.shade400,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            'Salir del foco para compilar',
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: Colors.orange.shade400,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          InkWell(
-                            onTap: _clearFocus,
-                            borderRadius: BorderRadius.circular(10),
+                        const SizedBox(width: 10),
+                        _vSep(divColor),
+                        const SizedBox(width: 4),
+                        ..._compareControls(cs, compact: true),
+                        const SizedBox(width: 4),
+                        _vSep(divColor),
+                        _replaceMenu(cs),
+                        if (_focusedProcName != null) ...[
+                          _vSep(divColor),
+                          Tooltip(
+                            message:
+                                'Viendo solo: $_focusedProcName · Clic × para ver el paquete completo',
                             child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 3,
-                              ),
+                              margin: const EdgeInsets.symmetric(horizontal: 4),
+                              padding: const EdgeInsets.fromLTRB(8, 3, 5, 3),
                               decoration: BoxDecoration(
-                                color: Colors.orange.shade400.withValues(
-                                  alpha: 0.15,
-                                ),
-                                borderRadius: BorderRadius.circular(10),
+                                color: cs.primary.withValues(alpha: 0.13),
+                                borderRadius: BorderRadius.circular(12),
                                 border: Border.all(
-                                  color: Colors.orange.shade400,
+                                  color: cs.primary.withValues(alpha: 0.45),
                                   width: 0.8,
                                 ),
                               ),
@@ -2751,17 +2866,28 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(
-                                    Icons.zoom_out_map,
-                                    size: 11,
-                                    color: Colors.orange.shade400,
+                                    Icons.center_focus_strong_rounded,
+                                    size: 12,
+                                    color: cs.primary,
                                   ),
-                                  const SizedBox(width: 3),
+                                  const SizedBox(width: 5),
                                   Text(
-                                    'Ver todo',
+                                    _focusedProcName!,
                                     style: TextStyle(
-                                      fontSize: 10,
-                                      color: Colors.orange.shade400,
-                                      fontWeight: FontWeight.w600,
+                                      fontSize: 10.5,
+                                      fontFamily: 'Consolas',
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(8),
+                                    onTap: _clearFocus,
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 13,
+                                      color: cs.primary.withValues(alpha: 0.8),
                                     ),
                                   ),
                                 ],
@@ -2769,90 +2895,495 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                             ),
                           ),
                         ],
-                      ),
+                      ],
                     ),
-                  )
-                else ...[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 4,
-                      vertical: 5,
-                    ),
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: srcColor,
-                        foregroundColor: AppPalette.contrastOn(srcColor),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 6,
-                        ),
-                        minimumSize: const Size(0, 32),
-                        textStyle: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      onPressed: _compiling
-                          ? null
-                          : () => _compile(isSource: true),
-                      icon: _compiling
-                          ? SizedBox(
-                              width: 12,
-                              height: 12,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.5,
-                                color: AppPalette.contrastOn(srcColor),
+                    const SizedBox(width: 12),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_focusedProcName != null)
+                          Tooltip(
+                            message:
+                                'Estás viendo solo "$_focusedProcName".\n'
+                                'Salí del foco para compilar el objeto completo.',
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.warning_amber_rounded,
+                                  size: 14,
+                                  color: Colors.orange.shade400,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'Salir del foco para compilar',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: Colors.orange.shade400,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                OutlinedButton.icon(
+                                  onPressed: _clearFocus,
+                                  icon: Icon(
+                                    Icons.zoom_out_map_rounded,
+                                    size: 12,
+                                    color: Colors.orange.shade400,
+                                  ),
+                                  label: Text(
+                                    'Ver todo',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.orange.shade400,
+                                    ),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: const Size(0, 26),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    side: BorderSide(
+                                      color: Colors.orange.shade400.withValues(
+                                        alpha: 0.65,
+                                      ),
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else ...[
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: srcColor,
+                              foregroundColor: AppPalette.contrastOn(srcColor),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 6,
                               ),
-                            )
-                          : const Icon(Icons.build_outlined, size: 16),
-                      label: Text(
-                        'Compilar $_sourceAmbiente',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 4,
-                      vertical: 5,
-                    ),
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: tgtColor,
-                        foregroundColor: AppPalette.contrastOn(tgtColor),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 6,
-                        ),
-                        minimumSize: const Size(0, 32),
-                        textStyle: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      onPressed: _compiling
-                          ? null
-                          : () => _compile(isSource: false),
-                      icon: _compiling
-                          ? const SizedBox(
-                              width: 12,
-                              height: 12,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.5,
-                                color: Colors.white,
+                              minimumSize: const Size(0, 29),
+                              elevation: 0,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
                               ),
-                            )
-                          : const Icon(Icons.build_outlined, size: 16),
-                      label: Text(
-                        'Compilar $_targetAmbiente',
-                        style: const TextStyle(fontSize: 12),
-                      ),
+                              textStyle: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            onPressed: _compiling
+                                ? null
+                                : () => _compile(isSource: true),
+                            icon: _compiling
+                                ? SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.5,
+                                      color: AppPalette.contrastOn(srcColor),
+                                    ),
+                                  )
+                                : const Icon(Icons.build_outlined, size: 14),
+                            label: Text('Compilar $_sourceAmbiente'),
+                          ),
+                          const SizedBox(width: 6),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: tgtColor,
+                              foregroundColor: AppPalette.contrastOn(tgtColor),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 6,
+                              ),
+                              minimumSize: const Size(0, 29),
+                              elevation: 0,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              textStyle: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            onPressed: _compiling
+                                ? null
+                                : () => _compile(isSource: false),
+                            icon: _compiling
+                                ? SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.5,
+                                      color: AppPalette.contrastOn(tgtColor),
+                                    ),
+                                  )
+                                : const Icon(Icons.build_outlined, size: 14),
+                            label: Text('Compilar $_targetAmbiente'),
+                          ),
+                        ],
+                      ],
                     ),
-                  ),
-                ],
-                const SizedBox(width: 4),
-              ],
+                  ],
+                ),
+              ),
             ),
+          ),
+        ),
+
+        // ── Nivel 2: Navegación de hunks, opciones de vista, búsqueda y utilidades ──
+        Container(
+          height: 38,
+          decoration: BoxDecoration(
+            color: secondaryBarBg,
+            border: Border(bottom: BorderSide(color: divColor)),
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: (constraints.maxWidth - 20).clamp(
+                    0.0,
+                    double.infinity,
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Navegación de hunks encapsulada tipo pill
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 3,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? cs.surfaceContainerHighest.withValues(
+                                    alpha: 0.35,
+                                  )
+                                : cs.surface,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: divColor.withValues(alpha: 0.8),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _tbBtn(
+                                tooltip:
+                                    'Copiar TODO: DESTINO→ORIGEN  (Alt+Shift+←)',
+                                icon: Icons.keyboard_double_arrow_left_rounded,
+                                color: srcColor,
+                                onTap: _applyAllToSource,
+                              ),
+                              _tbBtn(
+                                tooltip:
+                                    'Aplicar cambio actual: DESTINO→ORIGEN  (Alt+←)',
+                                icon: Icons.chevron_left_rounded,
+                                color: srcColor,
+                                size: 19,
+                                onTap: _applyCurrentHunkToSource,
+                              ),
+                              _vSep(divColor),
+                              _tbBtn(
+                                tooltip: 'Cambio anterior  (Alt+↑)',
+                                icon: Icons.keyboard_arrow_up_rounded,
+                                onTap: _prevChange,
+                              ),
+                              ListenableBuilder(
+                                listenable: _diffCtrl,
+                                builder: (_, _) {
+                                  final tot = _diffCtrl.totalHunks;
+                                  final cur = _diffCtrl.currentHunk;
+                                  return Container(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 56,
+                                      minHeight: 22,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color:
+                                          (tot == 0
+                                                  ? Colors.green.shade500
+                                                  : cs.primary)
+                                              .withValues(alpha: 0.10),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: tot == 0
+                                        ? Text(
+                                            '✓ Sin cambios',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: isDark
+                                                  ? const Color(0xFF3FB950)
+                                                  : const Color(0xFF1A7F37),
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          )
+                                        : Text(
+                                            '${cur + 1} / $tot',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontFamily: 'Consolas',
+                                              color: cs.onSurface,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                  );
+                                },
+                              ),
+                              _tbBtn(
+                                tooltip: 'Siguiente cambio  (Alt+↓)',
+                                icon: Icons.keyboard_arrow_down_rounded,
+                                onTap: _nextChange,
+                              ),
+                              _vSep(divColor),
+                              _tbBtn(
+                                tooltip:
+                                    'Aplicar cambio actual: ORIGEN→DESTINO  (Alt+→)',
+                                icon: Icons.chevron_right_rounded,
+                                color: tgtColor,
+                                size: 19,
+                                onTap: _applyCurrentHunkToTarget,
+                              ),
+                              _tbBtn(
+                                tooltip:
+                                    'Copiar TODO: ORIGEN→DESTINO  (Alt+Shift+→)',
+                                icon: Icons.keyboard_double_arrow_right_rounded,
+                                color: tgtColor,
+                                onTap: _applyAllToTarget,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        // Controles de visualización tipo pill
+                        if (_isPackage) ...[
+                          _viewTogglePill(
+                            cs: cs,
+                            isDark: isDark,
+                            active: _sidebarVisible,
+                            icon: _sidebarVisible
+                                ? Icons.view_sidebar_rounded
+                                : Icons.view_sidebar_outlined,
+                            label: 'Estructura',
+                            tooltip: _sidebarVisible
+                                ? 'Ocultar panel de estructura'
+                                : 'Mostrar panel de estructura',
+                            onTap: () => setState(
+                              () => _sidebarVisible = !_sidebarVisible,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        _viewTogglePill(
+                          cs: cs,
+                          isDark: isDark,
+                          active: !_showAllLines,
+                          icon: _showAllLines
+                              ? Icons.article_outlined
+                              : Icons.difference_outlined,
+                          label: _showAllLines ? 'Completo' : 'Solo diffs',
+                          tooltip: _showAllLines
+                              ? 'Mostrar solo líneas con cambios'
+                              : 'Mostrar código completo',
+                          onTap: () {
+                            setState(() => _showAllLines = !_showAllLines);
+                            unawaited(_saveDiffViewPreferences());
+                          },
+                        ),
+                        const SizedBox(width: 6),
+                        _viewTogglePill(
+                          cs: cs,
+                          isDark: isDark,
+                          active: _sideBySide,
+                          icon: _sideBySide
+                              ? Icons.vertical_split_outlined
+                              : Icons.view_agenda_outlined,
+                          label: _sideBySide ? 'Dividida' : 'Unificada',
+                          tooltip: _sideBySide
+                              ? 'Cambiar a vista unificada'
+                              : 'Cambiar a vista dividida (lado a lado)',
+                          onTap: () {
+                            setState(() => _sideBySide = !_sideBySide);
+                            unawaited(_saveDiffViewPreferences());
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(width: 12),
+                    // Búsqueda, undo, backup y edición discreta
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildSearchControl(cs),
+                        const SizedBox(width: 6),
+                        _vSep(divColor),
+                        Tooltip(
+                          message: _history.isEmpty
+                              ? 'Nada que deshacer'
+                              : 'Deshacer  Ctrl+Z  (${_history.length} operaciones)',
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: _history.isEmpty ? null : _undo,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 5,
+                              ),
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  Icon(
+                                    Icons.undo_rounded,
+                                    size: 16,
+                                    color: _history.isEmpty
+                                        ? cs.onSurfaceVariant.withValues(
+                                            alpha: 0.30,
+                                          )
+                                        : Colors.amber.shade600,
+                                  ),
+                                  if (_history.isNotEmpty)
+                                    Positioned(
+                                      top: -4,
+                                      right: -6,
+                                      child: Container(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 14,
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 3,
+                                        ),
+                                        height: 14,
+                                        decoration: BoxDecoration(
+                                          color: Colors.amber.shade600,
+                                          borderRadius: BorderRadius.circular(
+                                            7,
+                                          ),
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            '${_history.length}',
+                                            style: const TextStyle(
+                                              fontSize: 8,
+                                              color: Colors.white,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (_focusedProcName == null)
+                          _srcTgtMenu(
+                            cs,
+                            tooltip: 'Backup del objeto (Origen / Destino)',
+                            icon: Icons.save_alt_rounded,
+                            srcIcon: Icons.download_rounded,
+                            tgtIcon: Icons.download_rounded,
+                            srcLabel: 'Backup Origen',
+                            tgtLabel: 'Backup Destino',
+                            onSelected: (isSource) => isSource
+                                ? _backup(
+                                    text: _currentOriginal,
+                                    isSource: true,
+                                  )
+                                : _backup(text: _modifiedText, isSource: false),
+                          ),
+                        _srcTgtMenu(
+                          cs,
+                          tooltip: _editSide == DiffEditSide.none
+                              ? 'Editar código en línea (Origen / Destino)'
+                              : 'Cambiar lado en edición (o salir en el banner)',
+                          icon: Icons.edit_outlined,
+                          srcIcon: Icons.edit_note_rounded,
+                          tgtIcon: Icons.edit_rounded,
+                          srcLabel: 'Editar Origen',
+                          tgtLabel: 'Editar Destino',
+                          onSelected: _setEditSide,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _viewTogglePill({
+    required ColorScheme cs,
+    required bool isDark,
+    required bool active,
+    required IconData icon,
+    required String label,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    final fg = active ? cs.primary : cs.onSurfaceVariant;
+    return Tooltip(
+      message: tooltip,
+      waitDuration: const Duration(milliseconds: 400),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7),
+        onTap: onTap,
+        child: Container(
+          height: 26,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: active
+                ? cs.primary.withValues(alpha: isDark ? 0.16 : 0.10)
+                : (isDark
+                      ? cs.surfaceContainerHighest.withValues(alpha: 0.25)
+                      : cs.surface),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: active
+                  ? cs.primary.withValues(alpha: 0.45)
+                  : cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 13.5, color: fg),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: fg,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -3025,6 +3556,8 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
       }
     }
 
+    final borderCol = cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.70);
+
     return Stack(
       children: [
         // ── Contenido del sidebar ──────────────────────────────────────────
@@ -3033,42 +3566,52 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
           child: Container(
             decoration: BoxDecoration(
               color: isDark ? const Color(0xFF0D1117) : const Color(0xFFF6F8FA),
-              border: Border(right: BorderSide(color: cs.outlineVariant)),
+              border: Border(right: BorderSide(color: borderCol)),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // Encabezado
                 Container(
-                  padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+                  padding: const EdgeInsets.fromLTRB(10, 9, 8, 8),
                   decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(color: cs.outlineVariant),
-                    ),
+                    border: Border(bottom: BorderSide(color: borderCol)),
                   ),
                   child: Row(
                     children: [
                       Icon(
                         Icons.account_tree_outlined,
-                        size: 13,
-                        color: cs.onSurfaceVariant,
+                        size: 13.5,
+                        color: cs.primary,
                       ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
-                          'Estructura',
+                          'ESTRUCTURA',
                           style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.7,
                             color: cs.onSurfaceVariant,
                           ),
                         ),
                       ),
-                      Text(
-                        '${_procItems.length}',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: cs.onSurfaceVariant.withValues(alpha: 0.5),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '${items.length}',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: cs.primary,
+                          ),
                         ),
                       ),
                     ],
@@ -3076,40 +3619,66 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                 ),
                 // Filtro
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
-                  child: TextField(
-                    controller: _sidebarFilterCtrl,
-                    style: const TextStyle(fontSize: 12),
-                    decoration: InputDecoration(
-                      hintText: 'Filtrar...',
-                      hintStyle: TextStyle(
-                        fontSize: 11,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.5),
-                      ),
-                      prefixIcon: Icon(
-                        Icons.search,
-                        size: 14,
-                        color: cs.onSurfaceVariant,
-                      ),
-                      suffixIcon: _sidebarFilter.isNotEmpty
-                          ? GestureDetector(
-                              onTap: _sidebarFilterCtrl.clear,
-                              child: Icon(
-                                Icons.close,
-                                size: 13,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            )
-                          : null,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 6),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(6),
-                        borderSide: BorderSide(color: cs.outlineVariant),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(6),
-                        borderSide: BorderSide(color: cs.outlineVariant),
+                  padding: const EdgeInsets.fromLTRB(8, 7, 8, 5),
+                  child: SizedBox(
+                    height: 30,
+                    child: TextField(
+                      controller: _sidebarFilterCtrl,
+                      style: const TextStyle(fontSize: 11.5),
+                      decoration: InputDecoration(
+                        hintText: 'Filtrar proc / func...',
+                        hintStyle: TextStyle(
+                          fontSize: 11,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.55),
+                        ),
+                        filled: true,
+                        fillColor: isDark
+                            ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                            : cs.surface,
+                        prefixIcon: Icon(
+                          Icons.search_rounded,
+                          size: 14,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 28,
+                          minHeight: 28,
+                        ),
+                        suffixIcon: _sidebarFilter.isNotEmpty
+                            ? InkWell(
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: _sidebarFilterCtrl.clear,
+                                child: Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 13,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              )
+                            : null,
+                        suffixIconConstraints: const BoxConstraints(
+                          minWidth: 24,
+                          minHeight: 24,
+                        ),
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 6,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: borderCol),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: borderCol),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          borderSide: BorderSide(color: cs.primary, width: 1.3),
+                        ),
                       ),
                     ),
                   ),
@@ -3118,25 +3687,44 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                 Expanded(
                   child: items.isEmpty
                       ? Center(
-                          child: Text(
-                            'Sin resultados',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: cs.onSurfaceVariant.withValues(alpha: 0.5),
-                            ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.search_off_rounded,
+                                size: 22,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.4,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                'Sin resultados',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurfaceVariant.withValues(
+                                    alpha: 0.6,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         )
                       : ListView.builder(
                           controller: _sidebarListCtrl,
                           itemCount: items.length,
-                          itemExtent: 38,
+                          itemExtent: 36,
                           itemBuilder: (_, i) {
                             final item = items[i];
                             final isActive = i == activeInFiltered;
                             final isProc = item.type == 'PROCEDURE';
                             final badgeColor = isProc
-                                ? Colors.blue.shade600
-                                : Colors.purple.shade600;
+                                ? (isDark
+                                      ? Colors.blue.shade400
+                                      : Colors.blue.shade700)
+                                : (isDark
+                                      ? Colors.purple.shade300
+                                      : Colors.purple.shade700);
 
                             return MenuAnchor(
                               menuChildren: _procMenuItems(cs, item),
@@ -3147,108 +3735,113 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
                                     ),
                                     child: child,
                                   ),
-                              child: Material(
-                                color: isActive
-                                    ? (isDark
-                                          ? cs.primary.withValues(alpha: 0.18)
-                                          : cs.primary.withValues(alpha: 0.10))
-                                    : Colors.transparent,
-                                child: InkWell(
-                                  onTap: () {
-                                    if (_focusedProcName != null &&
-                                        _focusedProcName != item.name) {
-                                      // Cambiar foco al proc tocado
-                                      _focusProc(item.name);
-                                    }
-                                    _diffCtrl.scrollToOrigLine(item.lineNum);
-                                  },
-                                  child: Container(
-                                    decoration: isActive
-                                        ? BoxDecoration(
-                                            border: Border(
-                                              left: BorderSide(
-                                                color: cs.primary,
-                                                width: 3,
+                              child: Tooltip(
+                                message:
+                                    '${item.type} ${item.name}  (L${item.lineNum}–L${item.lineEnd})\nClic derecho para más acciones',
+                                waitDuration: const Duration(milliseconds: 500),
+                                child: Material(
+                                  color: isActive
+                                      ? cs.primary.withValues(
+                                          alpha: isDark ? 0.18 : 0.10,
+                                        )
+                                      : Colors.transparent,
+                                  child: InkWell(
+                                    onTap: () {
+                                      if (_focusedProcName != null &&
+                                          _focusedProcName != item.name) {
+                                        _focusProc(item.name);
+                                      }
+                                      _diffCtrl.scrollToOrigLine(item.lineNum);
+                                    },
+                                    child: Container(
+                                      decoration: isActive
+                                          ? BoxDecoration(
+                                              border: Border(
+                                                left: BorderSide(
+                                                  color: cs.primary,
+                                                  width: 3,
+                                                ),
                                               ),
-                                            ),
-                                          )
-                                        : null,
-                                    padding: EdgeInsets.fromLTRB(
-                                      isActive ? 7 : 10,
-                                      0,
-                                      8,
-                                      0,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        // Badge tipo
-                                        Container(
-                                          width: 18,
-                                          height: 16,
-                                          alignment: Alignment.center,
-                                          decoration: BoxDecoration(
-                                            color: badgeColor.withValues(
-                                              alpha: isActive ? 0.25 : 0.12,
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              3,
-                                            ),
-                                            border: Border.all(
+                                            )
+                                          : null,
+                                      padding: EdgeInsets.fromLTRB(
+                                        isActive ? 7 : 10,
+                                        0,
+                                        8,
+                                        0,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          // Badge tipo P/F
+                                          Container(
+                                            width: 20,
+                                            height: 18,
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
                                               color: badgeColor.withValues(
-                                                alpha: 0.6,
+                                                alpha: isActive ? 0.24 : 0.13,
                                               ),
-                                              width: 0.7,
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                              border: Border.all(
+                                                color: badgeColor.withValues(
+                                                  alpha: 0.45,
+                                                ),
+                                                width: 0.7,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              isProc ? 'P' : 'F',
+                                              style: TextStyle(
+                                                fontSize: 9,
+                                                fontWeight: FontWeight.w800,
+                                                color: badgeColor,
+                                              ),
                                             ),
                                           ),
-                                          child: Text(
-                                            isProc ? 'P' : 'F',
-                                            style: TextStyle(
-                                              fontSize: 8,
-                                              fontWeight: FontWeight.bold,
-                                              color: badgeColor,
+                                          const SizedBox(width: 7),
+                                          // Nombre
+                                          Expanded(
+                                            child: Text(
+                                              item.name,
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontFamily: 'Consolas',
+                                                fontWeight: isActive
+                                                    ? FontWeight.w700
+                                                    : FontWeight.w500,
+                                                color: isActive
+                                                    ? cs.primary
+                                                    : cs.onSurface.withValues(
+                                                        alpha: 0.85,
+                                                      ),
+                                              ),
+                                              overflow: TextOverflow.ellipsis,
                                             ),
                                           ),
-                                        ),
-                                        const SizedBox(width: 6),
-                                        // Nombre
-                                        Expanded(
-                                          child: Text(
-                                            item.name,
+                                          // Número de línea
+                                          Text(
+                                            'L${item.lineNum}',
                                             style: TextStyle(
-                                              fontSize: 11,
+                                              fontSize: 9.5,
                                               fontFamily: 'Consolas',
-                                              fontWeight: isActive
-                                                  ? FontWeight.w700
-                                                  : FontWeight.w500,
                                               color: isActive
-                                                  ? cs.primary
-                                                  : (isDark
-                                                        ? Colors.white70
-                                                        : Colors.black87),
+                                                  ? cs.primary.withValues(
+                                                      alpha: 0.8,
+                                                    )
+                                                  : cs.onSurfaceVariant
+                                                        .withValues(
+                                                          alpha: 0.50,
+                                                        ),
                                             ),
-                                            overflow: TextOverflow.ellipsis,
                                           ),
-                                        ),
-                                        // Número de línea
-                                        Text(
-                                          'L${item.lineNum}',
-                                          style: TextStyle(
-                                            fontSize: 9,
-                                            fontFamily: 'Consolas',
-                                            color: isActive
-                                                ? cs.primary.withValues(
-                                                    alpha: 0.7,
-                                                  )
-                                                : cs.onSurfaceVariant
-                                                      .withValues(alpha: 0.45),
-                                          ),
-                                        ),
-                                      ],
-                                    ), // Row
-                                  ), // Container
-                                ), // InkWell
-                              ), // Material
-                            ); // GestureDetector
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
                           },
                         ),
                 ),
@@ -3265,7 +3858,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
           width: 6,
           child: _ResizeHandle(
             onDrag: (dx) => setState(() {
-              _sidebarWidth = (_sidebarWidth + dx).clamp(140.0, 480.0);
+              _sidebarWidth = (_sidebarWidth + dx).clamp(150.0, 480.0);
             }),
             color: cs.primary,
           ),
@@ -3277,39 +3870,102 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
   // ── Panel de errores ───────────────────────────────────────────────────────
 
   Widget _buildErrorsPanel(bool isDark, ColorScheme cs) {
-    final errColor = Colors.red.shade400;
-    final warnColor = Colors.orange.shade400;
-    return Container(
-      constraints: const BoxConstraints(maxHeight: 160),
+    final errColor = isDark ? Colors.red.shade300 : Colors.red.shade700;
+    final warnColor = isDark ? Colors.orange.shade300 : Colors.orange.shade700;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      constraints: BoxConstraints(maxHeight: _errorsExpanded ? 320 : 165),
       decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1A1A1A) : const Color(0xFFFFF0F0),
-        border: Border(top: BorderSide(color: errColor.withValues(alpha: 0.4))),
+        color: isDark ? const Color(0xFF1A1416) : const Color(0xFFFFF5F5),
+        border: Border(
+          top: BorderSide(color: errColor.withValues(alpha: 0.45), width: 1.2),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+            decoration: BoxDecoration(
+              color: errColor.withValues(alpha: isDark ? 0.12 : 0.08),
+              border: Border(
+                bottom: BorderSide(color: errColor.withValues(alpha: 0.22)),
+              ),
+            ),
             child: Row(
               children: [
-                Icon(Icons.error_outline, size: 13, color: errColor),
+                Icon(Icons.error_outline_rounded, size: 14, color: errColor),
                 const SizedBox(width: 6),
                 Text(
                   '${_compilationErrors.length} error(es) de compilación',
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 11.5,
                     color: errColor,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
                 const Spacer(),
-                InkWell(
-                  onTap: () => setState(() => _compilationErrors = []),
-                  child: Icon(
-                    Icons.close,
-                    size: 14,
-                    color: cs.onSurfaceVariant,
+                Tooltip(
+                  message: 'Copiar errores al portapapeles',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(5),
+                    onTap: () {
+                      final dump = _compilationErrors
+                          .map((e) => 'L${e.line} [${e.attribute}] ${e.text}')
+                          .join('\n');
+                      Clipboard.setData(ClipboardData(text: dump));
+                      AppToast.success('Errores copiados al portapapeles');
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 13.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Tooltip(
+                  message: _errorsExpanded
+                      ? 'Contraer panel de errores'
+                      : 'Expandir panel de errores',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(5),
+                    onTap: () =>
+                        setState(() => _errorsExpanded = !_errorsExpanded),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        _errorsExpanded
+                            ? Icons.keyboard_arrow_down_rounded
+                            : Icons.keyboard_arrow_up_rounded,
+                        size: 16,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Tooltip(
+                  message: 'Cerrar panel de errores',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(5),
+                    onTap: () => setState(() {
+                      _compilationErrors = [];
+                      _errorsExpanded = false;
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -3318,36 +3974,46 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
           Flexible(
             child: ListView.builder(
               shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
               itemCount: _compilationErrors.length,
               itemBuilder: (_, i) {
                 final e = _compilationErrors[i];
                 final isErr = e.attribute == 'ERROR';
+                final col = isErr ? errColor : warnColor;
                 return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  padding: const EdgeInsets.symmetric(vertical: 2.5),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Container(
-                        width: 36,
-                        alignment: Alignment.centerRight,
+                        constraints: const BoxConstraints(minWidth: 40),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: col.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
                         child: Text(
                           'L${e.line}',
                           style: TextStyle(
                             fontSize: 10,
                             fontFamily: 'Consolas',
-                            color: isErr ? errColor : warnColor,
-                            fontWeight: FontWeight.w600,
+                            color: col,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
+                        child: SelectableText(
                           e.text,
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 11.5,
                             fontFamily: 'Consolas',
+                            height: 1.35,
                             color: isDark ? Colors.white70 : Colors.black87,
                           ),
                         ),
@@ -3371,11 +4037,12 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     required String role,
     required bool isSource,
   }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final status = isSource ? _sourceStatus : _targetStatus;
     final statusColor = status == 'VALID'
-        ? Colors.green.shade600
+        ? (isDark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37))
         : status == 'INVALID'
-        ? Colors.red.shade600
+        ? (isDark ? const Color(0xFFF85149) : const Color(0xFFCF222E))
         : Colors.grey.shade500;
     final statusLabel = _statusLoading ? '...' : (status ?? '?');
 
@@ -3388,39 +4055,48 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
           role: role,
           isSource: isSource,
         ),
-        const SizedBox(width: 3),
+        const SizedBox(width: 4),
         Tooltip(
-          message: 'Estado Oracle: ${status ?? 'no disponible'}',
+          message: 'Estado Oracle en $amb: ${status ?? 'no disponible'}',
           waitDuration: const Duration(milliseconds: 400),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            height: 26,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: statusColor, width: 0.7),
+              color: statusColor.withValues(alpha: isDark ? 0.15 : 0.10),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                color: statusColor.withValues(alpha: 0.45),
+                width: 0.8,
+              ),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (_statusLoading)
-                  Icon(Icons.hourglass_empty, size: 10, color: statusColor)
+                  Icon(
+                    Icons.hourglass_top_rounded,
+                    size: 11,
+                    color: statusColor,
+                  )
                 else
                   Icon(
                     status == 'VALID'
-                        ? Icons.check_circle_outline
+                        ? Icons.check_circle_rounded
                         : status == 'INVALID'
-                        ? Icons.error_outline
-                        : Icons.help_outline,
-                    size: 10,
+                        ? Icons.error_rounded
+                        : Icons.help_outline_rounded,
+                    size: 11,
                     color: statusColor,
                   ),
-                const SizedBox(width: 2),
+                const SizedBox(width: 4),
                 Text(
                   statusLabel,
                   style: TextStyle(
                     color: statusColor,
-                    fontSize: 8,
-                    fontWeight: FontWeight.bold,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
                   ),
                 ),
               ],
@@ -3445,6 +4121,7 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
     required String role,
     required bool isSource,
   }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return MenuAnchor(
       alignmentOffset: const Offset(0, 4),
       menuChildren: [
@@ -3461,13 +4138,13 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
               ),
             ),
             trailingIcon: a == amb
-                ? Icon(Icons.check, size: 14, color: color)
+                ? Icon(Icons.check_rounded, size: 14, color: color)
                 : null,
             child: Text(
               a,
               style: TextStyle(
                 fontSize: 12,
-                fontWeight: a == amb ? FontWeight.bold : FontWeight.w500,
+                fontWeight: a == amb ? FontWeight.w700 : FontWeight.w500,
                 color: AmbienteSelector.colorForAmbiente(a),
               ),
             ),
@@ -3477,29 +4154,42 @@ class _SchemaObjectDiffPageState extends State<SchemaObjectDiffPage> {
         message: 'Cambiar ambiente ${role.toLowerCase()}',
         waitDuration: const Duration(milliseconds: 400),
         child: InkWell(
-          borderRadius: BorderRadius.circular(4),
+          borderRadius: BorderRadius.circular(7),
           onTap: () =>
               controller.isOpen ? controller.close() : controller.open(),
           child: Container(
-            padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+            height: 26,
+            padding: const EdgeInsets.fromLTRB(8, 0, 4, 0),
             decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: color, width: 0.8),
+              color: color.withValues(alpha: isDark ? 0.16 : 0.11),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                color: color.withValues(alpha: 0.55),
+                width: 0.9,
+              ),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6),
                 Text(
                   '$role · $amb',
                   style: TextStyle(
                     color: color,
                     fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.4,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.3,
                   ),
                 ),
-                Icon(Icons.arrow_drop_down, size: 18, color: color),
+                Icon(Icons.arrow_drop_down_rounded, size: 17, color: color),
               ],
             ),
           ),

@@ -39,6 +39,7 @@ class CreateHotfixBranchDialog extends StatefulWidget {
     return showFloatingDialog<DeployTicket>(
       context,
       (ctx, close) => CreateHotfixBranchDialog(ticket: ticket, onClose: close),
+      barrierDismissible: false,
     );
   }
 
@@ -63,6 +64,8 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
   bool _isAuthError = false;
   bool _useTicketOverride = false;
   String _globalLocalPath = '';
+  bool _cancelRequested = false;
+  GitCancelToken? _activeGitCancelToken;
 
   final List<GitCommandLog> _commandLogs = [];
 
@@ -88,10 +91,42 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
 
   @override
   void dispose() {
+    _cancelRequested = true;
+    _activeGitCancelToken?.cancel();
+    _activeGitCancelToken = null;
     _branchCtrl.dispose();
     _repoCtrl.dispose();
     _localCtrl.dispose();
     super.dispose();
+  }
+
+  GitCancelToken _startGitCancelToken() {
+    _activeGitCancelToken?.cancel();
+    final token = GitCancelToken();
+    _activeGitCancelToken = token;
+    _cancelRequested = false;
+    return token;
+  }
+
+  void _releaseGitCancelToken(GitCancelToken token) {
+    if (identical(_activeGitCancelToken, token)) {
+      _activeGitCancelToken = null;
+    }
+  }
+
+  void _handleCancelOrClose([DeployTicket? result]) {
+    if (_submitting) {
+      _cancelRequested = true;
+      _activeGitCancelToken?.cancel();
+      _activeGitCancelToken = null;
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _statusMessage = null;
+        });
+      }
+    }
+    _closeDialog(result);
   }
 
   void _closeDialog([DeployTicket? result]) {
@@ -230,6 +265,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
       return;
     }
 
+    final cancelToken = _startGitCancelToken();
     setState(() {
       _submitting = true;
       _errorMessage = null;
@@ -243,6 +279,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
     try {
       final git = GitService(
         workingDirectory: localPath,
+        cancelToken: cancelToken,
         onCommandLog: (log) {
           if (mounted) {
             setState(() {
@@ -252,6 +289,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
         },
       );
       final isRepo = await git.isGitRepository();
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       if (!isRepo) {
         final exportFolder = widget.ticket.rutaDirectorioLocal?.trim() ?? '';
         final sameAsTicketFolder =
@@ -418,7 +456,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
         updatedTicket,
       );
 
-      if (!mounted) return;
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       AppToast.success('Rama hotfix $branchName enlazada y activada con éxito');
       setState(() {
         _submitting = false;
@@ -432,7 +470,7 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
         'Error al crear hotfix: $e',
         source: 'HotfixDialog',
       );
-      if (!mounted) return;
+      if (!mounted || _cancelRequested || cancelToken.isCancelled) return;
       final cleanError = e.toString().replaceFirst('Exception: ', '');
       final isAuth =
           detectedAuthFailureDetail != null ||
@@ -448,6 +486,14 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
           errorDetail: detectedAuthFailureDetail ?? cleanError,
           retryAfterAuth: true,
         );
+      }
+    } finally {
+      _releaseGitCancelToken(cancelToken);
+      if (mounted && _submitting) {
+        setState(() {
+          _submitting = false;
+          _statusMessage = null;
+        });
       }
     }
   }
@@ -605,10 +651,10 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                       icon: const Icon(Icons.close_rounded, size: 20),
                       color: Colors.white70,
                       hoverColor: Colors.white24,
-                      tooltip: 'Cerrar',
-                      onPressed: _submitting
-                          ? null
-                          : () => _closeDialog(_completedTicket),
+                      tooltip: _submitting
+                          ? 'Cancelar operación y cerrar'
+                          : 'Cerrar',
+                      onPressed: () => _handleCancelOrClose(_completedTicket),
                     ),
                   ],
                 ),
@@ -619,9 +665,35 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(20),
                   child: _loading
-                      ? const SizedBox(
+                      ? SizedBox(
                           height: 160,
-                          child: Center(child: CircularProgressIndicator()),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.5,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.primary,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  'Cargando ramas y contexto del ticket...',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         )
                       : Form(
                           key: _formKey,
@@ -1197,10 +1269,10 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                             borderRadius: BorderRadius.circular(8),
                           ),
                         ),
-                        onPressed: _submitting
-                            ? null
-                            : () => _closeDialog(null),
-                        child: const Text('Cancelar'),
+                        onPressed: () => _handleCancelOrClose(null),
+                        child: Text(
+                          _submitting ? 'Cancelar operación' : 'Cancelar',
+                        ),
                       ),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(

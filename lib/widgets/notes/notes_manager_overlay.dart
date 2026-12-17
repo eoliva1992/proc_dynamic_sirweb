@@ -13,9 +13,13 @@ import '../../models/snippet.dart';
 import '../../services/backup_service.dart';
 import '../../services/note_service.dart';
 import '../../services/snippet_service.dart';
+import '../../services/tour_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_host.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 import 'note_colors.dart';
 import 'note_editor_window.dart';
 import 'share_note_dialog.dart';
@@ -866,6 +870,12 @@ class NotesBrowserDialogState extends State<NotesBrowserDialog> {
 
   // ----------------------------------------------------------- Render Principal
 
+  final GlobalKey _tourToolbarKey = GlobalKey();
+  final GlobalKey _tourInspectorBtnKey = GlobalKey();
+  final GlobalKey _tourRefreshBtnKey = GlobalKey();
+  final GlobalKey _tourContentKey = GlobalKey();
+  VoidCallback? _startTourCallback;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -876,188 +886,221 @@ class NotesBrowserDialogState extends State<NotesBrowserDialog> {
     final dialogWidth = (screenSize.width * 0.88).clamp(860.0, 1140.0);
     final dialogHeight = (screenSize.height * 0.84).clamp(580.0, 740.0);
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true): _newNote,
-        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
-          setState(() => _sidebarOpen = !_sidebarOpen);
-        },
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
-          _searchFocusNode.requestFocus();
-          _searchController.selection = TextSelection(
-            baseOffset: 0,
-            extentOffset: _searchController.text.length,
-          );
-        },
-        const SingleActivator(LogicalKeyboardKey.keyC, control: true): () {
-          if (_selectedItem != null && !_searchFocusNode.hasFocus) {
-            _copyMarkdown(_selectedItem!);
-          }
-        },
-        const SingleActivator(LogicalKeyboardKey.enter): () {
-          if (_selectedItem != null && !_searchFocusNode.hasFocus) {
-            _openNote(_selectedItem!);
-          }
-        },
-        const SingleActivator(LogicalKeyboardKey.arrowDown): () {
-          if (!_searchFocusNode.hasFocus) _selectNextNote();
-        },
-        const SingleActivator(LogicalKeyboardKey.arrowUp): () {
-          if (!_searchFocusNode.hasFocus) _selectPreviousNote();
-        },
-        const SingleActivator(LogicalKeyboardKey.delete): () {
-          if (_selectedItem != null &&
-              !_searchFocusNode.hasFocus &&
-              _selectedItem!.accessLevel.canDelete) {
-            _deleteNote(_selectedItem!);
-          }
-        },
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_sidebarOpen) {
-            setState(() => _sidebarOpen = false);
-          } else if (_inspectorOpen && _selectedItem != null) {
-            setState(() => _inspectorOpen = false);
-          } else if (_searchController.text.isNotEmpty) {
-            _clearSearch();
-          } else {
-            widget.close();
-          }
-        },
-      },
-      child: FocusScope(
-        autofocus: true,
-        child: Dialog(
-          backgroundColor: isDark ? const Color(0xFF1B1B1E) : Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(
-              color: isDark ? Colors.white12 : Colors.black12,
-              width: 0.5,
-            ),
-          ),
-          elevation: 20,
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(
-            width: dialogWidth,
-            height: dialogHeight,
-            child: Column(
-              children: [
-                _buildMainHeader(cs, isDark),
-                Expanded(
-                  child: Stack(
-                    clipBehavior: Clip.hardEdge,
-                    children: [
-                      // CAPA BASE: Contenido principal (Toolbar + Cuadrícula/Lista)
-                      // Esta capa toma siempre el 100% del ancho del modal y NUNCA se mueve ni salta.
-                      Positioned.fill(
-                        child: Column(
-                          children: [
-                            _buildTopToolbar(cs, isDark),
-                            Divider(
-                              height: 1,
-                              thickness: 1,
-                              color: isDark ? Colors.white10 : Colors.black12,
+    return TourHost(
+      scope: TourScope.notesManager,
+      welcomeStep: TourCatalog.welcomeNotes,
+      keysProvider: () => [
+        _tourInspectorBtnKey,
+        _tourRefreshBtnKey,
+        _tourToolbarKey,
+        _tourContentKey,
+      ],
+      builder: (showcaseCtx, startTour) {
+        _startTourCallback = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true):
+                _newNote,
+            const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+              setState(() => _sidebarOpen = !_sidebarOpen);
+            },
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+              _searchFocusNode.requestFocus();
+              _searchController.selection = TextSelection(
+                baseOffset: 0,
+                extentOffset: _searchController.text.length,
+              );
+            },
+            const SingleActivator(LogicalKeyboardKey.keyC, control: true): () {
+              if (_selectedItem != null && !_searchFocusNode.hasFocus) {
+                _copyMarkdown(_selectedItem!);
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.enter): () {
+              if (_selectedItem != null && !_searchFocusNode.hasFocus) {
+                _openNote(_selectedItem!);
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.arrowDown): () {
+              if (!_searchFocusNode.hasFocus) _selectNextNote();
+            },
+            const SingleActivator(LogicalKeyboardKey.arrowUp): () {
+              if (!_searchFocusNode.hasFocus) _selectPreviousNote();
+            },
+            const SingleActivator(LogicalKeyboardKey.delete): () {
+              if (_selectedItem != null &&
+                  !_searchFocusNode.hasFocus &&
+                  _selectedItem!.accessLevel.canDelete) {
+                _deleteNote(_selectedItem!);
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_sidebarOpen) {
+                setState(() => _sidebarOpen = false);
+              } else if (_inspectorOpen && _selectedItem != null) {
+                setState(() => _inspectorOpen = false);
+              } else if (_searchController.text.isNotEmpty) {
+                _clearSearch();
+              } else {
+                widget.close();
+              }
+            },
+          },
+          child: FocusScope(
+            autofocus: true,
+            child: Dialog(
+              backgroundColor: isDark ? const Color(0xFF1B1B1E) : Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(
+                  color: isDark ? Colors.white12 : Colors.black12,
+                  width: 0.5,
+                ),
+              ),
+              elevation: 20,
+              clipBehavior: Clip.antiAlias,
+              child: SizedBox(
+                width: dialogWidth,
+                height: dialogHeight,
+                child: Column(
+                  children: [
+                    _buildMainHeader(cs, isDark),
+                    Expanded(
+                      child: Stack(
+                        clipBehavior: Clip.hardEdge,
+                        children: [
+                          // CAPA BASE: Contenido principal (Toolbar + Cuadrícula/Lista)
+                          // Esta capa toma siempre el 100% del ancho del modal y NUNCA se mueve ni salta.
+                          Positioned.fill(
+                            child: Column(
+                              children: [
+                                GuidedShowcase(
+                                  showcaseKey: _tourToolbarKey,
+                                  step: TourCatalog.notesFilters,
+                                  targetPadding: EdgeInsets.zero,
+                                  child: _buildTopToolbar(cs, isDark),
+                                ),
+                                Divider(
+                                  height: 1,
+                                  thickness: 1,
+                                  color: isDark
+                                      ? Colors.white10
+                                      : Colors.black12,
+                                ),
+                                Expanded(
+                                  child: GuidedShowcase(
+                                    showcaseKey: _tourContentKey,
+                                    step: TourCatalog.notesList,
+                                    targetPadding: EdgeInsets.zero,
+                                    child: _buildContentArea(isDark),
+                                  ),
+                                ),
+                              ],
                             ),
-                            Expanded(child: _buildContentArea(isDark)),
-                          ],
-                        ),
-                      ),
+                          ),
 
-                      // CAPA OVERLAY: Telón translúcido (Backdrop barrier)
-                      // Si el sidebar izquierdo o el inspector derecho están abiertos,
-                      // oscurece el fondo y al hacer clic fuera los cierra con animación fluida.
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          ignoring:
-                              !_sidebarOpen &&
-                              !(_inspectorOpen && _selectedItem != null),
-                          child: AnimatedOpacity(
-                            opacity:
-                                (_sidebarOpen ||
-                                    (_inspectorOpen && _selectedItem != null))
-                                ? 1.0
-                                : 0.0,
-                            duration: const Duration(milliseconds: 220),
-                            curve: Curves.easeOutCubic,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () {
-                                setState(() {
-                                  _sidebarOpen = false;
-                                  _inspectorOpen = false;
-                                });
-                              },
-                              child: Container(
-                                color: isDark
-                                    ? Colors.black.withValues(alpha: 0.55)
-                                    : Colors.black.withValues(alpha: 0.35),
+                          // CAPA OVERLAY: Telón translúcido (Backdrop barrier)
+                          // Si el sidebar izquierdo o el inspector derecho están abiertos,
+                          // oscurece el fondo y al hacer clic fuera los cierra con animación fluida.
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              ignoring:
+                                  !_sidebarOpen &&
+                                  !(_inspectorOpen && _selectedItem != null),
+                              child: AnimatedOpacity(
+                                opacity:
+                                    (_sidebarOpen ||
+                                        (_inspectorOpen &&
+                                            _selectedItem != null))
+                                    ? 1.0
+                                    : 0.0,
+                                duration: const Duration(milliseconds: 220),
+                                curve: Curves.easeOutCubic,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    setState(() {
+                                      _sidebarOpen = false;
+                                      _inspectorOpen = false;
+                                    });
+                                  },
+                                  child: Container(
+                                    color: isDark
+                                        ? Colors.black.withValues(alpha: 0.55)
+                                        : Colors.black.withValues(alpha: 0.35),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ),
 
-                      // CAPA DRAWER IZQUIERDO: Sidebar de navegación y filtros
-                      // Se desliza suavemente sobre el contenido desde la izquierda.
-                      AnimatedPositioned(
-                        duration: const Duration(milliseconds: 240),
-                        curve: Curves.easeOutCubic,
-                        top: 0,
-                        bottom: 0,
-                        left: _sidebarOpen ? 0 : -_sidebarWidth,
-                        width: _sidebarWidth,
-                        child: Material(
-                          elevation: 16,
-                          shadowColor: Colors.black.withValues(alpha: 0.5),
-                          color: isDark
-                              ? const Color(0xFF1E1E22)
-                              : const Color(0xFFF9FAFC),
-                          shape: Border(
-                            right: BorderSide(
-                              color: isDark ? Colors.white12 : Colors.black12,
-                              width: 1,
+                          // CAPA DRAWER IZQUIERDO: Sidebar de navegación y filtros
+                          // Se desliza suavemente sobre el contenido desde la izquierda.
+                          AnimatedPositioned(
+                            duration: const Duration(milliseconds: 240),
+                            curve: Curves.easeOutCubic,
+                            top: 0,
+                            bottom: 0,
+                            left: _sidebarOpen ? 0 : -_sidebarWidth,
+                            width: _sidebarWidth,
+                            child: Material(
+                              elevation: 16,
+                              shadowColor: Colors.black.withValues(alpha: 0.5),
+                              color: isDark
+                                  ? const Color(0xFF1E1E22)
+                                  : const Color(0xFFF9FAFC),
+                              shape: Border(
+                                right: BorderSide(
+                                  color: isDark
+                                      ? Colors.white12
+                                      : Colors.black12,
+                                  width: 1,
+                                ),
+                              ),
+                              child: _buildSidebar(cs, isDark),
                             ),
                           ),
-                          child: _buildSidebar(cs, isDark),
-                        ),
-                      ),
 
-                      // CAPA DRAWER DERECHO: Inspector y preview de nota seleccionada
-                      // Se desliza suavemente sobre el contenido desde la derecha sin desplazar nada.
-                      AnimatedPositioned(
-                        duration: const Duration(milliseconds: 240),
-                        curve: Curves.easeOutCubic,
-                        top: 0,
-                        bottom: 0,
-                        right: (_inspectorOpen && _selectedItem != null)
-                            ? 0
-                            : -_inspectorWidth,
-                        width: _inspectorWidth,
-                        child: Material(
-                          elevation: 16,
-                          shadowColor: Colors.black.withValues(alpha: 0.5),
-                          color: isDark
-                              ? const Color(0xFF1E1E22)
-                              : const Color(0xFFFBFCFD),
-                          shape: Border(
-                            left: BorderSide(
-                              color: isDark ? Colors.white12 : Colors.black12,
-                              width: 1,
+                          // CAPA DRAWER DERECHO: Inspector y preview de nota seleccionada
+                          // Se desliza suavemente sobre el contenido desde la derecha sin desplazar nada.
+                          AnimatedPositioned(
+                            duration: const Duration(milliseconds: 240),
+                            curve: Curves.easeOutCubic,
+                            top: 0,
+                            bottom: 0,
+                            right: (_inspectorOpen && _selectedItem != null)
+                                ? 0
+                                : -_inspectorWidth,
+                            width: _inspectorWidth,
+                            child: Material(
+                              elevation: 16,
+                              shadowColor: Colors.black.withValues(alpha: 0.5),
+                              color: isDark
+                                  ? const Color(0xFF1E1E22)
+                                  : const Color(0xFFFBFCFD),
+                              shape: Border(
+                                left: BorderSide(
+                                  color: isDark
+                                      ? Colors.white12
+                                      : Colors.black12,
+                                  width: 1,
+                                ),
+                              ),
+                              child: _selectedItem != null
+                                  ? _buildInspectorPanel(cs, isDark)
+                                  : const SizedBox.shrink(),
                             ),
                           ),
-                          child: _selectedItem != null
-                              ? _buildInspectorPanel(cs, isDark)
-                              : const SizedBox.shrink(),
-                        ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -1167,23 +1210,37 @@ class NotesBrowserDialogState extends State<NotesBrowserDialog> {
             const Spacer(),
             // Botón de alternar inspector si hay nota seleccionada
             if (_selectedItem != null)
-              IconButton(
-                icon: Icon(
-                  _inspectorOpen
-                      ? Icons.vertical_split_rounded
-                      : Icons.vertical_split_outlined,
-                  size: 20,
-                  color: _inspectorOpen ? cs.primary : null,
+              GuidedShowcase(
+                showcaseKey: _tourInspectorBtnKey,
+                step: TourCatalog.notesBtnInspector,
+                child: IconButton(
+                  icon: Icon(
+                    _inspectorOpen
+                        ? Icons.vertical_split_rounded
+                        : Icons.vertical_split_outlined,
+                    size: 20,
+                    color: _inspectorOpen ? cs.primary : null,
+                  ),
+                  tooltip: _inspectorOpen
+                      ? 'Ocultar panel de vista previa'
+                      : 'Mostrar panel de vista previa',
+                  onPressed: _toggleInspector,
                 ),
-                tooltip: _inspectorOpen
-                    ? 'Ocultar panel de vista previa'
-                    : 'Mostrar panel de vista previa',
-                onPressed: _toggleInspector,
               ),
-            IconButton(
-              icon: const Icon(Icons.refresh_rounded, size: 20),
-              tooltip: 'Actualizar lista',
-              onPressed: _loadNotes,
+            GuidedShowcase(
+              showcaseKey: _tourRefreshBtnKey,
+              step: TourCatalog.notesBtnRefresh,
+              child: IconButton(
+                icon: const Icon(Icons.refresh_rounded, size: 20),
+                tooltip: 'Actualizar lista',
+                onPressed: _loadNotes,
+              ),
+            ),
+            const SizedBox(width: 4),
+            TourHelpButton(
+              onPressed: () => _startTourCallback?.call(),
+              tooltip: 'Ver guía de notas adhesivas',
+              style: TourHelpButtonStyle.headerAdaptive,
             ),
             const SizedBox(width: 4),
             IconButton(

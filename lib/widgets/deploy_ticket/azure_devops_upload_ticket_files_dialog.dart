@@ -16,6 +16,7 @@ import 'azure_devops_attachment_preview_dialog.dart';
 import 'azure_devops_auth_dialog.dart';
 import 'azure_devops_quick_action_dialogs.dart'
     show QuickActionFloatingWindowShell;
+import 'deploy_ticket_artifact_selector.dart';
 
 /// Abre una ventana flotante completa para generar los archivos del ticket de
 /// pase en un directorio temporal (o reutilizar los recién exportados),
@@ -37,6 +38,7 @@ Future<bool?> showAzureDevOpsUploadTicketFilesDialog(
   String? workItemTitle,
   String? workItemType,
   List<ExportedDeployFile>? preGeneratedFiles,
+  bool selectBeforeGenerate = false,
   bool refreshTicketBeforeGenerate = false,
   Future<DeployTicket> Function()? ticketLoader,
   Future<TempDeployExportResult> Function({
@@ -44,6 +46,13 @@ Future<bool?> showAzureDevOpsUploadTicketFilesDialog(
     void Function(DeployExportProgress progress)? onProgress,
   })?
   tempExporter,
+  Future<TempDeployExportResult> Function({
+    required DeployTicket ticket,
+    bool includeExcel,
+    bool includeAuditScript,
+    void Function(DeployExportProgress progress)? onProgress,
+  })?
+  selectiveTempExporter,
   Future<LocalFileDiffData> Function(ExportedDeployFile file)? diffLoader,
   VoidCallback? onMutated,
 }) {
@@ -55,9 +64,11 @@ Future<bool?> showAzureDevOpsUploadTicketFilesDialog(
       workItemTitle: workItemTitle,
       workItemType: workItemType,
       preGeneratedFiles: preGeneratedFiles,
+      selectBeforeGenerate: selectBeforeGenerate,
       refreshTicketBeforeGenerate: refreshTicketBeforeGenerate,
       ticketLoader: ticketLoader,
       tempExporter: tempExporter,
+      selectiveTempExporter: selectiveTempExporter,
       diffLoader: diffLoader,
       onMutated: onMutated,
       onClose: close,
@@ -73,6 +84,7 @@ class _AzureDevOpsUploadTicketFilesDialog extends StatefulWidget {
   final String? workItemTitle;
   final String? workItemType;
   final List<ExportedDeployFile>? preGeneratedFiles;
+  final bool selectBeforeGenerate;
   final bool refreshTicketBeforeGenerate;
   final Future<DeployTicket> Function()? ticketLoader;
   final Future<TempDeployExportResult> Function({
@@ -80,6 +92,13 @@ class _AzureDevOpsUploadTicketFilesDialog extends StatefulWidget {
     void Function(DeployExportProgress progress)? onProgress,
   })?
   tempExporter;
+  final Future<TempDeployExportResult> Function({
+    required DeployTicket ticket,
+    bool includeExcel,
+    bool includeAuditScript,
+    void Function(DeployExportProgress progress)? onProgress,
+  })?
+  selectiveTempExporter;
   final Future<LocalFileDiffData> Function(ExportedDeployFile file)? diffLoader;
   final VoidCallback? onMutated;
   final void Function([bool? result]) onClose;
@@ -90,9 +109,11 @@ class _AzureDevOpsUploadTicketFilesDialog extends StatefulWidget {
     this.workItemTitle,
     this.workItemType,
     this.preGeneratedFiles,
+    this.selectBeforeGenerate = false,
     this.refreshTicketBeforeGenerate = false,
     this.ticketLoader,
     this.tempExporter,
+    this.selectiveTempExporter,
     this.diffLoader,
     this.onMutated,
     required this.onClose,
@@ -108,6 +129,15 @@ class _AzureDevOpsUploadTicketFilesDialogState
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
   final TextEditingController _commentCtrl = TextEditingController();
+
+  // Estado de selección previa de artefactos (cuando selectBeforeGenerate = true)
+  bool _configuringSelection = false;
+  late DeployTicket _selectionTicket;
+  List<DeployArtifactItem> _allArtifacts = const [];
+  final Set<String> _selectedArtifactKeys = <String>{};
+  String? _selectedCategoryFilter;
+  bool _includeExcel = true;
+  bool _includeAuditScript = true;
 
   // Estado de generación de archivos del pase
   bool _generating = false;
@@ -137,16 +167,94 @@ class _AzureDevOpsUploadTicketFilesDialogState
 
   bool get _isTempMode => widget.preGeneratedFiles == null;
 
+  bool get _hasAnythingSelectedForGeneration =>
+      _selectedArtifactKeys.isNotEmpty || _includeExcel || _includeAuditScript;
+
+  void _initSelectionFromTicket(DeployTicket ticket) {
+    _selectionTicket = ticket;
+    _allArtifacts = collectDeployTicketArtifacts(ticket);
+    _selectedArtifactKeys
+      ..clear()
+      ..addAll(
+        _allArtifacts
+            .where((a) => !a.initiallyExcluded)
+            .map((a) => a.selectionKey),
+      );
+    _selectedCategoryFilter = null;
+  }
+
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _initSelectionFromTicket(widget.ticket);
     _loadWorkItemDetail();
     if (widget.preGeneratedFiles != null) {
       _setFilesList(widget.preGeneratedFiles!);
+    } else if (widget.selectBeforeGenerate) {
+      _configuringSelection = true;
+      _refreshSelectionTicketIfNeeded();
     } else {
       _generateTempFiles();
     }
+  }
+
+  Future<void> _refreshSelectionTicketIfNeeded() async {
+    final needsRefresh =
+        widget.ticketLoader != null ||
+        (widget.refreshTicketBeforeGenerate &&
+            widget.ticket.id.trim().isNotEmpty);
+    if (!needsRefresh) return;
+    try {
+      final fresh = await _resolveFreshTicket();
+      if (!mounted || !_configuringSelection) return;
+      setState(() {
+        _initSelectionFromTicket(fresh);
+      });
+    } catch (_) {
+      // Conservar la versión inicial si no se pudo refrescar
+    }
+  }
+
+  void _toggleArtifactSelection(DeployArtifactItem item, bool? selected) {
+    if (_generating || _uploading) return;
+    setState(() {
+      if (selected ?? !_selectedArtifactKeys.contains(item.selectionKey)) {
+        _selectedArtifactKeys.add(item.selectionKey);
+      } else {
+        _selectedArtifactKeys.remove(item.selectionKey);
+      }
+    });
+  }
+
+  void _selectAllArtifacts() {
+    if (_generating || _uploading) return;
+    setState(() {
+      _selectedArtifactKeys
+        ..clear()
+        ..addAll(_allArtifacts.map((a) => a.selectionKey));
+    });
+  }
+
+  void _deselectAllArtifacts() {
+    if (_generating || _uploading) return;
+    setState(() {
+      _selectedArtifactKeys.clear();
+    });
+  }
+
+  Future<void> _returnToArtifactSelection() async {
+    if (_generating || _uploading) return;
+    await _cleanupTempIfAny();
+    if (!mounted) return;
+    setState(() {
+      _configuringSelection = true;
+      _generateError = null;
+      _files = const [];
+      _selectedPaths.clear();
+      _fileStatuses.clear();
+      _fileErrors.clear();
+    });
   }
 
   @override
@@ -239,13 +347,22 @@ class _AzureDevOpsUploadTicketFilesDialogState
   }
 
   Future<void> _generateTempFiles() async {
+    if (widget.selectBeforeGenerate && !_hasAnythingSelectedForGeneration) {
+      AppToast.warning(
+        'Selecciona al menos un archivo o complemento para generar.',
+      );
+      return;
+    }
+
     await _cleanupTempIfAny();
     if (!mounted) return;
     final needsTicketRefresh =
-        widget.ticketLoader != null ||
-        (widget.refreshTicketBeforeGenerate &&
-            widget.ticket.id.trim().isNotEmpty);
+        !widget.selectBeforeGenerate &&
+        (widget.ticketLoader != null ||
+            (widget.refreshTicketBeforeGenerate &&
+                widget.ticket.id.trim().isNotEmpty));
     setState(() {
+      _configuringSelection = false;
       _generating = true;
       _generateProgress = 0.05;
       _generateStep = needsTicketRefresh
@@ -259,29 +376,55 @@ class _AzureDevOpsUploadTicketFilesDialogState
     });
 
     try {
-      final freshTicket = await _resolveFreshTicket();
-      if (!mounted) return;
-      if (needsTicketRefresh) {
+      final DeployTicket ticketToExport;
+      if (widget.selectBeforeGenerate) {
+        ticketToExport = buildFilteredDeployTicket(
+          ticket: _selectionTicket,
+          allArtifacts: _allArtifacts,
+          selectedArtifactKeys: _selectedArtifactKeys,
+        );
+      } else {
+        ticketToExport = await _resolveFreshTicket();
+        if (!mounted) return;
+        if (needsTicketRefresh) {
+          setState(() {
+            _generateStep =
+                'Generando artefactos del pase en carpeta temporal...';
+            _generateProgress = 0.10;
+          });
+        }
+      }
+
+      void onProgress(DeployExportProgress progress) {
+        if (!mounted) return;
         setState(() {
-          _generateStep =
-              'Generando artefactos del pase en carpeta temporal...';
-          _generateProgress = 0.10;
+          _generateStep = progress.mensaje;
+          _generateProgress = progress.porcentaje;
         });
       }
 
-      final exporter =
-          widget.tempExporter ??
-          DeployTicketExporterService.instance.exportarTicketATemporal;
-      final tempResult = await exporter(
-        ticket: freshTicket,
-        onProgress: (progress) {
-          if (!mounted) return;
-          setState(() {
-            _generateStep = progress.mensaje;
-            _generateProgress = progress.porcentaje;
-          });
-        },
-      );
+      final TempDeployExportResult tempResult;
+      if (widget.selectiveTempExporter != null) {
+        tempResult = await widget.selectiveTempExporter!(
+          ticket: ticketToExport,
+          includeExcel: _includeExcel,
+          includeAuditScript: _includeAuditScript,
+          onProgress: onProgress,
+        );
+      } else if (widget.tempExporter != null) {
+        tempResult = await widget.tempExporter!(
+          ticket: ticketToExport,
+          onProgress: onProgress,
+        );
+      } else {
+        tempResult = await DeployTicketExporterService.instance
+            .exportarTicketATemporal(
+              ticket: ticketToExport,
+              includeExcel: _includeExcel,
+              includeAuditScript: _includeAuditScript,
+              onProgress: onProgress,
+            );
+      }
 
       if (!mounted) {
         await tempResult.cleanup();
@@ -421,6 +564,7 @@ class _AzureDevOpsUploadTicketFilesDialogState
             comentario: comment.isEmpty ? null : comment,
             expectedRev: currentRev,
             notificarInvolucrados: _notificarInvolucrados,
+            project: _detail?.summary.project,
           );
         }
 
@@ -536,6 +680,7 @@ class _AzureDevOpsUploadTicketFilesDialogState
       final bytes = await AzureDevOpsService.instance.downloadAttachment(
         att.id,
         fileName: att.fileName,
+        project: _detail?.summary.project,
       );
       if (!mounted) return;
       final targetPath = await FilePicker.saveFile(
@@ -655,7 +800,9 @@ class _AzureDevOpsUploadTicketFilesDialogState
       title: 'Subir archivos del pase a Azure',
       subtitle: subtitleParts.join(' · '),
       minimizedTitle: 'Adjuntos #${widget.workItemId}',
-      minimizedBadge: '${_selectedPaths.length}/${_files.length}',
+      minimizedBadge: _configuringSelection
+          ? '${_selectedArtifactKeys.length}/${_allArtifacts.length}'
+          : '${_selectedPaths.length}/${_files.length}',
       icon: Icons.cloud_upload_outlined,
       accentColor: const Color(0xFF0078D4),
       initialWidth: 740,
@@ -665,7 +812,28 @@ class _AzureDevOpsUploadTicketFilesDialogState
       canClose: !_uploading,
       onClose: _closeDialog,
       headerExtraActions: [
-        if (_isTempMode && !_generating && !_uploading)
+        if (_isTempMode &&
+            widget.selectBeforeGenerate &&
+            !_configuringSelection &&
+            !_generating &&
+            !_uploading)
+          Tooltip(
+            message: 'Cambiar selección de artefactos',
+            child: InkWell(
+              key: const ValueKey('azure_upload_change_selection_btn'),
+              onTap: _returnToArtifactSelection,
+              borderRadius: BorderRadius.circular(5),
+              child: const SizedBox(
+                width: 28,
+                height: 28,
+                child: Icon(Icons.tune_rounded, size: 16, color: Colors.white),
+              ),
+            ),
+          ),
+        if (_isTempMode &&
+            !_configuringSelection &&
+            !_generating &&
+            !_uploading)
           Tooltip(
             message: 'Regenerar archivos temporales del pase',
             child: InkWell(
@@ -713,7 +881,11 @@ class _AzureDevOpsUploadTicketFilesDialogState
                     children: [
                       const Icon(Icons.upload_file_rounded, size: 16),
                       const SizedBox(width: 6),
-                      Text('Archivos del pase (${_files.length})'),
+                      Text(
+                        _configuringSelection
+                            ? 'Archivos del pase (${_selectedArtifactKeys.length}/${_allArtifacts.length})'
+                            : 'Archivos del pase (${_files.length})',
+                      ),
                     ],
                   ),
                 ),
@@ -749,11 +921,229 @@ class _AzureDevOpsUploadTicketFilesDialogState
     );
   }
 
+  Widget _buildPreGenerateSelectionView(ColorScheme cs, bool isDark) {
+    final borderColor = cs.outlineVariant.withValues(alpha: 0.35);
+    final selectedCount = _selectedArtifactKeys.length;
+    final totalArtifacts = _allArtifacts.length;
+    final extrasCount = (_includeExcel ? 1 : 0) + (_includeAuditScript ? 1 : 0);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Banner de selección previa
+        Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF202229) : cs.surfaceContainerLowest,
+            border: Border(bottom: BorderSide(color: borderColor)),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.checklist_rounded,
+                size: 16,
+                color: Color(0xFF0078D4),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Selecciona los archivos del pase que deseas generar y subir al ticket #${widget.workItemId}.',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ],
+          ),
+        ),
+        // Contenido scrollable con selector de artefactos y complementos
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DeployTicketArtifactSelectorPanel(
+                  allArtifacts: _allArtifacts,
+                  selectedArtifactKeys: _selectedArtifactKeys,
+                  selectedCategoryFilter: _selectedCategoryFilter,
+                  onCategoryFilterChanged: (category) {
+                    setState(() => _selectedCategoryFilter = category);
+                  },
+                  onToggleItem: _toggleArtifactSelection,
+                  onSelectAll: _selectAllArtifacts,
+                  onDeselectAll: _deselectAllArtifacts,
+                  maxListHeight: 245,
+                ),
+                const SizedBox(height: 12),
+                // Complementos del pase
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF202229)
+                        : cs.surfaceContainerLowest,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Complementos del pase',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 16,
+                        runSpacing: 4,
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () =>
+                                setState(() => _includeExcel = !_includeExcel),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 2,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: Checkbox(
+                                      value: _includeExcel,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      visualDensity: VisualDensity.compact,
+                                      onChanged: (v) => setState(
+                                        () => _includeExcel = v ?? false,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  const Icon(
+                                    Icons.table_chart_outlined,
+                                    size: 14,
+                                    color: Colors.green,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  const Text(
+                                    'Incluir Excel del pase',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => setState(
+                              () => _includeAuditScript = !_includeAuditScript,
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 2,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: Checkbox(
+                                      value: _includeAuditScript,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      visualDensity: VisualDensity.compact,
+                                      onChanged: (v) => setState(
+                                        () => _includeAuditScript = v ?? false,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  const Icon(
+                                    Icons.verified_user_outlined,
+                                    size: 14,
+                                    color: Colors.orange,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  const Text(
+                                    'Incluir script de auditoría',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        // Footer de selección previa
+        Container(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF1D1E23) : cs.surfaceContainerLow,
+            border: Border(top: BorderSide(color: borderColor)),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Seleccionados: $selectedCount/$totalArtifacts artefactos'
+                  '${extrasCount > 0 ? ' + $extrasCount complemento${extrasCount == 1 ? '' : 's'}' : ''}',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 10),
+              TextButton(
+                onPressed: _closeDialog,
+                child: const Text('Cancelar'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                key: const ValueKey('azure_upload_generate_continue_btn'),
+                onPressed: _hasAnythingSelectedForGeneration
+                    ? _generateTempFiles
+                    : null,
+                icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                label: const Text('Generar y continuar'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0078D4),
+                  foregroundColor: Colors.white,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildUploadTab(
     ColorScheme cs,
     bool isDark, {
     required int pendingSelectableCount,
   }) {
+    if (_configuringSelection) {
+      return _buildPreGenerateSelectionView(cs, isDark);
+    }
+
     if (_generating) {
       return Center(
         child: Padding(
@@ -839,10 +1229,23 @@ class _AzureDevOpsUploadTicketFilesDialogState
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 14),
-                FilledButton.icon(
-                  onPressed: _generateTempFiles,
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: const Text('Reintentar generación'),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.selectBeforeGenerate) ...[
+                      OutlinedButton.icon(
+                        onPressed: _returnToArtifactSelection,
+                        icon: const Icon(Icons.tune_rounded, size: 16),
+                        label: const Text('Cambiar selección'),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
+                    FilledButton.icon(
+                      onPressed: _generateTempFiles,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('Reintentar generación'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -899,7 +1302,11 @@ class _AzureDevOpsUploadTicketFilesDialogState
                 ],
               ),
               const SizedBox(height: 8),
-              Row(
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 4,
                 children: [
                   Text(
                     '$selectedCount de ${_files.length} seleccionados '
@@ -909,38 +1316,59 @@ class _AzureDevOpsUploadTicketFilesDialogState
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const Spacer(),
-                  TextButton(
-                    onPressed:
-                        _uploading ||
-                            pendingSelectableCount == 0 ||
-                            selectedCount == pendingSelectableCount
-                        ? null
-                        : _selectAll,
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      minimumSize: const Size(0, 28),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: const Text(
-                      'Seleccionar todos',
-                      style: TextStyle(fontSize: 11.5),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  TextButton(
-                    onPressed: _uploading || selectedCount == 0
-                        ? null
-                        : _selectNone,
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      minimumSize: const Size(0, 28),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: const Text(
-                      'Ninguno',
-                      style: TextStyle(fontSize: 11.5),
-                    ),
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      if (_isTempMode && widget.selectBeforeGenerate)
+                        TextButton.icon(
+                          onPressed: _uploading
+                              ? null
+                              : _returnToArtifactSelection,
+                          icon: const Icon(Icons.tune_rounded, size: 13),
+                          label: const Text(
+                            'Cambiar selección',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 28),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                      TextButton(
+                        onPressed:
+                            _uploading ||
+                                pendingSelectableCount == 0 ||
+                                selectedCount == pendingSelectableCount
+                            ? null
+                            : _selectAll,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 28),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text(
+                          'Seleccionar todos',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _uploading || selectedCount == 0
+                            ? null
+                            : _selectNone,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 28),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text(
+                          'Ninguno',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -1399,6 +1827,7 @@ class _AzureDevOpsUploadTicketFilesDialogState
                       : () => showAzureDevOpsAttachmentPreviewDialog(
                           context,
                           attachment: att,
+                          project: _detail?.summary.project,
                         ),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
@@ -1462,6 +1891,7 @@ class _AzureDevOpsUploadTicketFilesDialogState
                                 : () => showAzureDevOpsAttachmentPreviewDialog(
                                     context,
                                     attachment: att,
+                                    project: _detail?.summary.project,
                                   ),
                           ),
                           IconButton(

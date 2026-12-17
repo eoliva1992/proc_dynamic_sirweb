@@ -18,8 +18,42 @@ final RegExp _devOpsHtmlTagRegex = RegExp(
   caseSensitive: false,
 );
 
+final RegExp _markdownImageRegex = RegExp(r'!\[[^\]]*\]\([^)\s]+[^)]*\)');
+final RegExp _trailingLineSpacesRegex = RegExp(r'[ \t]+\n');
+final RegExp _excessiveNewlinesRegex = RegExp(r'\n{3,}');
+
 /// Devuelve `true` si [raw] contiene etiquetas HTML reales de Azure DevOps.
 bool containsDevOpsHtml(String raw) => _devOpsHtmlTagRegex.hasMatch(raw);
+
+/// Determina si un campo de texto largo/enriquecido de Azure DevOps (p. ej.
+/// `Custom.Certification`, `Custom.Resolution`) debe serializarse como HTML
+/// antes de enviarlo en el `PATCH`.
+///
+/// Devuelve `true` cuando:
+/// - La metadata declara `type == 'html'`, o
+/// - `fieldType` es `null` (metadata parcial) y el campo no es una lista fija
+///   de `allowedValues`, o
+/// - El contenido previo ya contenía etiquetas HTML (`originalWasHtml`), o
+/// - El usuario insertó una imagen Markdown (`![alt](url)`) en un campo sin
+///   lista cerrada de valores permitidos, para que Azure DevOps renderice
+///   `<img src="...">` en vez de mostrar el texto Markdown crudo.
+bool shouldSaveDevOpsFieldAsHtml({
+  required String? fieldType,
+  required bool originalWasHtml,
+  required String currentMarkdown,
+  bool hasAllowedValues = false,
+}) {
+  final normalizedType = fieldType?.trim().toLowerCase();
+  if (normalizedType == 'html') return true;
+  if (originalWasHtml) return true;
+  if (!hasAllowedValues && (normalizedType == null || normalizedType.isEmpty)) {
+    return true;
+  }
+  if (!hasAllowedValues && _markdownImageRegex.hasMatch(currentMarkdown)) {
+    return true;
+  }
+  return false;
+}
 
 /// Convierte Markdown (GFM) a HTML limpio para guardarlo en campos HTML de
 /// Azure DevOps (`System.Description`, `AcceptanceCriteria`, etc.).
@@ -53,8 +87,8 @@ String normalizeDevOpsRichTextToMarkdown(String raw) {
   return buffer
       .toString()
       .replaceAll('\r\n', '\n')
-      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
-      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .replaceAll(_trailingLineSpacesRegex, '\n')
+      .replaceAll(_excessiveNewlinesRegex, '\n\n')
       .trim();
 }
 
@@ -362,6 +396,11 @@ void _ensureBlankLine(StringBuffer out) {
   }
 }
 
+/// Resolver opcional para previsualizar imágenes locales/en borrador (por
+/// ejemplo `draft-image://...`) a partir de bytes en memoria sin tener que
+/// incrustar cadenas base64 largas en el Markdown.
+typedef DevOpsLocalImageResolver = Uint8List? Function(String src);
+
 /// Renderizador de Markdown GFM (con normalización automática de HTML de
 /// Azure DevOps) con texto seleccionable, bloques de código estilizados,
 /// listas, citas, tablas y enlaces clicables.
@@ -371,6 +410,7 @@ class DevOpsMarkdownView extends StatefulWidget {
   final double lineHeight;
   final bool selectable;
   final void Function(String url)? onTapLink;
+  final DevOpsLocalImageResolver? localImageResolver;
 
   const DevOpsMarkdownView({
     super.key,
@@ -379,6 +419,7 @@ class DevOpsMarkdownView extends StatefulWidget {
     this.lineHeight = 1.48,
     this.selectable = true,
     this.onTapLink,
+    this.localImageResolver,
   });
 
   @override
@@ -387,6 +428,38 @@ class DevOpsMarkdownView extends StatefulWidget {
 
 class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
   final List<TapGestureRecognizer> _recognizers = [];
+  String? _cachedRawData;
+  String _cachedNormalized = '';
+  List<md.Node> _cachedNodes = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _ensureParsed(widget.data);
+  }
+
+  @override
+  void didUpdateWidget(covariant DevOpsMarkdownView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.data != widget.data) {
+      _ensureParsed(widget.data);
+    }
+  }
+
+  void _ensureParsed(String raw) {
+    if (_cachedRawData == raw) return;
+    _cachedRawData = raw;
+    _cachedNormalized = normalizeDevOpsRichTextToMarkdown(raw);
+    if (_cachedNormalized.isEmpty) {
+      _cachedNodes = const [];
+      return;
+    }
+    final doc = md.Document(
+      extensionSet: md.ExtensionSet.gitHubFlavored,
+      encodeHtml: false,
+    );
+    _cachedNodes = doc.parse(_cachedNormalized);
+  }
 
   @override
   void dispose() {
@@ -417,16 +490,12 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
   Widget build(BuildContext context) {
     _clearRecognizers();
 
-    final normalized = normalizeDevOpsRichTextToMarkdown(widget.data);
-    if (normalized.isEmpty) {
+    _ensureParsed(widget.data);
+    if (_cachedNormalized.isEmpty) {
       return const SizedBox.shrink();
     }
 
-    final doc = md.Document(
-      extensionSet: md.ExtensionSet.gitHubFlavored,
-      encodeHtml: false,
-    );
-    final nodes = doc.parse(normalized);
+    final nodes = _cachedNodes;
 
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
@@ -559,6 +628,7 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
                     alt: alt,
                     isDark: isDark,
                     cs: cs,
+                    localImageResolver: widget.localImageResolver,
                     onOpenExternal: () => _openUrl(src),
                   ),
                 );
@@ -880,6 +950,7 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
               alt: alt,
               isDark: isDark,
               cs: cs,
+              localImageResolver: widget.localImageResolver,
               onOpenExternal: () => _openUrl(src),
             ),
           );
@@ -1126,6 +1197,7 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
                     isDark: isDark,
                     cs: cs,
                     maxHeight: 220,
+                    localImageResolver: widget.localImageResolver,
                     onOpenExternal: () => _openUrl(src),
                   ),
                 ),
@@ -1274,6 +1346,7 @@ class _DevOpsInlineImage extends StatefulWidget {
   final bool isDark;
   final ColorScheme cs;
   final double maxHeight;
+  final DevOpsLocalImageResolver? localImageResolver;
   final VoidCallback onOpenExternal;
 
   const _DevOpsInlineImage({
@@ -1282,6 +1355,7 @@ class _DevOpsInlineImage extends StatefulWidget {
     required this.isDark,
     required this.cs,
     required this.onOpenExternal,
+    this.localImageResolver,
     this.maxHeight = 280,
   });
 
@@ -1304,7 +1378,8 @@ class _DevOpsInlineImageState extends State<_DevOpsInlineImage> {
   @override
   void didUpdateWidget(covariant _DevOpsInlineImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.src != widget.src) {
+    if (oldWidget.src != widget.src ||
+        oldWidget.localImageResolver != widget.localImageResolver) {
       _prepareSource();
     }
   }
@@ -1315,6 +1390,12 @@ class _DevOpsInlineImageState extends State<_DevOpsInlineImage> {
     _headersFuture = null;
 
     final src = widget.src.trim();
+    final localBytes = widget.localImageResolver?.call(src);
+    if (localBytes != null && localBytes.isNotEmpty) {
+      _dataUriBytes = localBytes;
+      return;
+    }
+
     if (src.startsWith('data:image/')) {
       final commaIdx = src.indexOf(',');
       if (commaIdx > 0) {
@@ -1432,7 +1513,11 @@ class _DevOpsInlineImageState extends State<_DevOpsInlineImage> {
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: _dataUriBytes != null
-                        ? Image.memory(_dataUriBytes!, fit: BoxFit.contain)
+                        ? Image.memory(
+                            _dataUriBytes!,
+                            fit: BoxFit.contain,
+                            cacheWidth: 1600,
+                          )
                         : Image.network(
                             widget.src,
                             headers: (headers != null && headers.isNotEmpty)
@@ -1596,6 +1681,7 @@ class _DevOpsInlineImageState extends State<_DevOpsInlineImage> {
         Image.memory(
           _dataUriBytes!,
           fit: BoxFit.contain,
+          cacheWidth: 1200,
           errorBuilder: (_, _, _) =>
               _buildFallbackCard(context, reason: 'No se pudo decodificar'),
         ),

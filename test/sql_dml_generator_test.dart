@@ -131,9 +131,9 @@ void main() {
     });
 
     test(
-      'fragmenta CLOB y textos mayores a 3000 caracteres con TO_CLOB para evitar ORA-01704',
+      'fragmenta CLOB y textos largos con TO_CLOB multilínea para evitar ORA-01704 y SP2-0341',
       () {
-        final largeText = 'A' * 7500;
+        final largeText = 'A' * 3500;
         final result = SqlQueryResult(
           columns: const [
             SqlColumn(name: 'ID', dataType: 'NUMBER'),
@@ -153,13 +153,53 @@ void main() {
             "INSERT INTO PROCEDIMIENTODINAMICO (ID, DE_TEXTO) VALUES (1, ",
           ),
         );
-        // Debe dividirse en 3 partes: 3000, 3000 y 1500 caracteres
         expect(
           sql,
           contains(
-            "TO_CLOB('${'A' * 3000}') || TO_CLOB('${'A' * 3000}') || TO_CLOB('${'A' * 1500}')",
+            "TO_CLOB('${'A' * 1500}')\n"
+            "    || TO_CLOB('${'A' * 1500}')\n"
+            "    || TO_CLOB('${'A' * 500}')",
           ),
         );
+        for (final line in sql.split('\n')) {
+          expect(line.length, lessThanOrEqualTo(2000));
+        }
+      },
+    );
+
+    test(
+      'divide líneas en tablas anchas (~200 columnas) para INSERT, UPDATE y MERGE',
+      () {
+        final cols = <SqlColumn>[
+          const SqlColumn(name: 'CD_ORDEN', dataType: 'NUMBER'),
+          for (var i = 1; i <= 200; i++)
+            SqlColumn(
+              name: 'COMPONENTE_PL_DEPENDENCIA_$i',
+              dataType: 'VARCHAR2',
+            ),
+        ];
+        final row = <dynamic>[702810, for (var i = 1; i <= 200; i++) 'VAL_$i'];
+        final wideResult = SqlQueryResult(
+          columns: cols,
+          rows: [row],
+          returnedRows: 1,
+          truncated: false,
+          durationMs: 2,
+        );
+
+        final scripts = [
+          generateInsert('ORDENCONFIGURACION', wideResult, [0]),
+          generateUpdate('ORDENCONFIGURACION', wideResult, [0], ['CD_ORDEN']),
+          generateMerge('ORDENCONFIGURACION', wideResult, [0], ['CD_ORDEN']),
+        ];
+
+        for (final sql in scripts) {
+          expect(sql, contains('COMPONENTE_PL_DEPENDENCIA_1'));
+          expect(sql, contains('COMPONENTE_PL_DEPENDENCIA_200'));
+          for (final line in sql.split('\n')) {
+            expect(line.length, lessThanOrEqualTo(2000));
+          }
+        }
       },
     );
 

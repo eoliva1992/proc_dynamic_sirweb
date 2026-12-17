@@ -6,10 +6,14 @@ import 'package:flutter/services.dart';
 
 import '../services/schema_recents_service.dart';
 import '../services/schema_service.dart';
+import '../services/tour_service.dart';
 import 'ambiente_selector.dart';
 import 'app_toast.dart';
 import 'code_editor_panel.dart' show showEjecutarLlamadaWindow;
 import 'constellation_background.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'schema_command_palette.dart';
 import 'schema_object_details_sheet.dart';
 import 'source_float_window.dart';
@@ -87,6 +91,40 @@ class _SchemaSidebarState extends State<SchemaSidebar> {
   // Secciones plegadas por tipo
   final _collapsed = <String, bool>{};
 
+  final GlobalKey _tourWelcomeKey = GlobalKey();
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourQuickSearchKey = GlobalKey();
+  final GlobalKey _tourRefreshKey = GlobalKey();
+  final GlobalKey _tourSearchKey = GlobalKey();
+  final GlobalKey _tourFiltersKey = GlobalKey();
+  final GlobalKey _tourTreeKey = GlobalKey();
+
+  void _startTour({bool isAuto = false}) {
+    if (!mounted || !widget.isOpen) return;
+    TourService.instance.startTour(
+      scope: TourScope.schemaSidebar,
+      keys: [
+        _tourWelcomeKey,
+        _tourAmbienteKey,
+        _tourQuickSearchKey,
+        _tourRefreshKey,
+        _tourSearchKey,
+        _tourFiltersKey,
+        _tourTreeKey,
+      ],
+      context: context,
+      isAuto: isAuto,
+    );
+  }
+
+  void _maybeAutoStart() {
+    if (!widget.isOpen) return;
+    Future.delayed(const Duration(milliseconds: 350), () {
+      if (!mounted || !widget.isOpen) return;
+      _startTour(isAuto: true);
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -98,12 +136,15 @@ class _SchemaSidebarState extends State<SchemaSidebar> {
     );
     _loadMeta();
     _loadSaved();
+    _maybeAutoStart();
   }
 
   @override
   void didUpdateWidget(SchemaSidebar old) {
     super.didUpdateWidget(old);
-    // El ambiente ya es gestionado internamente; no se sincroniza con el tab.
+    if (!old.isOpen && widget.isOpen) {
+      _maybeAutoStart();
+    }
   }
 
   @override
@@ -316,12 +357,35 @@ class _SchemaSidebarState extends State<SchemaSidebar> {
               right: BorderSide(color: border.withValues(alpha: 0.7)),
             ),
           ),
-          child: Column(
+          child: Stack(
             children: [
-              _buildHeader(isDark),
-              _buildSearch(isDark, border),
-              _buildFilterChips(isDark),
-              Expanded(child: _buildBody(isDark)),
+              Column(
+                children: [
+                  _buildHeader(isDark),
+                  GuidedShowcase(
+                    showcaseKey: _tourSearchKey,
+                    step: TourCatalog.schemaSidebarSearch,
+                    child: _buildSearch(isDark, border),
+                  ),
+                  GuidedShowcase(
+                    showcaseKey: _tourFiltersKey,
+                    step: TourCatalog.schemaBtnFilters,
+                    child: _buildFilterChips(isDark),
+                  ),
+                  Expanded(
+                    child: GuidedShowcase(
+                      showcaseKey: _tourTreeKey,
+                      step: TourCatalog.schemaSidebarTree,
+                      targetPadding: EdgeInsets.zero,
+                      child: _buildBody(isDark),
+                    ),
+                  ),
+                ],
+              ),
+              TourWelcomeAnchor(
+                showcaseKey: _tourWelcomeKey,
+                step: TourCatalog.welcomeSchemaSidebar,
+              ),
             ],
           ),
         ),
@@ -359,49 +423,72 @@ class _SchemaSidebarState extends State<SchemaSidebar> {
             ),
           ),
           const SizedBox(width: 6),
-          _buildAmbienteChip(),
+          GuidedShowcase(
+            showcaseKey: _tourAmbienteKey,
+            step: TourCatalog.schemaSidebarAmbiente,
+            child: _buildAmbienteChip(),
+          ),
           const Spacer(),
           // Ctrl+K quick access
-          Tooltip(
-            message: 'Búsqueda rápida (Ctrl+K)',
-            child: InkWell(
-              onTap: () =>
-                  showSchemaCommandPalette(context, ambiente: _ambiente),
-              borderRadius: BorderRadius.circular(4),
-              child: const Padding(
-                padding: EdgeInsets.all(4),
-                child: Icon(Icons.search, size: 16, color: Colors.white70),
+          GuidedShowcase(
+            showcaseKey: _tourQuickSearchKey,
+            step: TourCatalog.schemaBtnQuickSearch,
+            child: Tooltip(
+              message: 'Búsqueda rápida (Ctrl+K)',
+              child: InkWell(
+                onTap: () =>
+                    showSchemaCommandPalette(context, ambiente: _ambiente),
+                borderRadius: BorderRadius.circular(4),
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.search, size: 16, color: Colors.white70),
+                ),
               ),
             ),
           ),
           const SizedBox(width: 2),
           // Refresh
-          Tooltip(
-            message: 'Recargar esquema',
-            child: InkWell(
-              onTap: _refreshSchema,
-              borderRadius: BorderRadius.circular(4),
-              child: ValueListenableBuilder<SchemaLoadStatus>(
-                valueListenable: SchemaService.instance.status,
-                builder: (context2, status, child) {
-                  if (status == SchemaLoadStatus.refreshing ||
-                      status == SchemaLoadStatus.loadingServer) {
-                    return const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        color: Colors.white60,
-                        strokeWidth: 1.5,
+          GuidedShowcase(
+            showcaseKey: _tourRefreshKey,
+            step: TourCatalog.schemaBtnRefresh,
+            child: Tooltip(
+              message: 'Recargar esquema',
+              child: InkWell(
+                onTap: _refreshSchema,
+                borderRadius: BorderRadius.circular(4),
+                child: ValueListenableBuilder<SchemaLoadStatus>(
+                  valueListenable: SchemaService.instance.status,
+                  builder: (context2, status, child) {
+                    if (status == SchemaLoadStatus.refreshing ||
+                        status == SchemaLoadStatus.loadingServer) {
+                      return const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          color: Colors.white60,
+                          strokeWidth: 1.5,
+                        ),
+                      );
+                    }
+                    return const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.refresh,
+                        size: 16,
+                        color: Colors.white70,
                       ),
                     );
-                  }
-                  return const Padding(
-                    padding: EdgeInsets.all(4),
-                    child: Icon(Icons.refresh, size: 16, color: Colors.white70),
-                  );
-                },
+                  },
+                ),
               ),
             ),
+          ),
+          const SizedBox(width: 2),
+          TourHelpButton(
+            onPressed: () => _startTour(isAuto: false),
+            tooltip: 'Ver guía del explorador de esquema',
+            style: TourHelpButtonStyle.headerDark,
+            size: 24,
           ),
           const SizedBox(width: 2),
           // Colapsar

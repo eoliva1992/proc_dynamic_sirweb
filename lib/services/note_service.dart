@@ -35,6 +35,7 @@ class NoteService {
   static final instance = NoteService._();
 
   static http.Client _client = http.Client();
+  static Duration requestTimeout = const Duration(seconds: 20);
 
   @visibleForTesting
   static void setHttpClientForTesting(http.Client? client) {
@@ -106,7 +107,9 @@ class NoteService {
       },
     );
 
-    final res = await _client.get(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .get(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     final body = _decode(res);
     final items = _extractItems(body);
 
@@ -127,7 +130,9 @@ class NoteService {
     final uri = Uri.parse(
       '$baseUrl/${Uri.encodeComponent(id)}',
     ).replace(queryParameters: {'requestingUser': requestingUser});
-    final res = await _client.get(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .get(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     final body = _decode(res);
     final map = _firstMap(body);
     if (map == null) {
@@ -143,21 +148,25 @@ class NoteService {
       ownerUser: note.ownerUser.isEmpty ? currentUser : note.ownerUser,
     );
     final baseUrl = await getBaseUrl();
-    final res = await _client.post(
-      Uri.parse(baseUrl),
-      headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
-      body: jsonEncode(payload.toCreateJson()),
-    );
+    final res = await _client
+        .post(
+          Uri.parse(baseUrl),
+          headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
+          body: jsonEncode(payload.toCreateJson()),
+        )
+        .timeout(requestTimeout);
     return _noteFromResponse(res, fallback: payload);
   }
 
   Future<Note> update(Note note, {required String requestingUser}) async {
     final baseUrl = await getBaseUrl();
-    final res = await _client.put(
-      Uri.parse('$baseUrl/${Uri.encodeComponent(note.id)}'),
-      headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
-      body: jsonEncode(note.toUpdateJson(requestingUser: requestingUser)),
-    );
+    final res = await _client
+        .put(
+          Uri.parse('$baseUrl/${Uri.encodeComponent(note.id)}'),
+          headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
+          body: jsonEncode(note.toUpdateJson(requestingUser: requestingUser)),
+        )
+        .timeout(requestTimeout);
     return _noteFromResponse(
       res,
       fallback: note.copyWith(version: note.version + 1),
@@ -176,7 +185,9 @@ class NoteService {
     final uri = Uri.parse(
       '$baseUrl/${Uri.encodeComponent(id)}',
     ).replace(queryParameters: {'requestingUser': requestingUser});
-    final res = await _client.delete(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .delete(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     _decode(res);
   }
 
@@ -193,11 +204,16 @@ class NoteService {
         .map((e) => '${e.key}:${e.value.asignacionLabel}')
         .join(',');
     final baseUrl = await getBaseUrl();
-    final res = await _client.post(
-      Uri.parse('$baseUrl/${Uri.encodeComponent(id)}/compartir'),
-      headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
-      body: jsonEncode({'ownerUser': ownerUser, 'asignaciones': asignaciones}),
-    );
+    final res = await _client
+        .post(
+          Uri.parse('$baseUrl/${Uri.encodeComponent(id)}/compartir'),
+          headers: const {'Content-Type': 'application/json', 'Accept': '*/*'},
+          body: jsonEncode({
+            'ownerUser': ownerUser,
+            'asignaciones': asignaciones,
+          }),
+        )
+        .timeout(requestTimeout);
     final body = _decode(res);
     final map = _firstMap(body);
     if (map == null) {
@@ -220,7 +236,9 @@ class NoteService {
             'targetUser': targetUser,
           },
         );
-    final res = await _client.delete(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .delete(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     _decode(res);
   }
 
@@ -232,7 +250,9 @@ class NoteService {
     final uri = Uri.parse(
       '$baseUrl/${Uri.encodeComponent(id)}/comparticiones',
     ).replace(queryParameters: {'ownerUser': ownerUser});
-    final res = await _client.get(uri, headers: const {'Accept': '*/*'});
+    final res = await _client
+        .get(uri, headers: const {'Accept': '*/*'})
+        .timeout(requestTimeout);
     final body = _decode(res);
     final raw = switch (body) {
       List list => list,

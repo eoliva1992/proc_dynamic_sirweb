@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/procedimiento.dart';
 import 'app_log.dart';
 
@@ -230,6 +231,47 @@ abstract final class BackupService {
 
   // ── Abrir el explorador de archivos ─────────────────────────────────────
 
+  /// Abre una carpeta en el explorador de archivos del sistema y la trae al
+  /// frente en Windows.
+  ///
+  /// En Windows se prioriza [launchUrl] con `Uri.directory` (`ShellExecuteW`),
+  /// que se ejecuta desde el proceso con foco activo para que Windows transfiera
+  /// el primer plano al Explorador en lugar de abrirlo detrás de la app.
+  static Future<bool> openFolderInExplorer(String dirPath) async {
+    try {
+      final trimmed = dirPath.trim();
+      if (trimmed.isEmpty) return false;
+      final dir = Directory(trimmed);
+      final target = dir.existsSync() ? dir.absolute.path : trimmed;
+
+      if (Platform.isWindows) {
+        final uri = Uri.directory(target, windows: true);
+        final launched = await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+        );
+        if (launched) return true;
+        // Fallback a explorer.exe si ShellExecuteW no pudo abrir la ruta
+        await Process.start('explorer.exe', [
+          target,
+        ], mode: ProcessStartMode.detached);
+        return true;
+      }
+      if (Platform.isMacOS) {
+        final r = await Process.run('open', [target]);
+        return r.exitCode == 0;
+      }
+      if (Platform.isLinux) {
+        final r = await Process.run('xdg-open', [target]);
+        return r.exitCode == 0;
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[BackupService] No se pudo abrir la carpeta: $e');
+      return false;
+    }
+  }
+
   /// Abre el explorador de archivos del sistema con [path] seleccionado.
   /// Devuelve `true` si se lanzó el proceso correctamente.
   static Future<bool> revealInExplorer(String path) async {
@@ -240,8 +282,14 @@ abstract final class BackupService {
           : File(path).parent.absolute.path;
 
       if (Platform.isWindows) {
+        if (!file.existsSync() && Directory(target).existsSync()) {
+          return await openFolderInExplorer(target);
+        }
         // explorer.exe siempre devuelve exit code 1, incluso en éxito.
-        await Process.run('explorer.exe', ['/select,', target]);
+        await Process.start('explorer.exe', [
+          '/select,',
+          target,
+        ], mode: ProcessStartMode.detached);
         return true;
       }
       if (Platform.isMacOS) {
@@ -321,6 +369,11 @@ abstract final class BackupService {
     final fecha =
         '${now.year}-${p(now.month)}-${p(now.day)} ${p(now.hour)}:${p(now.minute)}:${p(now.second)}';
     final estado = proc.activo ? '1' : '0';
+    final ultimoUsuarioRaw = proc.cdUsuario?.trim();
+    final ultimoUsuario =
+        (ultimoUsuarioRaw != null && ultimoUsuarioRaw.isNotEmpty)
+        ? ultimoUsuarioRaw
+        : '-';
 
     final safeTextoLiteral = formatClobLiteral(proc.deTexto);
 
@@ -369,6 +422,7 @@ abstract final class BackupService {
 -- Config        : ${proc.inConfiguracion}
 -- TipoScript    : ${mode.label}
 -- Usuario       : $cdUsuario
+-- UltimoUsuario : $ultimoUsuario
 -- FechaBackup   : $fecha
 -- ============================================================
 -- Para restaurar: ejecutar en SQL*Plus o herramienta Oracle

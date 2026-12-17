@@ -43,6 +43,8 @@ class DevOpsMarkdownEditor extends StatefulWidget {
   final VoidCallback? onChanged;
   final VoidCallback? onSubmitShortcut;
   final DevOpsImageUploader? onUploadImage;
+  final DevOpsLocalImageResolver? localImageResolver;
+  final Key? textFieldKey;
   final Widget? footer;
 
   const DevOpsMarkdownEditor({
@@ -67,6 +69,8 @@ class DevOpsMarkdownEditor extends StatefulWidget {
     this.onChanged,
     this.onSubmitShortcut,
     this.onUploadImage,
+    this.localImageResolver,
+    this.textFieldKey,
     this.footer,
   });
 
@@ -173,7 +177,11 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   late bool _previewMode;
   bool _focused = false;
   bool _draggingImage = false;
+  bool _readingClipboard = false;
   bool _uploadingImage = false;
+  String? _imageStatusLabel;
+
+  bool get _isProcessingImage => _readingClipboard || _uploadingImage;
 
   @override
   void initState() {
@@ -274,12 +282,24 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     if (_previewMode) {
       setState(() => _previewMode = false);
     }
-    setState(() => _uploadingImage = true);
+    setState(() {
+      _uploadingImage = true;
+      _imageStatusLabel = images.length > 1
+          ? 'Subiendo ${images.length} imágenes...'
+          : 'Subiendo imagen...';
+    });
 
     try {
       final insertedSnippets = <String>[];
-      for (final img in images) {
+      for (var i = 0; i < images.length; i++) {
+        final img = images[i];
         if (img.bytes.isEmpty) continue;
+        if (images.length > 1 && mounted) {
+          setState(
+            () => _imageStatusLabel =
+                'Subiendo imagen ${i + 1} de ${images.length}...',
+          );
+        }
         final url = await uploader(img.fileName, img.bytes);
         if (url != null && url.trim().isNotEmpty) {
           insertedSnippets.add('![${img.fileName}](${url.trim()})');
@@ -295,7 +315,12 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
       }
     } finally {
       if (mounted) {
-        setState(() => _uploadingImage = false);
+        setState(() {
+          _uploadingImage = false;
+          if (!_readingClipboard) {
+            _imageStatusLabel = null;
+          }
+        });
       }
     }
   }
@@ -336,8 +361,35 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   }
 
   Future<void> _handlePasteShortcut() async {
+    if (_isProcessingImage) {
+      AppToast.info('Ya hay una imagen procesándose. Espera un momento...');
+      return;
+    }
+
     if (widget.onUploadImage != null) {
-      final clipImg = await ClipboardImageService.readImage();
+      // Si el portapapeles ya tiene texto plano, evitar demorar el pegado
+      // esperando a PowerShell salvo que no haya texto.
+      // Nota: algunos navegadores ponen imagen + URL/HTML; en esos casos
+      // `Clipboard.getData(kTextPlain)` puede venir vacío cuando es una captura
+      // de pantalla pura (Win+Shift+S / Snipping Tool / copiar imagen).
+      setState(() {
+        _readingClipboard = true;
+        _imageStatusLabel = 'Leyendo imagen del portapapeles...';
+      });
+      ClipboardImagePayload? clipImg;
+      try {
+        clipImg = await ClipboardImageService.readImage();
+      } finally {
+        if (mounted) {
+          setState(() {
+            _readingClipboard = false;
+            if (!_uploadingImage) {
+              _imageStatusLabel = null;
+            }
+          });
+        }
+      }
+      if (!mounted) return;
       if (clipImg != null && clipImg.bytes.isNotEmpty) {
         await _uploadAndInsertImages([
           (fileName: clipImg.fileName, bytes: clipImg.bytes),
@@ -580,6 +632,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                     data: widget.controller.text,
                     fontSize: 12.6,
                     lineHeight: 1.52,
+                    localImageResolver: widget.localImageResolver,
                   )
                 : Row(
                     children: [
@@ -612,15 +665,13 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
       }
 
       final shortcuts = <ShortcutActivator, VoidCallback>{
-        if (acceptsImages)
-          const SingleActivator(LogicalKeyboardKey.keyV, control: true):
-              _handlePasteShortcut,
         if (widget.onSubmitShortcut != null)
           const SingleActivator(LogicalKeyboardKey.enter, control: true):
               widget.onSubmitShortcut!,
       };
 
-      final textField = TextField(
+      Widget editorField = TextField(
+        key: widget.textFieldKey,
         controller: widget.controller,
         focusNode: _effectiveFocusNode,
         minLines: widget.fillAvailableHeight ? null : widget.minLines,
@@ -645,8 +696,24 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
         ),
       );
 
-      if (shortcuts.isEmpty) return textField;
-      return CallbackShortcuts(bindings: shortcuts, child: textField);
+      // Interceptar PasteTextIntent cubre Ctrl+V, Win+V (Ctrl+Meta+V en main.dart),
+      // Shift+Insert y clic derecho -> Pegar sin disparos duplicados.
+      if (acceptsImages) {
+        editorField = Actions(
+          actions: <Type, Action<Intent>>{
+            PasteTextIntent: CallbackAction<PasteTextIntent>(
+              onInvoke: (_) {
+                _handlePasteShortcut();
+                return null;
+              },
+            ),
+          },
+          child: editorField,
+        );
+      }
+
+      if (shortcuts.isEmpty) return editorField;
+      return CallbackShortcuts(bindings: shortcuts, child: editorField);
     }
 
     final editorCard = AnimatedContainer(
@@ -818,7 +885,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                                     ),
                                   ),
                                 ],
-                                if (_uploadingImage) ...[
+                                if (_isProcessingImage) ...[
                                   const SizedBox(width: 8),
                                   SizedBox(
                                     width: 12,
@@ -830,7 +897,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                                   ),
                                   const SizedBox(width: 5),
                                   Text(
-                                    'Subiendo imagen...',
+                                    _imageStatusLabel ?? 'Procesando imagen...',
                                     style: TextStyle(
                                       fontSize: 10.5,
                                       color: cs.primary,
@@ -994,7 +1061,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                                 tooltip: acceptsImages
                                     ? 'Insertar imagen (también puedes pegar con Ctrl+V o arrastrar)'
                                     : 'Imagen (![alt](url))',
-                                onTap: _uploadingImage
+                                onTap: _isProcessingImage
                                     ? null
                                     : _pickAndInsertImage,
                               ),
@@ -1014,6 +1081,59 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                             ),
                           ),
                         ),
+                    ],
+                  ),
+                ),
+
+              // Indicador visible mientras se lee el portapapeles o se sube una imagen
+              if (_isProcessingImage)
+                Container(
+                  key: const ValueKey('devops_md_image_progress'),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: isDark ? 0.16 : 0.08),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: cs.primary.withValues(alpha: 0.30),
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      LinearProgressIndicator(
+                        minHeight: 2.5,
+                        color: cs.primary,
+                        backgroundColor: cs.primary.withValues(alpha: 0.14),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: cs.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _imageStatusLabel ?? 'Procesando imagen...',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.primary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ),

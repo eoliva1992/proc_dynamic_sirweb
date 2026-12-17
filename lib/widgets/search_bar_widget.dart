@@ -4,6 +4,9 @@ import 'package:flutter_mobx/flutter_mobx.dart';
 import '../models/configuracion_tipo.dart';
 import '../providers/procedimientos_provider.dart';
 import 'ambiente_selector.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'search_tab_state.dart';
 
 class SearchBarWidget extends StatefulWidget {
@@ -11,6 +14,14 @@ class SearchBarWidget extends StatefulWidget {
   final String ambiente;
   final ValueChanged<String> onAmbienteChanged;
   final VoidCallback? onNewProcedure;
+  final VoidCallback? onStartTour;
+  final GlobalKey? tourAmbienteKey;
+  final GlobalKey? tourSearchInputKey;
+  final GlobalKey? tourFavoritesKey;
+  final GlobalKey? tourFiltersKey;
+  final GlobalKey? tourBuscarKey;
+  final GlobalKey? tourRefreshKey;
+  final GlobalKey? tourNewProcKey;
 
   const SearchBarWidget({
     super.key,
@@ -18,6 +29,14 @@ class SearchBarWidget extends StatefulWidget {
     required this.ambiente,
     required this.onAmbienteChanged,
     this.onNewProcedure,
+    this.onStartTour,
+    this.tourAmbienteKey,
+    this.tourSearchInputKey,
+    this.tourFavoritesKey,
+    this.tourFiltersKey,
+    this.tourBuscarKey,
+    this.tourRefreshKey,
+    this.tourNewProcKey,
   });
 
   @override
@@ -148,6 +167,16 @@ class _SearchBarWidgetState extends State<SearchBarWidget> {
                 final compact = constraints.maxWidth < _kCompactWidth;
                 final ultra = constraints.maxWidth < _kUltraWidth;
 
+                final searchFieldWidget = _buildSearchField(
+                  cs,
+                  compact: compact,
+                );
+                final filtersToggleWidget = _buildFiltersToggle(cs);
+                final ambienteWidget = AmbienteSelector(
+                  value: widget.ambiente,
+                  onChanged: _onAmbienteChanged,
+                );
+
                 final content = Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -155,28 +184,86 @@ class _SearchBarWidgetState extends State<SearchBarWidget> {
                     Row(
                       children: [
                         Expanded(
-                          child: _buildSearchField(cs, compact: compact),
+                          child: widget.tourSearchInputKey != null
+                              ? GuidedShowcase(
+                                  showcaseKey: widget.tourSearchInputKey!,
+                                  step: TourCatalog.searchInput,
+                                  child: searchFieldWidget,
+                                )
+                              : searchFieldWidget,
                         ),
                         const SizedBox(width: 8),
-                        _buildFavoritesButton(provider),
+                        if (widget.tourFavoritesKey != null)
+                          GuidedShowcase(
+                            showcaseKey: widget.tourFavoritesKey!,
+                            step: TourCatalog.searchFavoritesBtn,
+                            child: _buildFavoritesButton(provider),
+                          )
+                        else
+                          _buildFavoritesButton(provider),
                         const SizedBox(width: 8),
-                        _buildFiltersToggle(cs),
+                        if (widget.tourFiltersKey != null)
+                          GuidedShowcase(
+                            showcaseKey: widget.tourFiltersKey!,
+                            step: TourCatalog.searchFilters,
+                            child: filtersToggleWidget,
+                          )
+                        else
+                          filtersToggleWidget,
                         const SizedBox(width: 8),
-                        _buildBuscarButton(compact: compact),
+                        if (widget.tourBuscarKey != null)
+                          GuidedShowcase(
+                            showcaseKey: widget.tourBuscarKey!,
+                            step: TourCatalog.searchRunBtn,
+                            child: _buildBuscarButton(compact: compact),
+                          )
+                        else
+                          _buildBuscarButton(compact: compact),
                         if (hasSearched) ...[
                           const SizedBox(width: 4),
-                          _buildRefreshButton(compact: compact),
+                          if (widget.tourRefreshKey != null)
+                            GuidedShowcase(
+                              showcaseKey: widget.tourRefreshKey!,
+                              step: TourCatalog.searchRefreshBtn,
+                              child: _buildRefreshButton(compact: compact),
+                            )
+                          else
+                            _buildRefreshButton(compact: compact),
                         ],
                         const SizedBox(width: 8),
-                        AmbienteSelector(
-                          value: widget.ambiente,
-                          onChanged: _onAmbienteChanged,
-                        ),
+                        if (widget.tourAmbienteKey != null)
+                          GuidedShowcase(
+                            showcaseKey: widget.tourAmbienteKey!,
+                            step: TourCatalog.searchAmbiente,
+                            child: ambienteWidget,
+                          )
+                        else
+                          ambienteWidget,
                         if (widget.onNewProcedure != null)
                           if (ultra)
                             ..._buildOverflowMenu()
-                          else
+                          else if (widget.tourNewProcKey != null) ...[
+                            const SizedBox(width: 8),
+                            GuidedShowcase(
+                              showcaseKey: widget.tourNewProcKey!,
+                              step: TourCatalog.searchNewProc,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: _buildNewProcButton(
+                                  compact: compact,
+                                ).where((w) => w is! SizedBox).toList(),
+                              ),
+                            ),
+                          ] else
                             ..._buildNewProcButton(compact: compact),
+                        if (widget.onStartTour != null) ...[
+                          const SizedBox(width: 6),
+                          TourHelpButton(
+                            onPressed: widget.onStartTour!,
+                            tooltip: 'Ver guía del buscador de procedimientos',
+                            size: 34,
+                          ),
+                        ],
                       ],
                     ),
                     AnimatedSize(
@@ -394,86 +481,89 @@ class _SearchBarWidgetState extends State<SearchBarWidget> {
   }
 
   Widget _buildConfigFilter(List<ConfiguracionTipo> configs, ColorScheme cs) {
-    return Container(
-      height: 38,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: cs.outline),
-      ),
-      child: Stack(
-        alignment: Alignment.bottomCenter,
-        children: [
-          DropdownButtonHideUnderline(
-            child: DropdownButton<String?>(
-              value: _selectedConfig,
-              hint: Text(
-                'Tipo',
-                style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
-              ),
-              dropdownColor: cs.surfaceContainerHigh,
-              isDense: true,
-              style: TextStyle(color: cs.onSurface, fontSize: 12),
-              icon: Icon(
-                Icons.arrow_drop_down,
-                color: cs.onSurfaceVariant,
-                size: 18,
-              ),
-              items: [
-                DropdownMenuItem<String?>(
-                  value: null,
-                  child: Text(
-                    'Todos los tipos',
-                    style: TextStyle(color: cs.onSurfaceVariant),
-                  ),
+    return Tooltip(
+      message: 'Filtrar procedimientos por tipo de configuración',
+      child: Container(
+        height: 38,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: cs.outline),
+        ),
+        child: Stack(
+          alignment: Alignment.bottomCenter,
+          children: [
+            DropdownButtonHideUnderline(
+              child: DropdownButton<String?>(
+                value: _selectedConfig,
+                hint: Text(
+                  'Tipo',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
                 ),
-                if (configs.isEmpty)
-                  // Fallback si no cargaron aún
-                  ...[
-                    'D',
-                    'J',
-                    'A',
-                    'G',
-                    'S',
-                    'C',
-                    'F',
-                    'T',
-                    'V',
-                    'O',
-                    'I',
-                  ].map(
-                    (c) => DropdownMenuItem<String?>(
-                      value: c,
-                      child: Text(c, style: TextStyle(color: cs.onSurface)),
+                dropdownColor: cs.surfaceContainerHigh,
+                isDense: true,
+                style: TextStyle(color: cs.onSurface, fontSize: 12),
+                icon: Icon(
+                  Icons.arrow_drop_down,
+                  color: cs.onSurfaceVariant,
+                  size: 18,
+                ),
+                items: [
+                  DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text(
+                      'Todos los tipos',
+                      style: TextStyle(color: cs.onSurfaceVariant),
                     ),
-                  )
-                else
-                  ...configs.map(
-                    (c) => DropdownMenuItem<String?>(
-                      value: c.cdModulo,
-                      child: Text(
-                        '${c.cdModulo} — ${c.deArgumento}',
-                        style: TextStyle(color: cs.onSurface),
-                        overflow: TextOverflow.ellipsis,
+                  ),
+                  if (configs.isEmpty)
+                    // Fallback si no cargaron aún
+                    ...[
+                      'D',
+                      'J',
+                      'A',
+                      'G',
+                      'S',
+                      'C',
+                      'F',
+                      'T',
+                      'V',
+                      'O',
+                      'I',
+                    ].map(
+                      (c) => DropdownMenuItem<String?>(
+                        value: c,
+                        child: Text(c, style: TextStyle(color: cs.onSurface)),
+                      ),
+                    )
+                  else
+                    ...configs.map(
+                      (c) => DropdownMenuItem<String?>(
+                        value: c.cdModulo,
+                        child: Text(
+                          '${c.cdModulo} — ${c.deArgumento}',
+                          style: TextStyle(color: cs.onSurface),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ),
-                  ),
-              ],
-              onChanged: (v) {
-                setState(() => _selectedConfig = v);
-                widget.tabState.config = v;
-                if (widget.tabState.hasSearched) _buscar();
-              },
+                ],
+                onChanged: (v) {
+                  setState(() => _selectedConfig = v);
+                  widget.tabState.config = v;
+                  if (widget.tabState.hasSearched) _buscar();
+                },
+              ),
             ),
-          ),
-          if (configs.isEmpty)
-            const LinearProgressIndicator(
-              minHeight: 2,
-              color: Color(0xFF0078D4),
-              backgroundColor: Colors.transparent,
-            ),
-        ],
+            if (configs.isEmpty)
+              LinearProgressIndicator(
+                minHeight: 2,
+                color: cs.primary,
+                backgroundColor: Colors.transparent,
+              ),
+          ],
+        ),
       ),
     );
   }

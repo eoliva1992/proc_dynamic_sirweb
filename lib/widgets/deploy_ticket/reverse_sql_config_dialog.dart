@@ -7,9 +7,13 @@ import 'package:flutter/services.dart'
 import '../../models/reverse_sql_config.dart';
 import '../../providers/procedimientos_provider.dart';
 import '../../services/deploy_ticket_exporter_service.dart';
+import '../../services/tour_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart';
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_host.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 import 'reverse_sql_visual_form.dart';
 import 'reverse_sql_yaml_editor.dart';
 
@@ -34,6 +38,10 @@ class ReverseSqlConfigDialog extends StatefulWidget {
   /// Ambiente Oracle para resolución de metadatos de esquema y columnas ('Desa', 'Prod', etc.).
   final String? ambiente;
 
+  /// Ambiente de destino (DBD) contra el cual detectar columnas modificadas
+  /// (por defecto 'Prod').
+  final String? referenceAmbiente;
+
   /// Servicio exportador opcional (útil para inyección en pruebas).
   final DeployTicketExporterService? exporterService;
 
@@ -55,6 +63,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
     this.scriptName,
     this.title = 'Configuración de Extracción RSQL (YAML)',
     this.ambiente,
+    this.referenceAmbiente,
     this.exporterService,
     this.onClose,
     this.onSave,
@@ -68,6 +77,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
     String? scriptName,
     String title = 'Configuración de Extracción RSQL (YAML)',
     String? ambiente,
+    String? referenceAmbiente,
     DeployTicketExporterService? exporterService,
     FutureOr<void> Function(
       String yamlContent,
@@ -84,6 +94,7 @@ class ReverseSqlConfigDialog extends StatefulWidget {
         scriptName: scriptName,
         title: title,
         ambiente: ambiente,
+        referenceAmbiente: referenceAmbiente,
         exporterService: exporterService,
         onClose: close,
         onSave: onSave,
@@ -109,8 +120,72 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
   String get _effectiveAmbiente =>
       widget.ambiente ?? procedimientosProvider.ambiente;
 
+  String get _effectiveReferenceAmbiente =>
+      (widget.referenceAmbiente != null &&
+          widget.referenceAmbiente!.trim().isNotEmpty)
+      ? widget.referenceAmbiente!.trim()
+      : 'Prod';
+
   DeployTicketExporterService get _exporterService =>
       widget.exporterService ?? DeployTicketExporterService.instance;
+
+  // ── Guided Tour ──────────────────────────────────────────────────────────
+  VoidCallback? _startWindowTour;
+  final GlobalKey<ReverseSqlVisualFormState> _visualFormKey =
+      GlobalKey<ReverseSqlVisualFormState>();
+  final GlobalKey _tourScriptNameKey = GlobalKey();
+  final GlobalKey _tourModeToggleKey = GlobalKey();
+  final GlobalKey _tourHeaderActionsKey = GlobalKey();
+  final GlobalKey _tourContentAreaKey = GlobalKey();
+  final GlobalKey _tourFooterApplyKey = GlobalKey();
+  final ReverseSqlTableTourKeys _tableTourKeys = ReverseSqlTableTourKeys();
+  ReverseSqlFirstTableTourSnapshot? _tourTableSnapshot;
+
+  void _prepareTour() {
+    if (_minimized || _mode != _ConfigMode.visual || _config.tables.isEmpty) {
+      _tourTableSnapshot = null;
+      return;
+    }
+    final formState = _visualFormKey.currentState;
+    if (formState == null) return;
+    _tourTableSnapshot ??= formState.captureFirstTableTourState();
+    formState.prepareFirstTableForTour();
+  }
+
+  void _handleTourStepChanged(int index, GlobalKey key) {
+    if (_mode != _ConfigMode.visual) return;
+    final tabIdx = _tableTourKeys.tabIndexForKey(key);
+    if (tabIdx != null) {
+      _visualFormKey.currentState?.setFirstTableActiveTab(tabIdx);
+    }
+  }
+
+  void _restoreTourState() {
+    final snap = _tourTableSnapshot;
+    _tourTableSnapshot = null;
+    if (snap != null) {
+      _visualFormKey.currentState?.restoreFirstTableTourState(snap);
+    }
+  }
+
+  List<GlobalKey> _buildTourKeys() {
+    if (_minimized) return const <GlobalKey>[];
+    final keys = <GlobalKey>[
+      _tourScriptNameKey,
+      _tourModeToggleKey,
+      _tourHeaderActionsKey,
+      _tourContentAreaKey,
+    ];
+    if (_mode == _ConfigMode.visual && _config.tables.isNotEmpty) {
+      for (final tableKey in _tableTourKeys.orderedKeys) {
+        if (tableKey.currentContext != null) {
+          keys.add(tableKey);
+        }
+      }
+    }
+    keys.add(_tourFooterApplyKey);
+    return keys;
+  }
 
   // ── Gestión de ventana flotante (arrastre, minimizar, maximizar) ──
   int? _slot;
@@ -503,220 +578,266 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
             );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): _closeDialog,
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.reverseSqlConfig,
+      welcomeStep: TourCatalog.welcomeReverseSql,
+      keysProvider: _buildTourKeys,
+      onBeforeStart: _prepareTour,
+      onStepChanged: _handleTourStepChanged,
+      onTourFinished: _restoreTourState,
+      onTourDismissed: _restoreTourState,
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): _closeDialog,
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: bg,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 0 : (_minimized ? 8 : 16),
-                    ),
-                    border: Border.all(
-                      color: cs.outlineVariant.withValues(
-                        alpha: isDark ? 0.35 : 0.6,
-                      ),
-                      width: 1.0,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.55 : 0.18,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 0 : (_minimized ? 8 : 16),
                         ),
-                        blurRadius: _minimized ? 16 : 32,
-                        offset: Offset(0, _minimized ? 4 : 12),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: _currentScriptName.isNotEmpty
-                              ? _currentScriptName
-                              : widget.title,
-                          icon: Icons.tune_rounded,
-                          accentColor: const Color(0xFF0F766E),
-                          badge: 'RSQL',
-                          onRestore: _toggleMinimized,
-                          onClose: _closeDialog,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Column(
-                              children: [
-                                _buildHeader(cs, isDark),
-                                Expanded(
-                                  child: _mode == _ConfigMode.visual
-                                      ? ReverseSqlVisualForm(
-                                          config: _config,
-                                          ambiente: _effectiveAmbiente,
-                                          onCopyTableDml: (table) =>
-                                              _copyDmlForTables([
-                                                table,
-                                              ], label: table.name),
-                                          onCopyTableVerificationSelect: (table) =>
-                                              _copyVerificationSelectForTables([
-                                                table,
-                                              ], label: table.name),
-                                          onChanged: (updated) {
-                                            setState(() {
-                                              _config = updated;
-                                              _yamlContent = updated.toYaml();
-                                              _isDirty = true;
-                                            });
-                                          },
-                                        )
-                                      : ReverseSqlYamlEditor(
-                                          yamlContent: _yamlContent,
-                                          ambiente:
-                                              widget.ambiente ??
-                                              procedimientosProvider.ambiente,
-                                          onChanged: (text) {
-                                            _yamlContent = text;
-                                            _isDirty = true;
-                                            try {
-                                              _config =
-                                                  ReverseSqlConfig.parseYaml(
-                                                    text,
-                                                  );
-                                            } catch (_) {
-                                              // Ignorar errores parciales mientras escribe
-                                            }
-                                          },
-                                          onResetTemplate: () {
-                                            setState(() {
-                                              _config = const ReverseSqlConfig(
-                                                tables: [
-                                                  ReverseSqlTableConfig(
-                                                    dml: ReverseSqlDml.merge,
-                                                    name:
-                                                        'procedimientodinamico',
-                                                    pkAdd: true,
-                                                    filters: {
-                                                      'cd_procedimiento':
-                                                          "= 'EJEMPLO'",
-                                                    },
-                                                  ),
-                                                ],
-                                              );
-                                              _yamlContent = _config.toYaml();
-                                              _isDirty = true;
-                                            });
-                                          },
-                                        ),
-                                ),
-                                _buildFooter(cs, isDark),
-                              ],
+                        border: Border.all(
+                          color: cs.outlineVariant.withValues(
+                            alpha: isDark ? 0.35 : 0.6,
+                          ),
+                          width: 1.0,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.55 : 0.18,
                             ),
+                            blurRadius: _minimized ? 16 : 32,
+                            offset: Offset(0, _minimized ? 4 : 12),
+                          ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: _currentScriptName.isNotEmpty
+                                  ? _currentScriptName
+                                  : widget.title,
+                              icon: Icons.tune_rounded,
+                              accentColor: const Color(0xFF0F766E),
+                              badge: 'RSQL',
+                              onRestore: _toggleMinimized,
+                              onClose: _closeDialog,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Column(
+                                  children: [
+                                    _buildHeader(cs, isDark),
+                                    Expanded(
+                                      child: GuidedShowcase(
+                                        showcaseKey: _tourContentAreaKey,
+                                        step: _mode == _ConfigMode.visual
+                                            ? TourCatalog.reverseSqlVisualArea
+                                            : TourCatalog.reverseSqlYamlArea,
+                                        targetPadding: EdgeInsets.zero,
+                                        child: _mode == _ConfigMode.visual
+                                            ? ReverseSqlVisualForm(
+                                                key: _visualFormKey,
+                                                config: _config,
+                                                ambiente: _effectiveAmbiente,
+                                                referenceAmbiente:
+                                                    _effectiveReferenceAmbiente,
+                                                firstTableTourKeys:
+                                                    _tableTourKeys,
+                                                onCopyTableDml: (table) =>
+                                                    _copyDmlForTables([
+                                                      table,
+                                                    ], label: table.name),
+                                                onCopyTableVerificationSelect:
+                                                    (table) =>
+                                                        _copyVerificationSelectForTables(
+                                                          [table],
+                                                          label: table.name,
+                                                        ),
+                                                onDetectUpdatedColumns:
+                                                    (table) => _exporterService
+                                                        .detectarColumnasActualizadas(
+                                                          table: table,
+                                                          sourceAmbiente:
+                                                              _effectiveAmbiente,
+                                                          referenceAmbiente:
+                                                              _effectiveReferenceAmbiente,
+                                                        ),
+                                                onLookupEventoValorEffectiveDate:
+                                                    (table) => _exporterService
+                                                        .consultarFeEfectivaVigenteEventoValor(
+                                                          table: table,
+                                                          referenceAmbiente:
+                                                              _effectiveReferenceAmbiente,
+                                                        ),
+                                                onChanged: (updated) {
+                                                  setState(() {
+                                                    _config = updated;
+                                                    _yamlContent = updated
+                                                        .toYaml();
+                                                    _isDirty = true;
+                                                  });
+                                                },
+                                              )
+                                            : ReverseSqlYamlEditor(
+                                                yamlContent: _yamlContent,
+                                                ambiente:
+                                                    widget.ambiente ??
+                                                    procedimientosProvider
+                                                        .ambiente,
+                                                onChanged: (text) {
+                                                  _yamlContent = text;
+                                                  _isDirty = true;
+                                                  try {
+                                                    _config =
+                                                        ReverseSqlConfig.parseYaml(
+                                                          text,
+                                                        );
+                                                  } catch (_) {
+                                                    // Ignorar errores parciales mientras escribe
+                                                  }
+                                                },
+                                                onResetTemplate: () {
+                                                  setState(() {
+                                                    _config = const ReverseSqlConfig(
+                                                      tables: [
+                                                        ReverseSqlTableConfig(
+                                                          dml: ReverseSqlDml
+                                                              .merge,
+                                                          name:
+                                                              'procedimientodinamico',
+                                                          pkAdd: true,
+                                                          filters: {
+                                                            'cd_procedimiento':
+                                                                "= 'EJEMPLO'",
+                                                          },
+                                                        ),
+                                                      ],
+                                                    );
+                                                    _yamlContent = _config
+                                                        .toYaml();
+                                                    _isDirty = true;
+                                                  });
+                                                },
+                                              ),
+                                      ),
+                                    ),
+                                    _buildFooter(cs, isDark),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+
+                // Resize handle derecho
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 54,
+                    width: 10,
+                    height: (h - 64).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screen.width - 20,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // Resize handle inferior
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            420.0,
+                            screen.height - 20,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // Resize handle esquina inferior derecha
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screen.width - 20,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            420.0,
+                            screen.height - 20,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(
+                            isDark ? Colors.white30 : Colors.black26,
                           ),
                         ),
-                ),
-              ),
-            ),
-
-            // Resize handle derecho
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 54,
-                width: 10,
-                height: (h - 64).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screen.width - 20,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // Resize handle inferior
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        420.0,
-                        screen.height - 20,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // Resize handle esquina inferior derecha
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screen.width - 20,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        420.0,
-                        screen.height - 20,
-                      );
-                    }),
-                    child: CustomPaint(
-                      painter: WindowGripPainter(
-                        isDark ? Colors.white30 : Colors.black26,
                       ),
                     ),
                   ),
-                ),
-              ),
-          ],
-        ),
-      ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -833,86 +954,99 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
               const SizedBox(width: 6),
 
               // Campo para el nombre del archivo / script
-              SizedBox(
-                width: 118,
-                height: 30,
-                child: TextField(
-                  controller: _scriptNameCtrl,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    fontFamily: 'Consolas, monospace',
-                    color: isDark ? Colors.white : const Color(0xFF1F2328),
-                  ),
-                  decoration: InputDecoration(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    isDense: true,
-                    hintText: 'Archivo .yaml',
-                    hintStyle: TextStyle(
-                      fontSize: 11,
-                      color: isDark ? Colors.white38 : Colors.black38,
-                    ),
-                    prefixIcon: const Icon(
-                      Icons.description_outlined,
-                      size: 14,
-                    ),
-                    prefixIconConstraints: const BoxConstraints(
-                      minWidth: 24,
-                      minHeight: 30,
-                    ),
-                    filled: true,
-                    fillColor: isDark ? const Color(0xFF16181D) : Colors.white,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: BorderSide(color: headerBorderColor),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: BorderSide(color: headerBorderColor),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      borderSide: const BorderSide(
-                        color: Colors.white,
-                        width: 1.2,
+              GuidedShowcase(
+                showcaseKey: _tourScriptNameKey,
+                step: TourCatalog.reverseSqlScriptName,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 118,
+                      height: 30,
+                      child: TextField(
+                        controller: _scriptNameCtrl,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          fontFamily: 'Consolas, monospace',
+                          color: isDark
+                              ? Colors.white
+                              : const Color(0xFF1F2328),
+                        ),
+                        decoration: InputDecoration(
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          isDense: true,
+                          hintText: 'Archivo .yaml',
+                          hintStyle: TextStyle(
+                            fontSize: 11,
+                            color: isDark ? Colors.white38 : Colors.black38,
+                          ),
+                          prefixIcon: const Icon(
+                            Icons.description_outlined,
+                            size: 14,
+                          ),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 24,
+                            minHeight: 30,
+                          ),
+                          filled: true,
+                          fillColor: isDark
+                              ? const Color(0xFF16181D)
+                              : Colors.white,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(6),
+                            borderSide: BorderSide(color: headerBorderColor),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(6),
+                            borderSide: BorderSide(color: headerBorderColor),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(6),
+                            borderSide: const BorderSide(
+                              color: Colors.white,
+                              width: 1.2,
+                            ),
+                          ),
+                        ),
+                        onChanged: (val) {
+                          _currentScriptName = val.trim();
+                          _isDirty = true;
+                        },
                       ),
                     ),
-                  ),
-                  onChanged: (val) {
-                    _currentScriptName = val.trim();
-                    _isDirty = true;
-                  },
+                    if (_isDirty)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.amber.withValues(alpha: 0.25),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: Colors.amber.shade300,
+                              width: 0.8,
+                            ),
+                          ),
+                          child: const Text(
+                            'Mod.',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
-              if (_isDirty)
-                Padding(
-                  padding: const EdgeInsets.only(left: 4),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.amber.withValues(alpha: 0.25),
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(
-                        color: Colors.amber.shade300,
-                        width: 0.8,
-                      ),
-                    ),
-                    child: const Text(
-                      'Mod.',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
               const SizedBox(width: 6),
               if (_isLoading)
                 const Padding(
@@ -928,86 +1062,121 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
                 ),
 
               // Selector de vista: Visual vs YAML
-              SegmentedButton<_ConfigMode>(
-                showSelectedIcon: false,
-                segments: const [
-                  ButtonSegment(
-                    value: _ConfigMode.visual,
-                    label: Text('Visual', style: TextStyle(fontSize: 11.5)),
-                    icon: Icon(Icons.dashboard_customize_outlined, size: 13),
+              GuidedShowcase(
+                showcaseKey: _tourModeToggleKey,
+                step: TourCatalog.reverseSqlModeToggle,
+                child: SegmentedButton<_ConfigMode>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(
+                      value: _ConfigMode.visual,
+                      label: Text('Visual', style: TextStyle(fontSize: 11.5)),
+                      icon: Icon(Icons.dashboard_customize_outlined, size: 13),
+                    ),
+                    ButtonSegment(
+                      value: _ConfigMode.yaml,
+                      label: Text('YAML', style: TextStyle(fontSize: 11.5)),
+                      icon: Icon(Icons.code_rounded, size: 13),
+                    ),
+                  ],
+                  selected: {_mode},
+                  onSelectionChanged: (set) {
+                    if (set.isNotEmpty) _switchMode(set.first);
+                  },
+                  style: ButtonStyle(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: WidgetStateProperty.resolveWith((states) {
+                      if (states.contains(WidgetState.selected)) {
+                        return cs.primary;
+                      }
+                      return Colors.white70;
+                    }),
+                    backgroundColor: WidgetStateProperty.resolveWith((states) {
+                      if (states.contains(WidgetState.selected)) {
+                        return Colors.white;
+                      }
+                      return Colors.white.withValues(alpha: 0.12);
+                    }),
                   ),
-                  ButtonSegment(
-                    value: _ConfigMode.yaml,
-                    label: Text('YAML', style: TextStyle(fontSize: 11.5)),
-                    icon: Icon(Icons.code_rounded, size: 13),
-                  ),
-                ],
-                selected: {_mode},
-                onSelectionChanged: (set) {
-                  if (set.isNotEmpty) _switchMode(set.first);
-                },
-                style: ButtonStyle(
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  foregroundColor: WidgetStateProperty.resolveWith((states) {
-                    if (states.contains(WidgetState.selected)) {
-                      return cs.primary;
-                    }
-                    return Colors.white70;
-                  }),
-                  backgroundColor: WidgetStateProperty.resolveWith((states) {
-                    if (states.contains(WidgetState.selected)) {
-                      return Colors.white;
-                    }
-                    return Colors.white.withValues(alpha: 0.12);
-                  }),
                 ),
               ),
               const SizedBox(width: 6),
 
-              IconButton(
-                tooltip: 'Copiar SELECT de verificación de todas las tablas',
-                icon: const Icon(Icons.fact_check_outlined, size: 17),
-                color: Colors.white,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: _copyAllVerificationSelects,
-              ),
-              IconButton(
-                tooltip:
-                    'Copiar DML de todas las tablas (BD: $_effectiveAmbiente)',
-                icon: _isGeneratingAllDml
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.data_object_rounded, size: 17),
-                color: Colors.white,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: _isGeneratingAllDml ? null : _copyAllDml,
-              ),
-              IconButton(
-                tooltip: 'Cargar desde archivo .yaml',
-                icon: const Icon(Icons.folder_open_rounded, size: 17),
-                color: Colors.white,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: _pickAndOpenFile,
-              ),
-              IconButton(
-                tooltip: 'Guardar como archivo .yaml',
-                icon: const Icon(Icons.save_as_rounded, size: 17),
-                color: Colors.white,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                onPressed: _saveToFile,
+              GuidedShowcase(
+                showcaseKey: _tourHeaderActionsKey,
+                step: TourCatalog.reverseSqlHeaderActions,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip:
+                          'Copiar SELECT de verificación de todas las tablas',
+                      icon: const Icon(Icons.fact_check_outlined, size: 17),
+                      color: Colors.white,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onPressed: _copyAllVerificationSelects,
+                    ),
+                    IconButton(
+                      tooltip:
+                          'Copiar DML de todas las tablas (BD: $_effectiveAmbiente)',
+                      icon: _isGeneratingAllDml
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.data_object_rounded, size: 17),
+                      color: Colors.white,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onPressed: _isGeneratingAllDml ? null : _copyAllDml,
+                    ),
+                    IconButton(
+                      tooltip: 'Cargar desde archivo .yaml',
+                      icon: const Icon(Icons.folder_open_rounded, size: 17),
+                      color: Colors.white,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onPressed: _pickAndOpenFile,
+                    ),
+                    IconButton(
+                      tooltip: 'Guardar como archivo .yaml',
+                      icon: const Icon(Icons.save_as_rounded, size: 17),
+                      color: Colors.white,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onPressed: _saveToFile,
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(width: 6),
+
+              if (!_minimized) ...[
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de configuración .yaml',
+                  style: TourHelpButtonStyle.headerDark,
+                ),
+                const SizedBox(width: 2),
+              ],
 
               // Botones de control de ventana (Minimizar, Maximizar, Cerrar)
               WindowButton(
@@ -1079,21 +1248,28 @@ class _ReverseSqlConfigDialogState extends State<ReverseSqlConfigDialog> {
             child: const Text('Cancelar', style: TextStyle(fontSize: 12.5)),
           ),
           const SizedBox(width: 10),
-          FilledButton.icon(
-            icon: const Icon(Icons.check_rounded, size: 16),
-            label: const Text(
-              'Aplicar a Ticket',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-            ),
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF0F766E),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
+          GuidedShowcase(
+            showcaseKey: _tourFooterApplyKey,
+            step: TourCatalog.reverseSqlFooterApply,
+            child: FilledButton.icon(
+              icon: const Icon(Icons.check_rounded, size: 16),
+              label: const Text(
+                'Aplicar a Ticket',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
               ),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF0F766E),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onPressed: _isLoading ? null : _onConfirm,
             ),
-            onPressed: _isLoading ? null : _onConfirm,
           ),
         ],
       ),

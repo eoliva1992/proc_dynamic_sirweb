@@ -172,6 +172,10 @@ class NativeDiffViewer extends StatefulWidget {
     this.searchQuery = '',
     this.editableSide = DiffEditSide.none,
     this.onEditLine,
+    this.leftTitle,
+    this.rightTitle,
+    this.leftAccentColor,
+    this.rightAccentColor,
   });
 
   final String origText;
@@ -200,6 +204,18 @@ class NativeDiffViewer extends StatefulWidget {
 
   final DiffEditSide editableSide;
   final void Function(bool isSource, int lineNumber, String value)? onEditLine;
+
+  /// Título opcional para el encabezado del panel izquierdo (Origen).
+  final String? leftTitle;
+
+  /// Título opcional para el encabezado del panel derecho (Destino).
+  final String? rightTitle;
+
+  /// Color de acento opcional para el panel izquierdo (Origen).
+  final Color? leftAccentColor;
+
+  /// Color de acento opcional para el panel derecho (Destino).
+  final Color? rightAccentColor;
 
   @override
   State<NativeDiffViewer> createState() => _NativeDiffViewerState();
@@ -456,6 +472,8 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
   late List<_URow> _unified;
   late List<int> _sbsHunkRow;
   late List<int> _uHunkRow;
+  int _deletedLines = 0;
+  int _addedLines = 0;
   final _expanded = <int>{};
   final _lCtrl = ScrollController();
   final _rCtrl = ScrollController();
@@ -590,6 +608,14 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
     _oLines = cleanOrig.split('\n');
     _mLines = cleanMod.split('\n');
     _hunks = computeHunks(cleanOrig, cleanMod);
+    var del = 0;
+    var add = 0;
+    for (final h in _hunks) {
+      del += h.origEnd - h.origStart;
+      add += h.modEnd - h.modStart;
+    }
+    _deletedLines = del;
+    _addedLines = add;
     _rowsRebuild();
   }
 
@@ -660,35 +686,254 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cur = widget.controller?.currentHunk ?? -1;
-    return widget.sideBySide
-        ? _buildSbs2(dark, cur)
-        : _buildUnified2(dark, cur);
+    final hasHeaders =
+        (widget.leftTitle?.isNotEmpty ?? false) ||
+        (widget.rightTitle?.isNotEmpty ?? false);
+    final body = widget.sideBySide
+        ? _buildSbs2(dark, cs, cur)
+        : _buildUnified2(dark, cs, cur);
+    if (!hasHeaders) return body;
+    return Column(
+      children: [
+        _buildPanelHeaderBar(dark, cs),
+        Expanded(child: body),
+      ],
+    );
+  }
+
+  Widget _buildPanelHeaderBar(bool dark, ColorScheme cs) {
+    final bg = dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA);
+    final div = dark ? const Color(0xFF30363D) : const Color(0xFFD0D7DE);
+    final leftColor = widget.leftAccentColor ?? cs.primary;
+    final rightColor = widget.rightAccentColor ?? cs.secondary;
+    final delColor = dark ? const Color(0xFFFF7B72) : const Color(0xFFCF222E);
+    final addColor = dark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37);
+
+    Widget statPill(String text, Color color) => Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: dark ? 0.16 : 0.10),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.7),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontFamily: 'Consolas',
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    );
+
+    Widget sideHeader({
+      required String title,
+      required Color accent,
+      required bool isLeft,
+      required bool isEditing,
+      required String statText,
+      required Color statColor,
+      required int statCount,
+    }) {
+      return Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        color: bg,
+        child: Row(
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface.withValues(alpha: 0.88),
+                  letterSpacing: 0.2,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (isEditing) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(
+                    color: cs.primary.withValues(alpha: 0.4),
+                    width: 0.7,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.edit_rounded, size: 10, color: cs.primary),
+                    const SizedBox(width: 3),
+                    Text(
+                      'EDITANDO',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.4,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+            ],
+            if (statCount > 0) statPill(statText, statColor),
+          ],
+        ),
+      );
+    }
+
+    if (!widget.sideBySide) {
+      return Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: bg,
+          border: Border(bottom: BorderSide(color: div)),
+        ),
+        child: Row(
+          children: [
+            if (widget.leftTitle != null) ...[
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: leftColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                widget.leftTitle!,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface.withValues(alpha: 0.85),
+                ),
+              ),
+            ],
+            if (widget.leftTitle != null && widget.rightTitle != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Icon(
+                  Icons.arrow_forward_rounded,
+                  size: 13,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            if (widget.rightTitle != null) ...[
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: rightColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  widget.rightTitle!,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface.withValues(alpha: 0.85),
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ] else
+              const Spacer(),
+            if (_deletedLines > 0) ...[
+              statPill('−$_deletedLines', delColor),
+              const SizedBox(width: 5),
+            ],
+            if (_addedLines > 0) statPill('+$_addedLines', addColor),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border(bottom: BorderSide(color: div)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: sideHeader(
+              title: widget.leftTitle ?? 'Origen',
+              accent: leftColor,
+              isLeft: true,
+              isEditing: widget.editableSide == DiffEditSide.source,
+              statText: '−$_deletedLines',
+              statColor: delColor,
+              statCount: _deletedLines,
+            ),
+          ),
+          Container(width: 1, height: 28, color: div),
+          Expanded(
+            child: sideHeader(
+              title: widget.rightTitle ?? 'Destino',
+              accent: rightColor,
+              isLeft: false,
+              isEditing: widget.editableSide == DiffEditSide.target,
+              statText: '+$_addedLines',
+              statColor: addColor,
+              statCount: _addedLines,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   // ── Side-by-side ───────────────────────────────────────────────────────────
 
-  Widget _buildSbs2(bool dark, int cur) => Row(
+  Widget _buildSbs2(bool dark, ColorScheme cs, int cur) => Row(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      Expanded(child: _panel(dark, cur, isLeft: true)),
+      Expanded(child: _panel(dark, cs, cur, isLeft: true)),
       Container(
         width: 1,
         color: dark ? const Color(0xFF30363D) : const Color(0xFFD0D7DE),
       ),
-      Expanded(child: _panel(dark, cur, isLeft: false)),
+      Expanded(child: _panel(dark, cs, cur, isLeft: false)),
     ],
   );
 
-  Widget _panel(bool dark, int cur, {required bool isLeft}) => ListView.builder(
-    controller: isLeft ? _lCtrl : _rCtrl,
-    itemCount: _sbs.length,
-    itemExtent: _kLineH,
-    itemBuilder: (_, i) => _sbsCell(_sbs[i], isLeft, dark, cur),
-  );
+  Widget _panel(bool dark, ColorScheme cs, int cur, {required bool isLeft}) =>
+      ListView.builder(
+        controller: isLeft ? _lCtrl : _rCtrl,
+        itemCount: _sbs.length,
+        itemExtent: _kLineH,
+        itemBuilder: (_, i) => _sbsCell(_sbs[i], isLeft, dark, cs, cur),
+      );
 
-  Widget _sbsCell(_SbsRow row, bool isLeft, bool dark, int cur) {
+  Widget _sbsCell(
+    _SbsRow row,
+    bool isLeft,
+    bool dark,
+    ColorScheme cs,
+    int cur,
+  ) {
     if (row.kind == _K.collapsed) {
       return _collapsedCell(row.colCount, row.colOrig, dark);
     }
@@ -708,32 +953,47 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
         widget.searchQuery.trim().isNotEmpty &&
         text.toUpperCase().contains(widget.searchQuery.trim().toUpperCase());
 
+    final emptyBg = dark ? const Color(0xFF14181F) : const Color(0xFFF6F8FA);
+    final gutterNeutral = dark
+        ? const Color(0xFF161B22)
+        : const Color(0xFFF6F8FA);
+    final gutterDivider = dark
+        ? const Color(0xFF262C36)
+        : const Color(0xFFE5E9F0);
+
     Color? bg;
     Color lnBg;
     if (isChanged) {
-      if (searchHit) {
-        bg = dark ? const Color(0xFF514600) : const Color(0xFFFFF3B0);
-        lnBg = dark ? const Color(0xFF6B5F00) : const Color(0xFFFFE680);
-      } else if (isLeft) {
+      if (isLeft) {
         bg = hasSide
-            ? (dark ? const Color(0xFF3D1C1C) : const Color(0xFFFFEBEB))
-            : (dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA));
+            ? (dark ? const Color(0xFF311B1F) : const Color(0xFFFFEBE9))
+            : emptyBg;
         lnBg = hasSide
-            ? (dark ? const Color(0xFF5C2020) : const Color(0xFFFFD0D0))
-            : (dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA));
+            ? (dark ? const Color(0xFF4C2228) : const Color(0xFFFFD7D5))
+            : emptyBg;
       } else {
         bg = hasSide
-            ? (dark ? const Color(0xFF1C3D1C) : const Color(0xFFEBFFEB))
-            : (dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA));
+            ? (dark ? const Color(0xFF172D20) : const Color(0xFFE6FFEC))
+            : emptyBg;
         lnBg = hasSide
-            ? (dark ? const Color(0xFF205C20) : const Color(0xFFD0FFD0))
-            : (dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA));
+            ? (dark ? const Color(0xFF1F472E) : const Color(0xFFCCFFD8))
+            : emptyBg;
+      }
+      if (searchHit) {
+        bg = Color.alphaBlend(
+          (dark ? const Color(0xFFD29922) : const Color(0xFFFFD33D)).withValues(
+            alpha: dark ? 0.30 : 0.42,
+          ),
+          bg,
+        );
       }
     } else {
       bg = searchHit
-          ? (dark ? const Color(0xFF514600) : const Color(0xFFFFF3B0))
+          ? (dark ? const Color(0xFF423610) : const Color(0xFFFFF5B8))
           : null;
-      lnBg = dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA);
+      lnBg = searchHit
+          ? (dark ? const Color(0xFF554512) : const Color(0xFFFFEA8A))
+          : gutterNeutral;
     }
 
     final showBtn =
@@ -743,24 +1003,24 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
             ? widget.onApplyLineToTarget != null
             : widget.onApplyLineToSource != null);
 
-    // Botón dentro del gutter: nunca solapa el scrollbar ni el contenido.
-    // Left panel → botón verde "→" en el borde derecho del gutter.
-    // Right panel → botón naranja "←" en el borde derecho del gutter.
     final lnNumStyle = TextStyle(
       fontFamily: 'Consolas',
       fontSize: 10,
       height: 1.0,
-      color: dark ? const Color(0xFF6E7681) : const Color(0xFF6E7781),
+      color: dark ? const Color(0xFF7D8590) : const Color(0xFF6E7781),
     );
 
-    Widget gutter = Container(
-      width: 44,
-      color: lnBg,
+    final Widget gutter = Container(
+      width: 50,
+      decoration: BoxDecoration(
+        color: lnBg,
+        border: Border(right: BorderSide(color: gutterDivider, width: 0.8)),
+      ),
       child: Row(
         children: [
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(right: 4),
+              padding: const EdgeInsets.only(right: 5),
               child: Text(
                 num != null ? '$num' : '',
                 textAlign: TextAlign.right,
@@ -769,19 +1029,37 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
             ),
           ),
           if (showBtn)
-            GestureDetector(
-              onTap: () => isLeft
-                  ? widget.onApplyLineToTarget!(row.hunkIdx, row.hunkRow)
-                  : widget.onApplyLineToSource!(row.hunkIdx, row.hunkRow),
-              child: Container(
-                width: 13,
-                height: double.infinity,
-                color: (isLeft ? Colors.green.shade700 : Colors.orange.shade700)
-                    .withValues(alpha: 0.85),
-                child: Icon(
-                  isLeft ? Icons.arrow_forward : Icons.arrow_back,
-                  size: 9,
-                  color: Colors.white,
+            Tooltip(
+              message: isLeft
+                  ? 'Copiar línea a Destino'
+                  : 'Copiar línea a Origen',
+              waitDuration: const Duration(milliseconds: 500),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap: () => isLeft
+                      ? widget.onApplyLineToTarget!(row.hunkIdx, row.hunkRow)
+                      : widget.onApplyLineToSource!(row.hunkIdx, row.hunkRow),
+                  child: Container(
+                    width: 15,
+                    height: double.infinity,
+                    margin: const EdgeInsets.symmetric(vertical: 2),
+                    decoration: BoxDecoration(
+                      color:
+                          (isLeft
+                                  ? const Color(0xFF238636)
+                                  : const Color(0xFFD97706))
+                              .withValues(alpha: 0.90),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Icon(
+                      isLeft
+                          ? Icons.arrow_forward_rounded
+                          : Icons.arrow_back_rounded,
+                      size: 10,
+                      color: Colors.white,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -794,14 +1072,8 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
         color: bg,
         border: isCurrent
             ? Border(
-                left: BorderSide(
-                  color: Colors.blue.shade400,
-                  width: isLeft ? 3 : 0,
-                ),
-                right: BorderSide(
-                  color: Colors.blue.shade400,
-                  width: isLeft ? 0 : 3,
-                ),
+                left: BorderSide(color: cs.primary, width: isLeft ? 3 : 0),
+                right: BorderSide(color: cs.primary, width: isLeft ? 0 : 3),
               )
             : null,
       ),
@@ -810,7 +1082,7 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
           gutter,
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
               child: text != null
                   ? editable
                         ? _editableLine(
@@ -836,14 +1108,14 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
 
   // ── Unified ────────────────────────────────────────────────────────────────
 
-  Widget _buildUnified2(bool dark, int cur) => ListView.builder(
+  Widget _buildUnified2(bool dark, ColorScheme cs, int cur) => ListView.builder(
     controller: _uCtrl,
     itemCount: _unified.length,
     itemExtent: _kLineH,
-    itemBuilder: (_, i) => _uCell(_unified[i], dark, cur),
+    itemBuilder: (_, i) => _uCell(_unified[i], dark, cs, cur),
   );
 
-  Widget _uCell(_URow row, bool dark, int cur) {
+  Widget _uCell(_URow row, bool dark, ColorScheme cs, int cur) {
     if (row.kind == _K.collapsed) {
       return _collapsedCell(row.colCount, row.colOrig, dark);
     }
@@ -864,38 +1136,49 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
         row.text!.toUpperCase().contains(
           widget.searchQuery.trim().toUpperCase(),
         );
+    final gutterNeutral = dark
+        ? const Color(0xFF161B22)
+        : const Color(0xFFF6F8FA);
+    final gutterDivider = dark
+        ? const Color(0xFF262C36)
+        : const Color(0xFFE5E9F0);
     Color? bg;
     Color lnBg;
     String sign;
     Color signColor;
 
     if (isChanged) {
-      if (searchHit) {
-        bg = dark ? const Color(0xFF514600) : const Color(0xFFFFF3B0);
-        lnBg = dark ? const Color(0xFF6B5F00) : const Color(0xFFFFE680);
-        sign = row.isAdded ? '+' : '−';
-        signColor = dark ? Colors.amber.shade200 : Colors.amber.shade900;
-      } else if (row.isAdded) {
-        bg = dark ? const Color(0xFF1C3D1C) : const Color(0xFFEBFFEB);
-        lnBg = dark ? const Color(0xFF205C20) : const Color(0xFFD0FFD0);
+      if (row.isAdded) {
+        bg = dark ? const Color(0xFF172D20) : const Color(0xFFE6FFEC);
+        lnBg = dark ? const Color(0xFF1F472E) : const Color(0xFFCCFFD8);
         sign = '+';
-        signColor = dark ? Colors.green.shade400 : Colors.green.shade700;
+        signColor = dark ? const Color(0xFF3FB950) : const Color(0xFF1A7F37);
       } else {
-        bg = dark ? const Color(0xFF3D1C1C) : const Color(0xFFFFEBEB);
-        lnBg = dark ? const Color(0xFF5C2020) : const Color(0xFFFFD0D0);
+        bg = dark ? const Color(0xFF311B1F) : const Color(0xFFFFEBE9);
+        lnBg = dark ? const Color(0xFF4C2228) : const Color(0xFFFFD7D5);
         sign = '−';
-        signColor = dark ? Colors.red.shade400 : Colors.red.shade700;
+        signColor = dark ? const Color(0xFFFF7B72) : const Color(0xFFCF222E);
+      }
+      if (searchHit) {
+        bg = Color.alphaBlend(
+          (dark ? const Color(0xFFD29922) : const Color(0xFFFFD33D)).withValues(
+            alpha: dark ? 0.30 : 0.42,
+          ),
+          bg,
+        );
       }
     } else {
       bg = searchHit
-          ? (dark ? const Color(0xFF514600) : const Color(0xFFFFF3B0))
+          ? (dark ? const Color(0xFF423610) : const Color(0xFFFFF5B8))
           : null;
-      lnBg = dark ? const Color(0xFF161B22) : const Color(0xFFF6F8FA);
+      lnBg = searchHit
+          ? (dark ? const Color(0xFF554512) : const Color(0xFFFFEA8A))
+          : gutterNeutral;
       sign = ' ';
       signColor = Colors.transparent;
     }
 
-    final lnC = dark ? const Color(0xFF6E7681) : const Color(0xFF6E7781);
+    final lnC = dark ? const Color(0xFF7D8590) : const Color(0xFF6E7781);
     final lnStyle = TextStyle(
       fontFamily: 'Consolas',
       fontSize: 10,
@@ -907,33 +1190,38 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
       decoration: BoxDecoration(
         color: bg,
         border: isCurrent
-            ? Border(left: BorderSide(color: Colors.blue.shade400, width: 3))
+            ? Border(left: BorderSide(color: cs.primary, width: 3))
             : null,
       ),
       child: Row(
         children: [
           Container(
-            width: 36,
+            width: 38,
             alignment: Alignment.centerRight,
             color: lnBg,
-            padding: const EdgeInsets.only(right: 4),
+            padding: const EdgeInsets.only(right: 5),
             child: Text(
               row.origNum != null ? '${row.origNum}' : '',
               style: lnStyle,
             ),
           ),
           Container(
-            width: 36,
+            width: 38,
             alignment: Alignment.centerRight,
-            color: lnBg,
-            padding: const EdgeInsets.only(right: 4),
+            decoration: BoxDecoration(
+              color: lnBg,
+              border: Border(
+                right: BorderSide(color: gutterDivider, width: 0.8),
+              ),
+            ),
+            padding: const EdgeInsets.only(right: 5),
             child: Text(
               row.modNum != null ? '${row.modNum}' : '',
               style: lnStyle,
             ),
           ),
           SizedBox(
-            width: 16,
+            width: 18,
             child: Text(
               sign,
               textAlign: TextAlign.center,
@@ -948,7 +1236,7 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
           ),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(right: 6),
+              padding: const EdgeInsets.only(right: 8),
               child: editable
                   ? _editableLine(
                       row.text!,
@@ -961,7 +1249,9 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: _kFont.copyWith(
-                        color: dark ? Colors.white70 : Colors.black87,
+                        color: dark
+                            ? const Color(0xFFE6EDF3)
+                            : const Color(0xFF1F2328),
                       ),
                     ),
             ),
@@ -996,27 +1286,36 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
   // ── Collapsed ──────────────────────────────────────────────────────────────
 
   Widget _collapsedCell(int count, int colOrig, bool dark) {
-    final bg = dark ? const Color(0xFF21262D) : const Color(0xFFF1F8FF);
-    final fg = dark ? const Color(0xFF8B949E) : const Color(0xFF57606A);
-    return GestureDetector(
-      onTap: () => _expand(colOrig),
-      child: Container(
-        color: bg,
-        alignment: Alignment.center,
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.unfold_more, size: 13, color: fg),
-            const SizedBox(width: 4),
-            Text(
-              '$count líneas sin cambios — toca para expandir',
-              style: TextStyle(
-                fontSize: 11,
-                color: fg,
-                fontStyle: FontStyle.italic,
-              ),
+    final bg = dark ? const Color(0xFF1C2330) : const Color(0xFFDDF4FF);
+    final fg = dark ? const Color(0xFF8B949E) : const Color(0xFF0969DA);
+    final border = dark ? const Color(0xFF2D3748) : const Color(0xFFB6E3FF);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () => _expand(colOrig),
+        child: Container(
+          decoration: BoxDecoration(
+            color: bg,
+            border: Border.symmetric(
+              horizontal: BorderSide(color: border, width: 0.5),
             ),
-          ],
+          ),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.unfold_more_rounded, size: 13, color: fg),
+              const SizedBox(width: 5),
+              Text(
+                '$count líneas sin cambios · clic para expandir',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w500,
+                  color: fg,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1031,7 +1330,9 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
     required bool isChanged,
     required bool dark,
   }) {
-    final base = _kFont.copyWith(color: dark ? Colors.white70 : Colors.black87);
+    final base = _kFont.copyWith(
+      color: dark ? const Color(0xFFE6EDF3) : const Color(0xFF1F2328),
+    );
     if (!isChanged || other == null || text.length + other.length > 600) {
       return Text(
         text,
@@ -1053,9 +1354,9 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
             text: d.text,
             style: base.copyWith(
               backgroundColor: dark
-                  ? const Color(0xFF7A2020)
-                  : const Color(0xFFFFAAAF),
-              color: dark ? Colors.red.shade200 : Colors.red.shade900,
+                  ? const Color(0xFF8E2B32)
+                  : const Color(0xFFFFB8B5),
+              color: dark ? const Color(0xFFFFD8D6) : const Color(0xFF82071E),
             ),
           ),
         );
@@ -1065,9 +1366,9 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
             text: d.text,
             style: base.copyWith(
               backgroundColor: dark
-                  ? const Color(0xFF207A20)
-                  : const Color(0xFFAAFFAA),
-              color: dark ? Colors.green.shade200 : Colors.green.shade900,
+                  ? const Color(0xFF236638)
+                  : const Color(0xFFABF2BC),
+              color: dark ? const Color(0xFFD2FEDB) : const Color(0xFF116329),
             ),
           ),
         );

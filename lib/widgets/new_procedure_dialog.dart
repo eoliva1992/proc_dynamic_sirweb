@@ -9,10 +9,14 @@ import '../models/plantilla.dart';
 import '../providers/procedimientos_provider.dart';
 import '../services/editor_cursor_store.dart';
 import '../services/plantilla_service.dart';
+import '../services/tour_service.dart';
 import 'ambiente_selector.dart';
 import 'config_badge.dart';
 import 'constellation_background.dart';
 import 'floating_window.dart';
+import 'guided_tour/tour_catalog.dart';
+import 'guided_tour/tour_host.dart';
+import 'guided_tour/tour_tooltip_card.dart';
 import 'monaco_snippets.dart' show insertMonacoSnippet;
 import '_editor_themes.dart';
 
@@ -119,6 +123,11 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
 
   /// 180 ms al maximizar/minimizar; cero mientras se arrastra o redimensiona.
   Duration _anim = Duration.zero;
+  final GlobalKey _tourAmbienteKey = GlobalKey();
+  final GlobalKey _tourStepperKey = GlobalKey();
+  final GlobalKey _tourBodyKey = GlobalKey();
+  final GlobalKey _tourCreateBtnKey = GlobalKey();
+  VoidCallback? _startWindowTour;
 
   void _toggleMaximized() {
     setState(() {
@@ -484,178 +493,225 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
       );
     }
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): () => _close(),
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.newProcedureDialog,
+      welcomeStep: TourCatalog.welcomeNewProcedure,
+      keysProvider: () => [
+        _tourAmbienteKey,
+        _tourStepperKey,
+        _tourBodyKey,
+        _tourCreateBtnKey,
+      ],
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): () => _close(),
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: cs.surface,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 10),
-                    ),
-                    border: Border.all(color: cs.outlineVariant, width: 0.5),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: isDark ? 0.5 : 0.22,
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: cs.surface,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 10),
                         ),
-                        blurRadius: _minimized ? 16 : 32,
-                        offset: Offset(0, _minimized ? 4 : 12),
-                      ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: 'Nuevo Procedimiento',
-                          icon: Icons.add_circle_outline_rounded,
-                          accentColor: const Color(0xFF0E8A4E),
-                          badge: 'NUEVO',
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Column(
-                                    children: [
-                                      // Hueco reservado para la barra de título.
-                                      const SizedBox(height: _kHeaderH),
-                                      // Barra de navegación de pasos (Stepper)
-                                      _buildWizardStepper(isDark, cs),
-                                      Expanded(
-                                        child: AnimatedSwitcher(
-                                          duration: const Duration(
-                                            milliseconds: 220,
-                                          ),
-                                          switchInCurve: Curves.easeOutCubic,
-                                          switchOutCurve: Curves.easeInCubic,
-                                          child: _buildCurrentStepView(
-                                            isDark,
-                                            cs,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                // La barra de título usa el ancho *visible* para que
-                                // al minimizar siga viéndose completa.
-                                Positioned(
-                                  left: 0,
-                                  top: 0,
-                                  width: w,
-                                  child: _buildHeader(isDark, cs),
-                                ),
-                              ],
+                        border: Border.all(
+                          color: cs.outlineVariant,
+                          width: 0.5,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.5 : 0.22,
                             ),
+                            blurRadius: _minimized ? 16 : 32,
+                            offset: Offset(0, _minimized ? 4 : 12),
                           ),
+                        ],
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: 'Nuevo Procedimiento',
+                              icon: Icons.add_circle_outline_rounded,
+                              accentColor: const Color(0xFF0E8A4E),
+                              badge: 'NUEVO',
+                              onRestore: _toggleMinimized,
+                              onClose: _close,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Stack(
+                                  children: [
+                                    Positioned.fill(
+                                      child: Column(
+                                        children: [
+                                          // Hueco reservado para la barra de título.
+                                          const SizedBox(height: _kHeaderH),
+                                          // Barra de navegación de pasos (Stepper)
+                                          GuidedShowcase(
+                                            showcaseKey: _tourStepperKey,
+                                            step: TourCatalog.newProcMeta,
+                                            child: _buildWizardStepper(
+                                              isDark,
+                                              cs,
+                                            ),
+                                          ),
+                                          Expanded(
+                                            child: GuidedShowcase(
+                                              showcaseKey: _tourBodyKey,
+                                              step:
+                                                  _currentStep ==
+                                                      _WizardStep.template
+                                                  ? TourCatalog.newProcTemplates
+                                                  : TourCatalog.newProcEditor,
+                                              targetPadding: EdgeInsets.zero,
+                                              child: ListenableBuilder(
+                                                listenable:
+                                                    TourService.instance,
+                                                builder: (_, child) =>
+                                                    IgnorePointer(
+                                                      ignoring: TourService
+                                                          .instance
+                                                          .isTourActive,
+                                                      child: child,
+                                                    ),
+                                                child: AnimatedSwitcher(
+                                                  duration: const Duration(
+                                                    milliseconds: 220,
+                                                  ),
+                                                  switchInCurve:
+                                                      Curves.easeOutCubic,
+                                                  switchOutCurve:
+                                                      Curves.easeInCubic,
+                                                  child: _buildCurrentStepView(
+                                                    isDark,
+                                                    cs,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    // La barra de título usa el ancho *visible* para que
+                                    // al minimizar siga viéndose completa.
+                                    Positioned(
+                                      left: 0,
+                                      top: 0,
+                                      width: w,
+                                      child: _buildHeader(isDark, cs),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+
+                // ── Resize: borde derecho ─────────────────────────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 64,
+                    width: 10,
+                    height: (h - 74).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            560.0,
+                            screen.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // ── Resize: borde inferior ────────────────────────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            420.0,
+                            screen.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+
+                // ── Resize: esquina inferior derecha (grip) ───────────────────
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 22,
+                    height: 22,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            560.0,
+                            screen.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            420.0,
+                            screen.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(gripColor),
                         ),
-                ),
-              ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-
-            // ── Resize: borde derecho ─────────────────────────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 64,
-                width: 10,
-                height: (h - 74).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        560.0,
-                        screen.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // ── Resize: borde inferior ────────────────────────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        420.0,
-                        screen.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-
-            // ── Resize: esquina inferior derecha (grip) ───────────────────
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 22,
-                height: 22,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        560.0,
-                        screen.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        420.0,
-                        screen.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(painter: WindowGripPainter(gripColor)),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -758,56 +814,67 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
                   ),
                 ),
                 // Ambiente badge — prominently shows target DB
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isDark
-                        ? AmbienteSelector.colorForAmbiente(
-                            _selectedAmbiente,
-                          ).withValues(alpha: 0.15)
-                        : Colors.white.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
+                GuidedShowcase(
+                  showcaseKey: _tourAmbienteKey,
+                  step: TourCatalog.newProcActions,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
                       color: isDark
                           ? AmbienteSelector.colorForAmbiente(
                               _selectedAmbiente,
-                            ).withValues(alpha: 0.5)
-                          : Colors.white.withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.storage_rounded,
-                        size: 13,
+                            ).withValues(alpha: 0.15)
+                          : Colors.white.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
                         color: isDark
                             ? AmbienteSelector.colorForAmbiente(
                                 _selectedAmbiente,
-                              )
-                            : Colors.white,
+                              ).withValues(alpha: 0.5)
+                            : Colors.white.withValues(alpha: 0.35),
                       ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _selectedAmbiente,
-                        style: TextStyle(
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.storage_rounded,
+                          size: 13,
                           color: isDark
                               ? AmbienteSelector.colorForAmbiente(
                                   _selectedAmbiente,
                                 )
                               : Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.5,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 5),
+                        Text(
+                          _selectedAmbiente,
+                          style: TextStyle(
+                            color: isDark
+                                ? AmbienteSelector.colorForAmbiente(
+                                    _selectedAmbiente,
+                                  )
+                                : Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
+                TourHelpButton(
+                  onPressed: () => _startWindowTour?.call(),
+                  tooltip: 'Ver guía de nuevo procedimiento dinámico',
+                  style: TourHelpButtonStyle.headerDark,
+                  color: onHeader,
+                ),
+                const SizedBox(width: 4),
               ],
               // ── Controles de ventana ────────────────────────────────────
               _WinBtn(
@@ -1182,24 +1249,28 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
                 child: const Text('Cancelar'),
               ),
               const Spacer(),
-              FilledButton.icon(
-                onPressed: () {
-                  setState(() => _currentStep = _WizardStep.template);
-                },
-                icon: const Icon(Icons.arrow_forward_rounded, size: 16),
-                label: const Text(
-                  'Siguiente: Elegir Plantilla',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0078D4),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 12,
+              GuidedShowcase(
+                showcaseKey: _tourCreateBtnKey,
+                step: TourCatalog.newProcBtnCreate,
+                child: FilledButton.icon(
+                  onPressed: () {
+                    setState(() => _currentStep = _WizardStep.template);
+                  },
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 16),
+                  label: const Text(
+                    'Siguiente: Elegir Plantilla',
+                    style: TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF0078D4),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                 ),
               ),
@@ -1551,29 +1622,32 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
                     color: cs.onSurfaceVariant,
                     fontStyle: FontStyle.italic,
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               const Spacer(),
-              FilledButton.icon(
-                onPressed: () async {
-                  setState(() => _currentStep = _WizardStep.editor);
-                  await _aplicarPlantillaOBase();
-                },
-                icon: const Icon(Icons.arrow_forward_rounded, size: 16),
-                label: const Text(
-                  'Continuar al Editor',
-                  style: TextStyle(fontWeight: FontWeight.w600),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0078D4),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 12,
+              GuidedShowcase(
+                showcaseKey: _tourCreateBtnKey,
+                step: TourCatalog.newProcBtnCreate,
+                child: FilledButton.icon(
+                  onPressed: () async {
+                    setState(() => _currentStep = _WizardStep.editor);
+                    await _aplicarPlantillaOBase();
+                  },
+                  icon: const Icon(Icons.arrow_forward_rounded, size: 16),
+                  label: const Text(
+                    'Continuar al Editor',
+                    style: TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF0078D4),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                 ),
               ),
@@ -2712,31 +2786,35 @@ class _NewProcedureDialogState extends State<NewProcedureDialog> {
                 child: const Text('Cancelar'),
               ),
               const SizedBox(width: 8),
-              FilledButton.icon(
-                onPressed: provider.cargando ? null : _crear,
-                icon: provider.cargando
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.add_rounded, size: 16),
-                label: Text(
-                  provider.cargando ? 'Creando...' : 'Crear Procedimiento',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF107C10),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 22,
-                    vertical: 12,
+              GuidedShowcase(
+                showcaseKey: _tourCreateBtnKey,
+                step: TourCatalog.newProcBtnCreate,
+                child: FilledButton.icon(
+                  onPressed: provider.cargando ? null : _crear,
+                  icon: provider.cargando
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.add_rounded, size: 16),
+                  label: Text(
+                    provider.cargando ? 'Creando...' : 'Crear Procedimiento',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(6),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF107C10),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 22,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                    ),
                   ),
                 ),
               ),

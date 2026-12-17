@@ -22,6 +22,12 @@ import 'widgets/_editor_themes.dart';
 import 'widgets/code_editor_panel.dart';
 import 'widgets/object_source_page.dart';
 
+bool _isKnownWindowsAltRawKeyboardAssertion(Object exception) {
+  final msg = exception.toString();
+  return msg.contains('event is! RawKeyDownEvent || _keysPressed.isNotEmpty') &&
+      msg.contains('RawKeyEventDataWindows');
+}
+
 Future<void> main(List<String> args) async {
   // ── Sub-window: visor de código fuente (proceso OS independiente) ──────────
   // Lanzado desde source_float_window.dart via Process.start.
@@ -35,6 +41,7 @@ Future<void> main(List<String> args) async {
     // Captura errores de Flutter en el proceso hijo y los imprime (visibles en
     // debug porque el proceso ya no es DETACHED_PROCESS).
     FlutterError.onError = (details) {
+      if (_isKnownWindowsAltRawKeyboardAssertion(details.exception)) return;
       FlutterError.presentError(details);
       debugPrint(
         '[sub-window] FlutterError: ${details.exception}\n${details.stack}',
@@ -118,6 +125,7 @@ Future<void> main(List<String> args) async {
 
       // Catch any unhandled Flutter framework errors: show on-screen instead of closing
       FlutterError.onError = (details) {
+        if (_isKnownWindowsAltRawKeyboardAssertion(details.exception)) return;
         FlutterError.presentError(details);
         debugPrint('FlutterError: ${details.exception}\n${details.stack}');
         AppLog.instance.exception(

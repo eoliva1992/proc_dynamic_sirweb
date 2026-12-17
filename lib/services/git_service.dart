@@ -54,22 +54,150 @@ class GitCommandLog {
 /// Callback para notificar comandos ejecutados por GitService
 typedef GitCommandLogCallback = void Function(GitCommandLog log);
 
+/// Token cooperativo para cancelar comandos Git en curso (terminando el proceso activo).
+class GitCancelToken {
+  bool _cancelled = false;
+  final Set<Process> _activeProcesses = <Process>{};
+  final List<void Function()> _listeners = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
+  void attach(Process process) {
+    if (_cancelled) {
+      _terminateProcessTree(process);
+      return;
+    }
+    _activeProcesses.add(process);
+  }
+
+  void detach(Process process) {
+    _activeProcesses.remove(process);
+  }
+
+  /// Cancela el token y termina cualquier proceso Git activo asociado.
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+
+    final processes = List<Process>.from(_activeProcesses);
+    _activeProcesses.clear();
+    for (final p in processes) {
+      _terminateProcessTree(p);
+    }
+
+    final listeners = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      try {
+        listener();
+      } catch (_) {}
+    }
+  }
+
+  static void _terminateProcessTree(Process process) {
+    if (Platform.isWindows) {
+      try {
+        Process.run('taskkill', ['/F', '/T', '/PID', '${process.pid}']);
+      } catch (_) {}
+    }
+    try {
+      process.kill();
+    } catch (_) {}
+  }
+}
+
+/// Representa una rama Git disponible (local, remota o ambas) para selección en UI.
+class GitBranchOption {
+  final String name;
+  final bool isLocal;
+  final bool isRemote;
+  final bool isCurrent;
+
+  const GitBranchOption({
+    required this.name,
+    required this.isLocal,
+    required this.isRemote,
+    this.isCurrent = false,
+  });
+
+  /// Etiqueta compacta del origen de la rama.
+  String get scopeLabel {
+    if (isLocal && isRemote) return 'local + remota';
+    if (isLocal) return 'local';
+    return 'remota';
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GitBranchOption &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          isLocal == other.isLocal &&
+          isRemote == other.isRemote &&
+          isCurrent == other.isCurrent;
+
+  @override
+  int get hashCode => Object.hash(name, isLocal, isRemote, isCurrent);
+
+  @override
+  String toString() =>
+      'GitBranchOption(name: $name, local: $isLocal, remote: $isRemote, current: $isCurrent)';
+}
+
 /// Servicio que encapsula operaciones Git mediante CLI local (`Process.run`).
 ///
 /// Todas las operaciones se ejecutan dentro del directorio raíz local del repositorio
 /// (`workingDirectory: rutaDirectorioLocal`).
 class GitService {
+  /// Ramas protegidas excluidas por defecto para evitar push accidental.
+  static const Set<String> protectedBranches = {'master', 'main'};
+
+  /// Indica si el nombre de rama corresponde a una rama protegida (`master`/`main`).
+  static bool isProtectedBranch(String branchName) {
+    final normalized = branchName.trim().toLowerCase();
+    return normalized.isNotEmpty && protectedBranches.contains(normalized);
+  }
+
+  /// Timeout por defecto para comandos Git locales.
+  static const Duration defaultLocalTimeout = Duration(seconds: 60);
+
+  /// Timeout por defecto para comandos Git remotos (fetch/pull/push).
+  static const Duration defaultRemoteTimeout = Duration(seconds: 120);
+
   final String workingDirectory;
   final GitCommandLogCallback? onCommandLog;
+  final GitCancelToken? cancelToken;
 
-  const GitService({required this.workingDirectory, this.onCommandLog});
+  const GitService({
+    required this.workingDirectory,
+    this.onCommandLog,
+    this.cancelToken,
+  });
 
-  /// Ejecuta un comando git con los argumentos especificados
+  /// Ejecuta un comando git con los argumentos especificados, con soporte de
+  /// timeout y cancelación cooperativa mediante [GitCancelToken].
   Future<GitCommandResult> runGit(
     List<String> args, {
     Map<String, String>? environment,
     String? description,
+    Duration timeout = defaultLocalTimeout,
+    GitCancelToken? cancelToken,
   }) async {
+    final effectiveToken = cancelToken ?? this.cancelToken;
+
     // Sanitizar token para que no aparezca en texto claro en logs ni consolas
     final sanitizedArgs = args.map((arg) {
       if (arg.contains('Authorization: Basic')) {
@@ -78,10 +206,33 @@ class GitService {
       return arg;
     }).toList();
     final cmdStr = 'git ${sanitizedArgs.join(' ')}';
+
+    if (effectiveToken?.isCancelled == true) {
+      const cancelMsg = 'Operación Git cancelada por el usuario.';
+      final logEntry = GitCommandLog(
+        timestamp: DateTime.now(),
+        command: cmdStr,
+        description: description,
+        exitCode: -1,
+        stdout: '',
+        stderr: cancelMsg,
+        isSuccess: false,
+      );
+      onCommandLog?.call(logEntry);
+      return GitCommandResult(
+        exitCode: -1,
+        stdout: '',
+        stderr: cancelMsg,
+        command: cmdStr,
+      );
+    }
+
+    Process? process;
+    var timedOut = false;
     try {
       final env = <String, String>{'GIT_TERMINAL_PROMPT': '0', ...?environment};
 
-      final result = await Process.run(
+      process = await Process.start(
         'git',
         args,
         workingDirectory: workingDirectory,
@@ -89,11 +240,55 @@ class GitService {
         environment: env,
       );
 
-      final stdoutText = (result.stdout ?? '').toString().trim();
-      final stderrText = (result.stderr ?? '').toString().trim();
+      final activeProcess = process;
+      effectiveToken?.attach(activeProcess);
+
+      // Evitar bloqueos si git espera entrada interactiva por stdin
+      try {
+        await activeProcess.stdin.close();
+      } catch (_) {}
+
+      final stdoutFuture = activeProcess.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+      final stderrFuture = activeProcess.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
+
+      int exitCode;
+      try {
+        exitCode = await activeProcess.exitCode.timeout(timeout);
+      } on TimeoutException {
+        timedOut = true;
+        GitCancelToken._terminateProcessTree(activeProcess);
+        exitCode = -1;
+      }
+
+      effectiveToken?.detach(activeProcess);
+
+      final stdoutText = (await stdoutFuture.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => '',
+      )).trim();
+      var stderrText = (await stderrFuture.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => '',
+      )).trim();
+
+      if (effectiveToken?.isCancelled == true) {
+        exitCode = -1;
+        stderrText = 'Operación Git cancelada por el usuario.';
+      } else if (timedOut) {
+        final timeoutDetail =
+            'Tiempo de espera agotado (${timeout.inSeconds}s) al ejecutar "$cmdStr". '
+            'Verifica la conectividad o si Git está esperando autenticación interactiva.';
+        stderrText = stderrText.isEmpty
+            ? timeoutDetail
+            : '$timeoutDetail\n$stderrText';
+      }
 
       final cmdResult = GitCommandResult(
-        exitCode: result.exitCode,
+        exitCode: exitCode,
         stdout: stdoutText,
         stderr: stderrText,
         command: cmdStr,
@@ -103,7 +298,7 @@ class GitService {
         timestamp: DateTime.now(),
         command: cmdStr,
         description: description,
-        exitCode: result.exitCode,
+        exitCode: exitCode,
         stdout: stdoutText,
         stderr: stderrText,
         isSuccess: cmdResult.isSuccess,
@@ -123,6 +318,9 @@ class GitService {
       }
       return cmdResult;
     } catch (e) {
+      if (process != null) {
+        effectiveToken?.detach(process);
+      }
       final logEntry = GitCommandLog(
         timestamp: DateTime.now(),
         command: cmdStr,
@@ -235,6 +433,116 @@ class GitService {
     return res.isSuccess && res.stdout.trim().isNotEmpty;
   }
 
+  /// Parsea y unifica las ramas locales y remotas en una lista ordenada de [GitBranchOption].
+  ///
+  /// - Descarta referencias simbólicas (`HEAD`, `<remote>/HEAD`, flechas `->`).
+  /// - Unifica ramas existentes tanto localmente como en `<remote>/`.
+  /// - Excluye de forma insensible a mayúsculas las ramas indicadas en [excludedBranches]
+  ///   (por defecto `master` y `main`).
+  /// - Ordena priorizando la rama actual (`isCurrent`), luego ramas locales y orden alfabético.
+  static List<GitBranchOption> parseBranchList({
+    required String localOutput,
+    required String remoteOutput,
+    String? currentBranch,
+    String remote = 'origin',
+    Set<String> excludedBranches = protectedBranches,
+  }) {
+    final excludedLower = excludedBranches
+        .map((b) => b.trim().toLowerCase())
+        .where((b) => b.isNotEmpty)
+        .toSet();
+    final activeBranch = currentBranch?.trim();
+    final remotePrefix = '${remote.trim()}/';
+
+    final localSet = <String>{};
+    final remoteSet = <String>{};
+    final allNames = <String>{};
+
+    bool isIgnored(String name) {
+      if (name.isEmpty) return true;
+      if (name == 'HEAD' || name.contains('->')) return true;
+      if (name.startsWith('(') && name.endsWith(')')) return true;
+      return excludedLower.contains(name.toLowerCase());
+    }
+
+    for (final rawLine in localOutput.split(RegExp(r'\r?\n'))) {
+      var name = rawLine.trim();
+      if (name.startsWith('* ')) {
+        name = name.substring(2).trim();
+      } else if (name.startsWith('+ ')) {
+        name = name.substring(2).trim();
+      }
+      if (isIgnored(name)) continue;
+      localSet.add(name);
+      allNames.add(name);
+    }
+
+    for (final rawLine in remoteOutput.split(RegExp(r'\r?\n'))) {
+      var name = rawLine.trim();
+      if (name.isEmpty || name.contains('->')) continue;
+      if (name == remote.trim() || name == '${remote.trim()}/HEAD') continue;
+      if (remotePrefix.length > 1 && name.startsWith(remotePrefix)) {
+        name = name.substring(remotePrefix.length).trim();
+      } else if (name.startsWith('remotes/$remotePrefix')) {
+        name = name.substring('remotes/$remotePrefix'.length).trim();
+      }
+      if (isIgnored(name)) continue;
+      remoteSet.add(name);
+      allNames.add(name);
+    }
+
+    final options = allNames
+        .map(
+          (name) => GitBranchOption(
+            name: name,
+            isLocal: localSet.contains(name),
+            isRemote: remoteSet.contains(name),
+            isCurrent:
+                activeBranch != null &&
+                activeBranch.isNotEmpty &&
+                activeBranch != 'HEAD' &&
+                name == activeBranch,
+          ),
+        )
+        .toList();
+
+    options.sort((a, b) {
+      if (a.isCurrent != b.isCurrent) return a.isCurrent ? -1 : 1;
+      if (a.isLocal != b.isLocal) return a.isLocal ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+
+    return options;
+  }
+
+  /// Lista las ramas disponibles (locales y refs remotas de [remote]).
+  ///
+  /// Por defecto excluye ramas protegidas (`master`, `main`).
+  Future<List<GitBranchOption>> listAvailableBranches({
+    bool excludeProtected = true,
+    String remote = 'origin',
+  }) async {
+    final current = await getCurrentBranch();
+    final localRes = await runGit([
+      'for-each-ref',
+      '--format=%(refname:short)',
+      'refs/heads',
+    ]);
+    final remoteRes = await runGit([
+      'for-each-ref',
+      '--format=%(refname:short)',
+      'refs/remotes/$remote',
+    ]);
+
+    return parseBranchList(
+      localOutput: localRes.isSuccess ? localRes.stdout : '',
+      remoteOutput: remoteRes.isSuccess ? remoteRes.stdout : '',
+      currentBranch: current,
+      remote: remote,
+      excludedBranches: excludeProtected ? protectedBranches : const {},
+    );
+  }
+
   /// Determina si la rama base principal local es `master` o `main`
   Future<String> resolveDefaultBaseBranch() async {
     if (await branchExists('master')) return 'master';
@@ -256,6 +564,21 @@ class GitService {
       'checkout',
       branchName,
     ], description: description ?? 'Cambiando a la rama $branchName');
+  }
+
+  /// Crea una rama local con tracking a partir de una rama remota existente
+  /// (`git checkout --track <remote>/<branchName>`).
+  Future<GitCommandResult> checkoutRemoteBranch(
+    String branchName, {
+    String remote = 'origin',
+    String? description,
+  }) async {
+    return runGit(
+      ['checkout', '--track', '$remote/$branchName'],
+      description:
+          description ??
+          'Creando seguimiento local para la rama remota $remote/$branchName',
+    );
   }
 
   /// Crea una nueva rama y se posiciona en ella (`git checkout -b <branchName>`)
@@ -342,6 +665,52 @@ class GitService {
     }
   }
 
+  /// Actualiza referencias remotas (`git fetch --prune <remote> [branch]`) con soporte
+  /// para autenticación segura (PAT / SSH / Sistema GCM).
+  Future<GitCommandResult> fetch({
+    String remote = 'origin',
+    String? branch,
+    String? remoteUrl,
+    GitAuthType authType = GitAuthType.token,
+    String? username,
+    String? token,
+    String? description,
+    Duration timeout = defaultRemoteTimeout,
+  }) async {
+    if (remoteUrl != null && remoteUrl.trim().isNotEmpty) {
+      await syncRemoteOrigin(remoteUrl.trim());
+    }
+
+    final args = <String>[];
+    final env = <String, String>{'GIT_TERMINAL_PROMPT': '0'};
+
+    if (authType == GitAuthType.token &&
+        token != null &&
+        token.trim().isNotEmpty) {
+      args.addAll([
+        '-c',
+        _buildBasicAuthHeader(token: token, username: username),
+      ]);
+    } else if (authType == GitAuthType.ssh) {
+      env['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes';
+    } else if (authType == GitAuthType.system) {
+      env['GIT_TERMINAL_PROMPT'] = '1';
+      env['GCM_INTERACTIVE'] = 'always';
+    }
+
+    args.addAll(['fetch', '--prune', remote]);
+    if (branch != null && branch.trim().isNotEmpty) {
+      args.add(branch.trim());
+    }
+    final desc =
+        description ??
+        (branch != null && branch.trim().isNotEmpty
+            ? 'Actualizando referencia remota $remote/${branch.trim()} (git fetch)'
+            : 'Actualizando referencias de ramas remotas ($remote) (git fetch --prune)');
+
+    return runGit(args, environment: env, description: desc, timeout: timeout);
+  }
+
   /// Ejecuta un pull desde el remoto (`git pull <remote> <branch>`) con soporte
   /// para autenticación segura (PAT / SSH / Sistema GCM).
   Future<GitCommandResult> pull({
@@ -352,6 +721,7 @@ class GitService {
     String? username,
     String? token,
     String? description,
+    Duration timeout = defaultRemoteTimeout,
   }) async {
     if (remoteUrl != null && remoteUrl.trim().isNotEmpty) {
       await syncRemoteOrigin(remoteUrl.trim());
@@ -385,7 +755,7 @@ class GitService {
             ? 'Realizando actualización a la rama $branch ($remote)'
             : 'Realizando actualización desde el remoto $remote (git pull)');
 
-    return runGit(args, environment: env, description: desc);
+    return runGit(args, environment: env, description: desc, timeout: timeout);
   }
 
   /// Hace push de la rama actual o especificada al remoto (`git push -u origin <branchName>`)
@@ -403,6 +773,7 @@ class GitService {
     String? username,
     String? token,
     String? description,
+    Duration timeout = defaultRemoteTimeout,
   }) async {
     // Si se especificó una URL remota, sincronizarla previamente con el remoto
     if (remoteUrl != null && remoteUrl.trim().isNotEmpty) {
@@ -430,7 +801,53 @@ class GitService {
     final desc =
         description ??
         'Subiendo rama hotfix $branchName al servidor remoto origin (git push)';
-    return runGit(args, environment: env, description: desc);
+    return runGit(args, environment: env, description: desc, timeout: timeout);
+  }
+
+  /// Cuenta cuántos commits existen en [toRef] que aún no están incluidos en [fromRef]
+  /// (`git rev-list --count <fromRef>..<toRef>`).
+  /// Devuelve `null` si el comando falla (por ejemplo, si alguna referencia no existe).
+  Future<int?> countCommitsBetween(
+    String fromRef,
+    String toRef, {
+    String? description,
+  }) async {
+    final res = await runGit(
+      ['rev-list', '--count', '$fromRef..$toRef'],
+      description:
+          description ??
+          'Verificando commits pendientes de $toRef respecto a $fromRef',
+    );
+    if (!res.isSuccess) return null;
+    return int.tryParse(res.stdout.trim());
+  }
+
+  /// Combina (merge) [sourceRef] dentro de la rama actual (`git merge [--no-edit] <sourceRef>`).
+  Future<GitCommandResult> merge(
+    String sourceRef, {
+    bool noEdit = true,
+    String? description,
+  }) async {
+    final args = <String>['merge'];
+    if (noEdit) {
+      args.add('--no-edit');
+    }
+    args.add(sourceRef);
+    return runGit(
+      args,
+      description:
+          description ??
+          'Integrando cambios de $sourceRef en la rama actual (git merge)',
+    );
+  }
+
+  /// Aborta un merge en progreso (`git merge --abort`) para dejar el árbol de trabajo limpio.
+  Future<GitCommandResult> abortMerge({String? description}) async {
+    return runGit(
+      ['merge', '--abort'],
+      description:
+          description ?? 'Abortando merge con conflictos (git merge --abort)',
+    );
   }
 
   /// Obtiene el estado resumido del repositorio (`git status --short`)

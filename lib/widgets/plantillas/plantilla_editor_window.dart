@@ -6,10 +6,14 @@ import 'package:flutter_monaco/flutter_monaco.dart';
 import '../../models/plantilla.dart';
 import '../../services/editor_cursor_store.dart';
 import '../../services/plantilla_service.dart';
+import '../../services/tour_service.dart';
 import '../_editor_themes.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart';
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_host.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 
 class _CategoriaMetadata {
   final String code;
@@ -670,205 +674,258 @@ class _PlantillaEditorWindowState extends State<_PlantillaEditorWindow> {
     final bg = isDark ? const Color(0xFF1E1E1E) : cs.surface;
     final esEdicion = widget.initialPlantilla != null;
 
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyS, control: true): _guardar,
-        const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_maximized) {
-            _toggleMaximized();
-          } else {
-            _close();
-          }
-        },
-      },
-      child: Focus(
-        autofocus: !_minimized,
-        canRequestFocus: !_minimized,
-        descendantsAreFocusable: !_minimized,
-        child: Stack(
-          children: [
-            AnimatedPositioned(
-              duration: _anim,
-              curve: Curves.easeOutCubic,
-              left: left,
-              top: top,
-              width: w,
-              height: h,
-              child: Material(
-                color: Colors.transparent,
-                child: AnimatedContainer(
+    return TourHost(
+      scope: TourScope.plantillaEditor,
+      welcomeStep: TourCatalog.welcomePlantillaEditor,
+      keysProvider: _buildTourKeys,
+      builder: (showcaseCtx, startTour) {
+        _startTourCallback = startTour;
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyS, control: true):
+                _guardar,
+            const SingleActivator(LogicalKeyboardKey.f11): _toggleMaximized,
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_maximized) {
+                _toggleMaximized();
+              } else {
+                _close();
+              }
+            },
+          },
+          child: Focus(
+            autofocus: !_minimized,
+            canRequestFocus: !_minimized,
+            descendantsAreFocusable: !_minimized,
+            child: Stack(
+              children: [
+                AnimatedPositioned(
                   duration: _anim,
                   curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: bg,
-                    borderRadius: BorderRadius.circular(
-                      _maximized ? 6 : (_minimized ? 8 : 14),
-                    ),
-                    border: Border.all(
-                      color: cs.outlineVariant.withValues(
-                        alpha: isDark ? 0.35 : 0.6,
-                      ),
-                      width: 1.0,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: _minimized ? 0.38 : (isDark ? 0.45 : 0.15),
+                  left: left,
+                  top: top,
+                  width: w,
+                  height: h,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: AnimatedContainer(
+                      duration: _anim,
+                      curve: Curves.easeOutCubic,
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(
+                          _maximized ? 6 : (_minimized ? 8 : 14),
                         ),
-                        blurRadius: _minimized ? 16 : 28,
-                        offset: Offset(0, _minimized ? 4 : 10),
+                        border: Border.all(
+                          color: cs.outlineVariant.withValues(
+                            alpha: isDark ? 0.35 : 0.6,
+                          ),
+                          width: 1.0,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: _minimized ? 0.38 : (isDark ? 0.45 : 0.15),
+                            ),
+                            blurRadius: _minimized ? 16 : 28,
+                            offset: Offset(0, _minimized ? 4 : 10),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _minimized
-                      ? MinimizedWindowCard(
-                          title: _nombreCtrl.text.trim().isEmpty
-                              ? (esEdicion
-                                    ? 'Editar Plantilla'
-                                    : 'Nueva Plantilla')
-                              : _nombreCtrl.text.trim(),
-                          icon: Icons.bookmark_add_rounded,
-                          accentColor: const Color(0xFF0078D4),
-                          badge: 'PLANTILLA',
-                          badgeColor: const Color(0xFF0078D4),
-                          onRestore: _toggleMinimized,
-                          onClose: _close,
-                        )
-                      : OverflowBox(
-                          alignment: Alignment.topLeft,
-                          minWidth: 0,
-                          maxWidth: double.infinity,
-                          minHeight: 0,
-                          maxHeight: double.infinity,
-                          child: SizedBox(
-                            width: _winW,
-                            height: _winH,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                _buildHeader(cs, divColor, esEdicion),
-                                Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      16,
-                                      14,
-                                      16,
-                                      12,
-                                    ),
-                                    child: Form(
-                                      key: _formKey,
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.stretch,
-                                        children: [
-                                          _buildMetadataFields(
-                                            cs,
-                                            divColor,
-                                            isDark,
+                      clipBehavior: Clip.antiAlias,
+                      child: _minimized
+                          ? MinimizedWindowCard(
+                              title: _nombreCtrl.text.trim().isEmpty
+                                  ? (esEdicion
+                                        ? 'Editar Plantilla'
+                                        : 'Nueva Plantilla')
+                                  : _nombreCtrl.text.trim(),
+                              icon: Icons.bookmark_add_rounded,
+                              accentColor: const Color(0xFF0078D4),
+                              badge: 'PLANTILLA',
+                              badgeColor: const Color(0xFF0078D4),
+                              onRestore: _toggleMinimized,
+                              onClose: _close,
+                            )
+                          : OverflowBox(
+                              alignment: Alignment.topLeft,
+                              minWidth: 0,
+                              maxWidth: double.infinity,
+                              minHeight: 0,
+                              maxHeight: double.infinity,
+                              child: SizedBox(
+                                width: _winW,
+                                height: _winH,
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    _buildHeader(cs, divColor, esEdicion),
+                                    Expanded(
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          14,
+                                          16,
+                                          12,
+                                        ),
+                                        child: Form(
+                                          key: _formKey,
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              _buildMetadataFields(
+                                                cs,
+                                                divColor,
+                                                isDark,
+                                              ),
+                                              const SizedBox(height: 10),
+                                              GuidedShowcase(
+                                                showcaseKey:
+                                                    _tourPlaceholdersKey,
+                                                step: TourCatalog
+                                                    .plantillaEditorPlaceholders,
+                                                child: _buildHelpBanner(
+                                                  cs,
+                                                  isDark,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 10),
+                                              Expanded(
+                                                child: GuidedShowcase(
+                                                  showcaseKey: _tourEditorKey,
+                                                  step: TourCatalog
+                                                      .plantillaEditorCode,
+                                                  targetPadding:
+                                                      EdgeInsets.zero,
+                                                  child: _buildEditor(
+                                                    cs,
+                                                    divColor,
+                                                    isDark,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                          const SizedBox(height: 10),
-                                          _buildHelpBanner(cs, isDark),
-                                          const SizedBox(height: 10),
-                                          Expanded(
-                                            child: _buildEditor(
-                                              cs,
-                                              divColor,
-                                              isDark,
-                                            ),
-                                          ),
-                                        ],
+                                        ),
                                       ),
                                     ),
-                                  ),
+                                    GuidedShowcase(
+                                      showcaseKey: _tourActionsKey,
+                                      step: TourCatalog.plantillaEditorActions,
+                                      targetPadding: EdgeInsets.zero,
+                                      child: _buildFooter(
+                                        cs,
+                                        divColor,
+                                        esEdicion,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                _buildFooter(cs, divColor, esEdicion),
-                              ],
+                              ),
+                            ),
+                    ),
+                  ),
+                ),
+                // Resize handler: borde derecho
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 5,
+                    top: top + 52,
+                    width: 10,
+                    height: (h - 62).clamp(0.0, double.infinity),
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeLeftRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screenSize.width - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                // Resize handler: borde inferior
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + 16,
+                    top: top + h - 5,
+                    width: (w - 32).clamp(0.0, double.infinity),
+                    height: 10,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpDown,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            450.0,
+                            screenSize.height - 40,
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                // Resize grip
+                if (!_maximized && !_minimized)
+                  Positioned(
+                    left: left + w - 18,
+                    top: top + h - 18,
+                    width: 20,
+                    height: 20,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onPanUpdate: (d) => setState(() {
+                          _anim = Duration.zero;
+                          _winW = (_winW! + d.delta.dx).clamp(
+                            600.0,
+                            screenSize.width - 40,
+                          );
+                          _winH = (_winH! + d.delta.dy).clamp(
+                            450.0,
+                            screenSize.height - 40,
+                          );
+                        }),
+                        child: CustomPaint(
+                          painter: WindowGripPainter(
+                            (isDark ? Colors.white : Colors.black).withValues(
+                              alpha: 0.18,
                             ),
                           ),
                         ),
-                ),
-              ),
-            ),
-            // Resize handler: borde derecho
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 5,
-                top: top + 52,
-                width: 10,
-                height: (h - 62).clamp(0.0, double.infinity),
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeLeftRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screenSize.width - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            // Resize handler: borde inferior
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + 16,
-                top: top + h - 5,
-                width: (w - 32).clamp(0.0, double.infinity),
-                height: 10,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpDown,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        450.0,
-                        screenSize.height - 40,
-                      );
-                    }),
-                  ),
-                ),
-              ),
-            // Resize grip
-            if (!_maximized && !_minimized)
-              Positioned(
-                left: left + w - 18,
-                top: top + h - 18,
-                width: 20,
-                height: 20,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.resizeUpLeftDownRight,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanUpdate: (d) => setState(() {
-                      _anim = Duration.zero;
-                      _winW = (_winW! + d.delta.dx).clamp(
-                        600.0,
-                        screenSize.width - 40,
-                      );
-                      _winH = (_winH! + d.delta.dy).clamp(
-                        450.0,
-                        screenSize.height - 40,
-                      );
-                    }),
-                    child: CustomPaint(
-                      painter: WindowGripPainter(
-                        (isDark ? Colors.white : Colors.black).withValues(
-                          alpha: 0.18,
-                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-          ],
-        ),
-      ),
+              ],
+            ),
+          ),
+        );
+      },
     );
+  }
+
+  final GlobalKey _tourMetadataKey = GlobalKey();
+  final GlobalKey _tourCategoryKey = GlobalKey();
+  final GlobalKey _tourPlaceholdersKey = GlobalKey();
+  final GlobalKey _tourEditorKey = GlobalKey();
+  final GlobalKey _tourActionsKey = GlobalKey();
+  VoidCallback? _startTourCallback;
+
+  List<GlobalKey> _buildTourKeys() {
+    final candidates = <GlobalKey>[
+      _tourMetadataKey,
+      _tourCategoryKey,
+      _tourPlaceholdersKey,
+      _tourEditorKey,
+      _tourActionsKey,
+    ];
+    return candidates.where((k) => k.currentContext != null).toList();
   }
 
   Widget _buildHeader(ColorScheme cs, Color divColor, bool esEdicion) {
@@ -976,6 +1033,11 @@ class _PlantillaEditorWindowState extends State<_PlantillaEditorWindow> {
                   ),
                 ),
               ),
+              TourHelpButton(
+                onPressed: () => _startTourCallback?.call(),
+                tooltip: 'Ver guía del editor de plantillas',
+                style: TourHelpButtonStyle.headerAdaptive,
+              ),
               IconButton(
                 icon: const Icon(Icons.remove_rounded, size: 18),
                 color: cs.onSurfaceVariant,
@@ -1014,102 +1076,114 @@ class _PlantillaEditorWindowState extends State<_PlantillaEditorWindow> {
   }
 
   Widget _buildMetadataFields(ColorScheme cs, Color divColor, bool isDark) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Nombre
-        Expanded(
-          flex: 4,
-          child: TextFormField(
-            controller: _nombreCtrl,
-            style: TextStyle(color: cs.onSurface, fontSize: 13),
-            decoration: InputDecoration(
-              labelText: 'Nombre de la plantilla *',
-              hintText: 'Ej: Procedimiento Dinámico Estándar',
-              labelStyle: TextStyle(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                fontSize: 12,
-              ),
-              hintStyle: TextStyle(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.45),
-                fontSize: 12,
-              ),
-              isDense: true,
-              filled: true,
-              fillColor: isDark
-                  ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
-                  : cs.surfaceContainerLowest,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 11,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: divColor),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(
-                  color: divColor.withValues(alpha: isDark ? 0.45 : 0.7),
+    return GuidedShowcase(
+      showcaseKey: _tourMetadataKey,
+      step: TourCatalog.plantillaEditorMetadata,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Nombre
+          Expanded(
+            flex: 4,
+            child: TextFormField(
+              controller: _nombreCtrl,
+              style: TextStyle(color: cs.onSurface, fontSize: 13),
+              decoration: InputDecoration(
+                labelText: 'Nombre de la plantilla *',
+                hintText: 'Ej: Procedimiento Dinámico Estándar',
+                labelStyle: TextStyle(
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                  fontSize: 12,
+                ),
+                hintStyle: TextStyle(
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+                  fontSize: 12,
+                ),
+                isDense: true,
+                filled: true,
+                fillColor: isDark
+                    ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
+                    : cs.surfaceContainerLowest,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 11,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: divColor),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(
+                    color: divColor.withValues(alpha: isDark ? 0.45 : 0.7),
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: cs.primary, width: 1.8),
                 ),
               ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: cs.primary, width: 1.8),
-              ),
+              validator: (v) =>
+                  (v == null || v.trim().isEmpty) ? 'Requerido' : null,
             ),
-            validator: (v) =>
-                (v == null || v.trim().isEmpty) ? 'Requerido' : null,
           ),
-        ),
-        const SizedBox(width: 12),
-        // Categoría (Selector moderno con MenuAnchor)
-        Expanded(flex: 4, child: _buildCategoriaSelector(cs, divColor, isDark)),
-        const SizedBox(width: 12),
-        // Descripción
-        Expanded(
-          flex: 5,
-          child: TextFormField(
-            controller: _descripcionCtrl,
-            style: TextStyle(color: cs.onSurface, fontSize: 13),
-            decoration: InputDecoration(
-              labelText: 'Descripción / Propósito',
-              hintText: 'Breve explicación de la plantilla y sus casos de uso',
-              labelStyle: TextStyle(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                fontSize: 12,
-              ),
-              hintStyle: TextStyle(
-                color: cs.onSurfaceVariant.withValues(alpha: 0.45),
-                fontSize: 12,
-              ),
-              isDense: true,
-              filled: true,
-              fillColor: isDark
-                  ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
-                  : cs.surfaceContainerLowest,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 11,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: divColor),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(
-                  color: divColor.withValues(alpha: isDark ? 0.45 : 0.7),
+          const SizedBox(width: 12),
+          // Categoría (Selector moderno con MenuAnchor)
+          Expanded(
+            flex: 4,
+            child: GuidedShowcase(
+              showcaseKey: _tourCategoryKey,
+              step: TourCatalog.plantillaEditorCategory,
+              child: _buildCategoriaSelector(cs, divColor, isDark),
+            ),
+          ),
+          const SizedBox(width: 12),
+          // Descripción
+          Expanded(
+            flex: 5,
+            child: TextFormField(
+              controller: _descripcionCtrl,
+              style: TextStyle(color: cs.onSurface, fontSize: 13),
+              decoration: InputDecoration(
+                labelText: 'Descripción / Propósito',
+                hintText:
+                    'Breve explicación de la plantilla y sus casos de uso',
+                labelStyle: TextStyle(
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                  fontSize: 12,
+                ),
+                hintStyle: TextStyle(
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+                  fontSize: 12,
+                ),
+                isDense: true,
+                filled: true,
+                fillColor: isDark
+                    ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
+                    : cs.surfaceContainerLowest,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 11,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: divColor),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(
+                    color: divColor.withValues(alpha: isDark ? 0.45 : 0.7),
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: cs.primary, width: 1.8),
                 ),
               ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: cs.primary, width: 1.8),
-              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

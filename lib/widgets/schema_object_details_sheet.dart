@@ -13,6 +13,7 @@ import 'ambiente_selector.dart';
 import 'app_toast.dart';
 import 'constellation_background.dart';
 import 'code_editor_panel.dart' show showEjecutarLlamadaWindow;
+import 'floating_window.dart';
 import 'minimized_object_dock.dart';
 import 'source_float_window.dart';
 import 'table_metadata/table_constraints_view.dart';
@@ -29,33 +30,18 @@ Future<void> showObjectDetails(
   SchemaRecentsService.instance.addRecent(
     SchemaObjectRef(name: name, type: type, ambiente: ambiente),
   );
-  // El diálogo se monta en el root navigator, por lo que su contexto NO es
-  // descendiente del SourceTabController de MainScreen. Usamos el contexto del
-  // llamador (p.ej. el sidebar) — exactamente igual que el botón "Ver fuente"
-  // de cada fila del sidebar.
+  // El diálogo se monta en el overlay raíz mediante `showFloatingDialog` para
+  // quedar siempre por delante de las ventanas flotantes (como el browser o
+  // editor de tickets de pase). Conservamos `callerContext` para abrir tabs
+  // de fuente en `MainScreen`.
   final callerContext = context;
-  return showGeneralDialog(
-    // Usamos el contexto del Navigator raíz: el del llamador puede estar
-    // desactivado (p.ej. si acaba de hacer pop de otro diálogo).
-    context: rootDialogContext ?? context,
-    barrierDismissible: true,
-    barrierLabel: 'object-details',
-    barrierColor: Colors.black45,
-    transitionDuration: const Duration(milliseconds: 260),
-    transitionBuilder: (ctx, anim, _, child) {
-      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.94, end: 1).animate(curved),
-          child: child,
-        ),
-      );
-    },
-    pageBuilder: (ctx, _, anim2) => _ObjectDetailsModal(
+  return showFloatingDialog<void>(
+    rootDialogContext ?? context,
+    (ctx, close) => _ObjectDetailsModal(
       name: name,
       type: type,
       ambiente: ambiente,
+      onClose: () => close(),
       onOpenSource: (selectedAmbiente) => openSourceWindow(
         callerContext,
         name: name,
@@ -75,6 +61,8 @@ Future<void> showObjectDetails(
         ),
       ),
     ),
+    barrierColor: Colors.black45,
+    barrierDismissible: true,
   );
 }
 
@@ -85,6 +73,7 @@ const _kTypeColors = {
   'FUNCTION': Color(0xFF8764B8),
   'PACKAGE': Color(0xFFC19C00),
   'TYPE': Color(0xFF2E7D9E),
+  'TRIGGER': Color(0xFFD86C00),
 };
 const _kTypeIcons = {
   'TABLE': Icons.table_chart_outlined,
@@ -93,6 +82,7 @@ const _kTypeIcons = {
   'FUNCTION': Icons.functions_rounded,
   'PACKAGE': Icons.inventory_2_outlined,
   'TYPE': Icons.data_object_outlined,
+  'TRIGGER': Icons.alarm_on_rounded,
 };
 const _kTiposInvocables = {'PROCEDURE', 'FUNCTION', 'PACKAGE'};
 Color _tc(String t) => _kTypeColors[t] ?? Colors.grey;
@@ -185,12 +175,13 @@ Future<String?> _copyPackageUsage(
   if (subs.length == 1) return buildFor(subs.first);
 
   if (!context.mounted) return null;
-  final choice = await showDialog<String>(
-    context: context,
-    builder: (_) => _SubprogramPickerDialog(
+  final choice = await showFloatingDialog<String>(
+    rootDialogContext ?? context,
+    (ctx, close) => _SubprogramPickerDialog(
       packageName: name,
       subprograms: subs,
       color: _tc('PACKAGE'),
+      onClose: close,
     ),
   );
   if (choice == null) return null;
@@ -224,6 +215,7 @@ class _ObjectDetailsModal extends StatefulWidget {
   final String name;
   final String type;
   final String ambiente;
+  final VoidCallback onClose;
 
   /// Abre el fuente usando el contexto del llamador (sidebar / browser), igual
   /// que el botón "Ver fuente" de las filas del sidebar.
@@ -235,6 +227,7 @@ class _ObjectDetailsModal extends StatefulWidget {
     required this.name,
     required this.type,
     required this.ambiente,
+    required this.onClose,
     required this.onOpenSource,
     required this.onMinimize,
   });
@@ -327,32 +320,33 @@ class _ObjectDetailsModalState extends State<_ObjectDetailsModal> {
   }
 
   void _openSource() {
-    Navigator.of(context).pop();
+    widget.onClose();
     // Delegamos en el contexto del llamador (sidebar), que sí estÁ dentro del
     // árbol del SourceTabController de MainScreen.
     widget.onOpenSource(ambiente);
   }
 
   void _minimize() {
-    Navigator.of(context).pop();
+    widget.onClose();
     widget.onMinimize(ambiente);
   }
 
   void _openBackup() {
-    showDialog<void>(
-      context: context,
-      builder: (_) => _ObjectBackupDialog(
+    showFloatingDialog<void>(
+      rootDialogContext ?? context,
+      (ctx, close) => _ObjectBackupDialog(
         name: name,
         objectType: type,
         ambiente: ambiente,
         color: _tc(type),
+        onClose: () => close(),
       ),
     );
   }
 
   void _ejecutarObjeto() {
     final ctx = rootDialogContext ?? context;
-    Navigator.of(context).pop();
+    widget.onClose();
     showEjecutarLlamadaWindow(ctx, ambiente: ambiente, objeto: name);
   }
 
@@ -360,7 +354,7 @@ class _ObjectDetailsModalState extends State<_ObjectDetailsModal> {
     // El comparador es una ventana flotante sin barrera: cerramos el modal de
     // detalles para que quede la app utilizable por detrás.
     final ctx = rootDialogContext ?? context;
-    Navigator.of(context).pop();
+    widget.onClose();
     showSchemaObjectDiff(
       ctx,
       objectName: name,
@@ -468,6 +462,7 @@ class _ObjectDetailsModalState extends State<_ObjectDetailsModal> {
                                 name: name,
                                 type: type,
                                 ambiente: ambiente,
+                                onCloseModal: widget.onClose,
                               ),
                               _InfoTab(
                                 name: name,
@@ -670,7 +665,7 @@ class _ObjectDetailsModalState extends State<_ObjectDetailsModal> {
           IconButton(
             tooltip: 'Cerrar',
             icon: const Icon(Icons.close, size: 18),
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: widget.onClose,
             style: IconButton.styleFrom(
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(7),
@@ -954,11 +949,13 @@ class _ObjectBackupDialog extends StatefulWidget {
   final String objectType;
   final String ambiente;
   final Color color;
+  final VoidCallback onClose;
   const _ObjectBackupDialog({
     required this.name,
     required this.objectType,
     required this.ambiente,
     required this.color,
+    required this.onClose,
   });
   @override
   State<_ObjectBackupDialog> createState() => _ObjectBackupDialogState();
@@ -1080,7 +1077,7 @@ class _ObjectBackupDialogState extends State<_ObjectBackupDialog> {
     final suggested =
         '${widget.name.toLowerCase()}_${widget.ambiente.toLowerCase()}.sql';
     if (!mounted) return;
-    Navigator.of(context).pop();
+    widget.onClose();
     try {
       final path = await FilePicker.saveFile(
         dialogTitle: 'Guardar backup SQL',
@@ -1185,9 +1182,31 @@ class _ObjectBackupDialogState extends State<_ObjectBackupDialog> {
       content: SizedBox(
         width: 360,
         child: _loading
-            ? const SizedBox(
-                height: 80,
-                child: Center(child: CircularProgressIndicator()),
+            ? SizedBox(
+                height: 88,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.4,
+                          color: color,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'Cargando código fuente del objeto...',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               )
             : _loadError != null
             ? Text(
@@ -1272,10 +1291,7 @@ class _ObjectBackupDialogState extends State<_ObjectBackupDialog> {
               ),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancelar'),
-        ),
+        TextButton(onPressed: widget.onClose, child: const Text('Cancelar')),
         FilledButton.icon(
           onPressed: canSave ? _save : null,
           icon: const Icon(Icons.save_outlined, size: 16),
@@ -1424,10 +1440,12 @@ class _SubprogramPickerDialog extends StatefulWidget {
   >
   subprograms;
   final Color color;
+  final void Function([String? result]) onClose;
   const _SubprogramPickerDialog({
     required this.packageName,
     required this.subprograms,
     required this.color,
+    required this.onClose,
   });
   @override
   State<_SubprogramPickerDialog> createState() =>
@@ -1539,7 +1557,7 @@ class _SubprogramPickerDialogState extends State<_SubprogramPickerDialog> {
               iconColor: widget.color,
               title: 'Todos los subprogramas',
               subtitle: '${widget.subprograms.length} ejemplos de uso',
-              onTap: () => Navigator.of(context).pop(_kAllSubprograms),
+              onTap: () => widget.onClose(_kAllSubprograms),
             ),
             const Divider(height: 1),
             Expanded(
@@ -1571,7 +1589,7 @@ class _SubprogramPickerDialogState extends State<_SubprogramPickerDialog> {
                           title: s.name,
                           subtitle:
                               '${isFunc ? 'FUNCTION' : 'PROCEDURE'} · ${s.arguments.length} parámetros',
-                          onTap: () => Navigator.of(context).pop(s.name),
+                          onTap: () => widget.onClose(s.name),
                         );
                       },
                     ),
@@ -1581,7 +1599,7 @@ class _SubprogramPickerDialogState extends State<_SubprogramPickerDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () => widget.onClose(),
           child: const Text('Cancelar'),
         ),
       ],
@@ -1946,10 +1964,12 @@ class _DetallesTab extends StatefulWidget {
   final String name;
   final String type;
   final String ambiente;
+  final VoidCallback onCloseModal;
   const _DetallesTab({
     required this.name,
     required this.type,
     required this.ambiente,
+    required this.onCloseModal,
   });
   @override
   State<_DetallesTab> createState() => _DetallesTabState();
@@ -1968,7 +1988,11 @@ class _DetallesTabState extends State<_DetallesTab>
       'VIEW' => _ColumnsView(name: widget.name, ambiente: widget.ambiente),
       'PROCEDURE' ||
       'FUNCTION' => _ParamsView(name: widget.name, ambiente: widget.ambiente),
-      'PACKAGE' => _PackageView(name: widget.name, ambiente: widget.ambiente),
+      'PACKAGE' => _PackageView(
+        name: widget.name,
+        ambiente: widget.ambiente,
+        onCloseModal: widget.onCloseModal,
+      ),
       'TYPE' => _AttrsView(name: widget.name, ambiente: widget.ambiente),
       _ => const Center(child: Text('Sin detalles disponibles')),
     };
@@ -2686,7 +2710,12 @@ class _OpenRefButton extends StatelessWidget {
 class _PackageView extends StatefulWidget {
   final String name;
   final String ambiente;
-  const _PackageView({required this.name, required this.ambiente});
+  final VoidCallback onCloseModal;
+  const _PackageView({
+    required this.name,
+    required this.ambiente,
+    required this.onCloseModal,
+  });
   @override
   State<_PackageView> createState() => _PackageViewState();
 }
@@ -2861,7 +2890,7 @@ class _PackageViewState extends State<_PackageView>
                                       onTap: () {
                                         final ctx =
                                             rootDialogContext ?? context;
-                                        Navigator.of(context).pop();
+                                        widget.onCloseModal();
                                         showEjecutarLlamadaWindow(
                                           ctx,
                                           ambiente: widget.ambiente,
