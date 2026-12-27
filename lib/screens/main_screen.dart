@@ -11,6 +11,8 @@ import '../models/procedimiento.dart';
 import '../providers/procedimientos_provider.dart';
 import '../services/backup_service.dart';
 import '../services/connection_status_service.dart';
+import '../services/copilot_acp_session.dart';
+import '../services/copilot_config_service.dart';
 import '../services/editor_draft_service.dart';
 import '../services/local_file_service.dart';
 import '../services/schema_service.dart';
@@ -49,6 +51,7 @@ import '../widgets/simple_text_editor_page.dart';
 import '../widgets/source_tab_controller.dart';
 import '../widgets/server_config_dialog.dart';
 import '../widgets/git_repository_config_dialog.dart';
+import '../widgets/copilot/copilot_config_dialog.dart';
 import '../widgets/usuario_dialog.dart';
 import '../widgets/deploy_ticket/azure_devops_auth_dialog.dart';
 import '../widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
@@ -200,6 +203,9 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     });
     // Monitoreo de conectividad para el indicador de la barra superior.
     unawaited(ConnectionStatusService.instance.start());
+    // Precargar en segundo plano sesión de Copilot CLI, modelos y MCPs para
+    // que el chat de Work Items abra de inmediato sin bloquearse validando.
+    unawaited(CopilotConfigService.instance.warmUp());
     // Iniciar servicio de notificaciones en tiempo real si hay usuario configurado
     if (procedimientosProvider.cdUsuario.isNotEmpty) {
       unawaited(
@@ -292,8 +298,10 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
         final target = _tabs[targetIndex];
         setState(() {
           target.procedimiento = proc;
+          target.currentEditorCode = proc.deTexto;
           target.loading = false;
         });
+        _scheduleSaveSession(delay: Duration.zero);
       },
     );
   }
@@ -306,6 +314,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     _tabReaction();
     unawaited(_filePathSub?.cancel());
     unawaited(_focusSub?.cancel());
+    unawaited(CopilotAcpSession.instance.dispose());
     for (final tab in _tabs) {
       tab.searchState.dispose();
     }
@@ -321,6 +330,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     if (restoreEnabled) {
       // Hot Exit estilo Notepad++: persiste todas las pestañas y borradores sin interrumpir
       await SessionService.saveSession(tabs: _tabs, activeTab: _activeTab);
+      await CopilotAcpSession.instance.dispose();
       SchemaService.instance.dispose();
       exit(0);
     }
@@ -379,6 +389,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
     // entire Win32 message loop — if desktop_multi_window sub-windows close
     // while that races, the whole process dies. exit(0) is sufficient and
     // avoids the PostQuitMessage path entirely.
+    await CopilotAcpSession.instance.dispose();
     SchemaService.instance.dispose();
     exit(0);
   }
@@ -1268,21 +1279,30 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
           ],
         ),
       ).then((action) async {
+        final proc = tab.procedimiento;
+        if (proc == null || !mounted) return;
+        final oldAmbiente = tab.ambiente;
         if (action == 'discard') {
+          await EditorDraftService.clear(proc.cdProcedimiento, oldAmbiente);
+          if (!mounted) return;
           tab.isDirty = false;
+          tab.currentEditorCode = null;
+          tab.reloadRevision++;
           _doTabAmbienteChanged(tab, newAmbiente);
         } else if (action == 'save') {
-          final proc = tab.procedimiento!;
+          final codeToSave = tab.currentEditorCode ?? proc.deTexto;
           _syncingActiveTab = true;
-          procedimientosProvider.setAmbiente(tab.ambiente);
+          procedimientosProvider.setAmbiente(oldAmbiente);
           procedimientosProvider.setProcedimientoActual(proc);
           _syncingActiveTab = false;
-          final ok = await procedimientosProvider.guardar(
-            deTexto: proc.deTexto,
-          );
+          final ok = await procedimientosProvider.guardar(deTexto: codeToSave);
           if (!mounted) return;
           if (ok) {
+            await EditorDraftService.clear(proc.cdProcedimiento, oldAmbiente);
+            if (!mounted) return;
             tab.isDirty = false;
+            tab.currentEditorCode = null;
+            tab.reloadRevision++;
             _doTabAmbienteChanged(tab, newAmbiente);
           } else {
             AppToast.error(procedimientosProvider.error ?? 'Error al guardar');
@@ -1295,11 +1315,18 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
   }
 
   void _doTabAmbienteChanged(AppTab tab, String newAmbiente) {
-    setState(() => tab.ambiente = newAmbiente);
+    final proc = tab.procedimiento;
+    setState(() {
+      tab.ambiente = newAmbiente;
+      if (proc != null) {
+        // Evitar que SessionService persista código del ambiente anterior
+        // bajo el nuevo ambiente mientras se recarga desde el servidor.
+        tab.currentEditorCode = null;
+      }
+    });
     _scheduleSaveSession();
     if (_tabs[_activeTab].tabId != tab.tabId) return;
     procedimientosProvider.setAmbiente(newAmbiente);
-    final proc = tab.procedimiento;
     if (proc != null) {
       // Reload the open procedure from the new environment
       _loadingTabIndex = _tabs.indexOf(tab);
@@ -1356,8 +1383,11 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
 
     final index = _tabs.indexOf(tab);
     if (index == -1) return;
+    await EditorDraftService.clear(proc.cdProcedimiento, tab.ambiente);
+    if (!mounted) return;
     tab.isDirty = false;
     tab.currentEditorCode = null;
+    tab.reloadRevision++;
     _loadingTabIndex = index;
     setState(() => tab.loading = true);
     _syncingActiveTab = true;
@@ -1967,6 +1997,7 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
                         )
                       else if (tab.procedimiento != null)
                         CodeEditorPanel(
+                          reloadRevision: tab.reloadRevision,
                           key: ValueKey('editor_${tab.tabId}'),
                           procedimiento: tab.procedimiento!,
                           ambiente: tab.ambiente,
@@ -3111,6 +3142,13 @@ class _MainScreenState extends State<MainScreen> with WindowListener {
                   },
                 ),
               ),
+            ),
+            _AppBarActionBtn(
+              tooltip: 'Configurar GitHub Copilot Empresarial',
+              icon: Icons.auto_awesome_outlined,
+              fgColor: barFg,
+              fgSoftColor: barFgSoft,
+              onPressed: () => CopilotConfigDialog.show(context),
             ),
             GuidedShowcase(
               showcaseKey: _tourShortcutsKey,

@@ -185,6 +185,11 @@ class _AzureDevOpsAttachmentPreviewDialogState
 
   final TransformationController _transformCtrl = TransformationController();
   late final NativeDiffController _diffController;
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  final FocusNode _dialogFocusNode = FocusNode();
+  final ScrollController _textVerticalScrollCtrl = ScrollController();
+  final ScrollController _textHorizontalScrollCtrl = ScrollController();
 
   bool _loading = true;
   bool _maximized = false;
@@ -193,6 +198,13 @@ class _AzureDevOpsAttachmentPreviewDialogState
   String? _error;
   Uint8List? _bytes;
   String? _decodedText;
+
+  // Estado de búsqueda dentro del texto / diff
+  bool _searchVisible = false;
+  String _searchQuery = '';
+  List<_TextSearchMatch> _textMatches = const <_TextSearchMatch>[];
+  List<_DiffSearchMatch> _diffMatches = const <_DiffSearchMatch>[];
+  int _currentMatchIndex = -1;
 
   // Estado de vista de cambios estilo Git
   late bool _showDiffMode;
@@ -206,6 +218,18 @@ class _AzureDevOpsAttachmentPreviewDialogState
 
   _AttachmentPreviewKind get _kind =>
       _classifyAttachment(widget.displayFileName);
+
+  bool get _isDiffViewActive => widget.hasDiffSupport && _showDiffMode;
+
+  bool get _canSearchCurrentView {
+    if (_isDiffViewActive) return _diffData != null;
+    return (_kind == _AttachmentPreviewKind.text ||
+            _kind == _AttachmentPreviewKind.markdown) &&
+        _decodedText != null;
+  }
+
+  int get _activeMatchCount =>
+      _isDiffViewActive ? _diffMatches.length : _textMatches.length;
 
   @override
   void initState() {
@@ -248,7 +272,213 @@ class _AzureDevOpsAttachmentPreviewDialogState
     _diffController.removeListener(_onDiffControllerChanged);
     _diffController.dispose();
     _transformCtrl.dispose();
+    _searchCtrl.dispose();
+    _searchFocusNode.dispose();
+    _dialogFocusNode.dispose();
+    _textVerticalScrollCtrl.dispose();
+    _textHorizontalScrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _openSearchBar() {
+    if (!_canSearchCurrentView) return;
+    setState(() {
+      _searchVisible = true;
+      if (!_isDiffViewActive &&
+          _kind == _AttachmentPreviewKind.markdown &&
+          _markdownRendered) {
+        _markdownRendered = false;
+      }
+      _recomputeMatches(keepIndex: true);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _searchFocusNode.requestFocus();
+      if (_searchCtrl.text.isNotEmpty) {
+        _searchCtrl.selection = TextSelection(
+          baseOffset: 0,
+          extentOffset: _searchCtrl.text.length,
+        );
+      }
+    });
+  }
+
+  void _closeSearchBar() {
+    if (!_searchVisible) return;
+    setState(() {
+      _searchVisible = false;
+      _searchQuery = '';
+      _searchCtrl.clear();
+      _textMatches = const <_TextSearchMatch>[];
+      _diffMatches = const <_DiffSearchMatch>[];
+      _currentMatchIndex = -1;
+    });
+  }
+
+  void _onSearchChanged(String raw) {
+    final trimmed = raw.trim();
+    setState(() {
+      _searchQuery = trimmed;
+      if (trimmed.isNotEmpty &&
+          !_isDiffViewActive &&
+          _kind == _AttachmentPreviewKind.markdown &&
+          _markdownRendered) {
+        _markdownRendered = false;
+      }
+      _recomputeMatches(keepIndex: false);
+    });
+    if (_activeMatchCount > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToCurrentMatch();
+      });
+    }
+  }
+
+  void _recomputeMatches({required bool keepIndex}) {
+    final query = _searchQuery.toLowerCase();
+    if (query.isEmpty) {
+      _textMatches = const <_TextSearchMatch>[];
+      _diffMatches = const <_DiffSearchMatch>[];
+      _currentMatchIndex = -1;
+      return;
+    }
+
+    if (_isDiffViewActive) {
+      final diff = _diffData;
+      if (diff == null) {
+        _diffMatches = const <_DiffSearchMatch>[];
+        _currentMatchIndex = -1;
+        return;
+      }
+      final results = <_DiffSearchMatch>[];
+      final modLines = diff.modText.split('\n');
+      for (var i = 0; i < modLines.length; i++) {
+        final lowerLine = modLines[i].toLowerCase();
+        var start = 0;
+        while (true) {
+          final idx = lowerLine.indexOf(query, start);
+          if (idx < 0) break;
+          results.add(_DiffSearchMatch(lineNum: i + 1, isModSide: true));
+          start = idx + query.length;
+        }
+      }
+      if (results.isEmpty) {
+        final origLines = diff.origText.split('\n');
+        for (var i = 0; i < origLines.length; i++) {
+          final lowerLine = origLines[i].toLowerCase();
+          var start = 0;
+          while (true) {
+            final idx = lowerLine.indexOf(query, start);
+            if (idx < 0) break;
+            results.add(_DiffSearchMatch(lineNum: i + 1, isModSide: false));
+            start = idx + query.length;
+          }
+        }
+      }
+      _diffMatches = results;
+      _textMatches = const <_TextSearchMatch>[];
+    } else {
+      final text = _decodedText ?? '';
+      final lowerText = text.toLowerCase();
+      final results = <_TextSearchMatch>[];
+      var start = 0;
+      var lineIndex = 0;
+      var lastScanned = 0;
+      while (true) {
+        final idx = lowerText.indexOf(query, start);
+        if (idx < 0) break;
+        for (var i = lastScanned; i < idx; i++) {
+          if (text.codeUnitAt(i) == 10) lineIndex++;
+        }
+        lastScanned = idx;
+        results.add(
+          _TextSearchMatch(
+            start: idx,
+            end: idx + query.length,
+            lineIndex: lineIndex,
+          ),
+        );
+        start = idx + query.length;
+      }
+      _textMatches = results;
+      _diffMatches = const <_DiffSearchMatch>[];
+    }
+
+    final total = _activeMatchCount;
+    if (total == 0) {
+      _currentMatchIndex = -1;
+    } else if (!keepIndex || _currentMatchIndex < 0) {
+      _currentMatchIndex = 0;
+    } else if (_currentMatchIndex >= total) {
+      _currentMatchIndex = total - 1;
+    }
+  }
+
+  void _stepMatch(int delta) {
+    final total = _activeMatchCount;
+    if (total == 0) return;
+    setState(() {
+      if (_currentMatchIndex < 0) {
+        _currentMatchIndex = 0;
+      } else {
+        _currentMatchIndex = (_currentMatchIndex + delta) % total;
+        if (_currentMatchIndex < 0) _currentMatchIndex += total;
+      }
+    });
+    _scrollToCurrentMatch();
+  }
+
+  void _scrollToCurrentMatch() {
+    if (_currentMatchIndex < 0) return;
+    if (_isDiffViewActive) {
+      if (_currentMatchIndex >= _diffMatches.length) return;
+      final m = _diffMatches[_currentMatchIndex];
+      if (m.isModSide) {
+        _diffController.scrollToModLine(m.lineNum);
+      } else {
+        _diffController.scrollToOrigLine(m.lineNum);
+      }
+      return;
+    }
+
+    if (_currentMatchIndex >= _textMatches.length) return;
+    if (!_textVerticalScrollCtrl.hasClients) return;
+    final match = _textMatches[_currentMatchIndex];
+    const lineHeightPx = 12.2 * 1.48;
+    final viewport = _textVerticalScrollCtrl.position.viewportDimension;
+    final target = (match.lineIndex * lineHeightPx - viewport * 0.35).clamp(
+      0.0,
+      _textVerticalScrollCtrl.position.maxScrollExtent,
+    );
+    _textVerticalScrollCtrl.animateTo(
+      target,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOut,
+    );
+  }
+
+  KeyEventResult _handleDialogKeyEvent(FocusNode _, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final isCtrlOrMeta =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+
+    if (isCtrlOrMeta && key == LogicalKeyboardKey.keyF) {
+      if (_canSearchCurrentView) {
+        _openSearchBar();
+        return KeyEventResult.handled;
+      }
+    }
+    if (key == LogicalKeyboardKey.escape && _searchVisible) {
+      _closeSearchBar();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.f3 && _searchVisible) {
+      _stepMatch(HardwareKeyboard.instance.isShiftPressed ? -1 : 1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _onDiffControllerChanged() {
@@ -277,6 +507,9 @@ class _AzureDevOpsAttachmentPreviewDialogState
         _addedLines = added;
         _removedLines = removed;
         _diffLoading = false;
+        if (_searchVisible && _searchQuery.isNotEmpty) {
+          _recomputeMatches(keepIndex: false);
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -425,217 +658,393 @@ class _AzureDevOpsAttachmentPreviewDialogState
     return Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.all(12),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOutCubic,
-        width: width,
-        height: height,
-        decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF1E1E22) : cs.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.65),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.55 : 0.2),
-              blurRadius: 28,
-              offset: const Offset(0, 10),
+      child: FocusScope(
+        autofocus: true,
+        onKeyEvent: _handleDialogKeyEvent,
+        child: Focus(
+          focusNode: _dialogFocusNode,
+          autofocus: true,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            width: width,
+            height: height,
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF1E1E22) : cs.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: cs.outlineVariant.withValues(
+                  alpha: isDark ? 0.45 : 0.65,
+                ),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.55 : 0.2),
+                  blurRadius: 28,
+                  offset: const Offset(0, 10),
+                ),
+              ],
             ),
-          ],
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Cabecera
-            Container(
-              padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-              decoration: BoxDecoration(
-                color: isDark
-                    ? const Color(0xFF26262B)
-                    : const Color(0xFFF6F8FA),
-                border: Border(
-                  bottom: BorderSide(
-                    color: cs.outlineVariant.withValues(
-                      alpha: isDark ? 0.35 : 0.55,
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Cabecera
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF26262B)
+                        : const Color(0xFFF6F8FA),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: cs.outlineVariant.withValues(
+                          alpha: isDark ? 0.35 : 0.55,
+                        ),
+                      ),
                     ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.attachment_rounded,
+                        size: 18,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.displayFileName,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (sizeLabel.isNotEmpty ||
+                                (widget.displaySubtitle?.isNotEmpty == true))
+                              Text(
+                                [
+                                  if (sizeLabel.isNotEmpty) sizeLabel,
+                                  if (widget.displaySubtitle?.isNotEmpty ==
+                                      true)
+                                    widget.displaySubtitle!,
+                                ].join(' · '),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (widget.hasDiffSupport) ...[
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          child: SegmentedButton<bool>(
+                            showSelectedIcon: false,
+                            style: ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              padding: WidgetStateProperty.all(
+                                const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                            ),
+                            segments: [
+                              ButtonSegment(
+                                value: true,
+                                icon: const Icon(
+                                  Icons.difference_outlined,
+                                  size: 14,
+                                ),
+                                label: Text(
+                                  widget.diffLabel != null &&
+                                          widget.diffLabel!.trim().isNotEmpty
+                                      ? 'Cambios (${widget.diffLabel})'
+                                      : 'Cambios',
+                                  style: const TextStyle(fontSize: 11),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const ButtonSegment(
+                                value: false,
+                                icon: Icon(
+                                  Icons.description_outlined,
+                                  size: 14,
+                                ),
+                                label: Text(
+                                  'Archivo',
+                                  style: TextStyle(fontSize: 11),
+                                ),
+                              ),
+                            ],
+                            selected: {_showDiffMode},
+                            onSelectionChanged: (sel) => setState(() {
+                              _showDiffMode = sel.first;
+                              if (_searchVisible) {
+                                if (!_isDiffViewActive &&
+                                    _kind == _AttachmentPreviewKind.markdown &&
+                                    _markdownRendered &&
+                                    _searchQuery.isNotEmpty) {
+                                  _markdownRendered = false;
+                                }
+                                _recomputeMatches(keepIndex: false);
+                              }
+                            }),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      if (!_showDiffMode &&
+                          _kind == _AttachmentPreviewKind.markdown &&
+                          _decodedText != null) ...[
+                        SegmentedButton<bool>(
+                          showSelectedIcon: false,
+                          style: const ButtonStyle(
+                            visualDensity: VisualDensity.compact,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          segments: const [
+                            ButtonSegment(
+                              value: true,
+                              label: Text(
+                                'Vista previa',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                            ),
+                            ButtonSegment(
+                              value: false,
+                              label: Text(
+                                'Código',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                            ),
+                          ],
+                          selected: {_markdownRendered},
+                          onSelectionChanged: (sel) =>
+                              setState(() => _markdownRendered = sel.first),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      if (_canSearchCurrentView)
+                        IconButton(
+                          key: const ValueKey(
+                            'attachment_preview_search_toggle',
+                          ),
+                          tooltip: _searchVisible
+                              ? 'Ocultar búsqueda (Esc)'
+                              : 'Buscar en el texto (Ctrl+F)',
+                          iconSize: 17,
+                          visualDensity: VisualDensity.compact,
+                          color: _searchVisible ? cs.primary : null,
+                          onPressed: () {
+                            if (_searchVisible) {
+                              _closeSearchBar();
+                            } else {
+                              _openSearchBar();
+                            }
+                          },
+                          icon: const Icon(Icons.search_rounded),
+                        ),
+                      if (_decodedText != null)
+                        IconButton(
+                          tooltip: 'Copiar contenido',
+                          iconSize: 17,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () {
+                            Clipboard.setData(
+                              ClipboardData(text: _decodedText!),
+                            );
+                            AppToast.success(
+                              'Contenido copiado al portapapeles.',
+                            );
+                          },
+                          icon: const Icon(Icons.copy_rounded),
+                        ),
+                      if (_kind == _AttachmentPreviewKind.image &&
+                          _bytes != null)
+                        IconButton(
+                          tooltip: 'Restablecer zoom',
+                          iconSize: 17,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () =>
+                              _transformCtrl.value = Matrix4.identity(),
+                          icon: const Icon(Icons.center_focus_strong_outlined),
+                        ),
+                      if (_bytes != null) ...[
+                        IconButton(
+                          tooltip: 'Abrir con aplicación del sistema',
+                          iconSize: 17,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _openingExternal
+                              ? null
+                              : _openWithSystemApp,
+                          icon: const Icon(Icons.open_in_new_rounded),
+                        ),
+                        IconButton(
+                          tooltip: 'Guardar como...',
+                          iconSize: 17,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _saveAs,
+                          icon: const Icon(Icons.download_rounded),
+                        ),
+                      ],
+                      IconButton(
+                        tooltip: _maximized ? 'Restaurar tamaño' : 'Maximizar',
+                        iconSize: 17,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () =>
+                            setState(() => _maximized = !_maximized),
+                        icon: Icon(
+                          _maximized
+                              ? Icons.close_fullscreen_rounded
+                              : Icons.open_in_full_rounded,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Cerrar',
+                        iconSize: 18,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: widget.onClose,
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Barra de búsqueda colapsable (Ctrl+F o botón lupa)
+                if (_searchVisible && _canSearchCurrentView)
+                  _buildSearchBar(cs, isDark),
+
+                // Contenido del visor
+                Expanded(
+                  child: widget.hasDiffSupport && _showDiffMode
+                      ? _buildDiffBody(cs, isDark)
+                      : _buildBody(cs, isDark),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchBar(ColorScheme cs, bool isDark) {
+    final total = _activeMatchCount;
+    final hasQuery = _searchQuery.isNotEmpty;
+    final counterText = !hasQuery
+        ? ''
+        : total == 0
+        ? 'Sin resultados'
+        : '${_currentMatchIndex + 1} / $total';
+
+    return Container(
+      key: const ValueKey('attachment_preview_search_bar'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF202229) : cs.surfaceContainerLow,
+        border: Border(
+          bottom: BorderSide(
+            color: cs.outlineVariant.withValues(alpha: isDark ? 0.4 : 0.6),
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.search_rounded, size: 15, color: cs.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Focus(
+              onKeyEvent: (_, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.enter) {
+                  _stepMatch(HardwareKeyboard.instance.isShiftPressed ? -1 : 1);
+                  return KeyEventResult.handled;
+                }
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape) {
+                  _closeSearchBar();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: TextField(
+                key: const ValueKey('attachment_preview_search_field'),
+                controller: _searchCtrl,
+                focusNode: _searchFocusNode,
+                onChanged: _onSearchChanged,
+                style: TextStyle(fontSize: 12.2, color: cs.onSurface),
+                decoration: InputDecoration(
+                  hintText:
+                      'Buscar en el texto… (Enter: siguiente, Esc: cerrar)',
+                  hintStyle: TextStyle(
+                    fontSize: 11.8,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    borderSide: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    borderSide: BorderSide(color: cs.primary, width: 1.2),
                   ),
                 ),
               ),
-              child: Row(
-                children: [
-                  Icon(Icons.attachment_rounded, size: 18, color: cs.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.displayFileName,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: cs.onSurface,
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        if (sizeLabel.isNotEmpty ||
-                            (widget.displaySubtitle?.isNotEmpty == true))
-                          Text(
-                            [
-                              if (sizeLabel.isNotEmpty) sizeLabel,
-                              if (widget.displaySubtitle?.isNotEmpty == true)
-                                widget.displaySubtitle!,
-                            ].join(' · '),
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: cs.onSurfaceVariant,
-                            ),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                      ],
-                    ),
-                  ),
-                  if (widget.hasDiffSupport) ...[
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      child: SegmentedButton<bool>(
-                        showSelectedIcon: false,
-                        style: ButtonStyle(
-                          visualDensity: VisualDensity.compact,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          padding: WidgetStateProperty.all(
-                            const EdgeInsets.symmetric(horizontal: 8),
-                          ),
-                        ),
-                        segments: [
-                          ButtonSegment(
-                            value: true,
-                            icon: const Icon(
-                              Icons.difference_outlined,
-                              size: 14,
-                            ),
-                            label: Text(
-                              widget.diffLabel != null &&
-                                      widget.diffLabel!.trim().isNotEmpty
-                                  ? 'Cambios (${widget.diffLabel})'
-                                  : 'Cambios',
-                              style: const TextStyle(fontSize: 11),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const ButtonSegment(
-                            value: false,
-                            icon: Icon(Icons.description_outlined, size: 14),
-                            label: Text(
-                              'Archivo',
-                              style: TextStyle(fontSize: 11),
-                            ),
-                          ),
-                        ],
-                        selected: {_showDiffMode},
-                        onSelectionChanged: (sel) =>
-                            setState(() => _showDiffMode = sel.first),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  if (!_showDiffMode &&
-                      _kind == _AttachmentPreviewKind.markdown &&
-                      _decodedText != null) ...[
-                    SegmentedButton<bool>(
-                      showSelectedIcon: false,
-                      style: const ButtonStyle(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      segments: const [
-                        ButtonSegment(
-                          value: true,
-                          label: Text(
-                            'Vista previa',
-                            style: TextStyle(fontSize: 11),
-                          ),
-                        ),
-                        ButtonSegment(
-                          value: false,
-                          label: Text('Código', style: TextStyle(fontSize: 11)),
-                        ),
-                      ],
-                      selected: {_markdownRendered},
-                      onSelectionChanged: (sel) =>
-                          setState(() => _markdownRendered = sel.first),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (_decodedText != null)
-                    IconButton(
-                      tooltip: 'Copiar contenido',
-                      iconSize: 17,
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: _decodedText!));
-                        AppToast.success('Contenido copiado al portapapeles.');
-                      },
-                      icon: const Icon(Icons.copy_rounded),
-                    ),
-                  if (_kind == _AttachmentPreviewKind.image && _bytes != null)
-                    IconButton(
-                      tooltip: 'Restablecer zoom',
-                      iconSize: 17,
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () =>
-                          _transformCtrl.value = Matrix4.identity(),
-                      icon: const Icon(Icons.center_focus_strong_outlined),
-                    ),
-                  if (_bytes != null) ...[
-                    IconButton(
-                      tooltip: 'Abrir con aplicación del sistema',
-                      iconSize: 17,
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _openingExternal ? null : _openWithSystemApp,
-                      icon: const Icon(Icons.open_in_new_rounded),
-                    ),
-                    IconButton(
-                      tooltip: 'Guardar como...',
-                      iconSize: 17,
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _saveAs,
-                      icon: const Icon(Icons.download_rounded),
-                    ),
-                  ],
-                  IconButton(
-                    tooltip: _maximized ? 'Restaurar tamaño' : 'Maximizar',
-                    iconSize: 17,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => setState(() => _maximized = !_maximized),
-                    icon: Icon(
-                      _maximized
-                          ? Icons.close_fullscreen_rounded
-                          : Icons.open_in_full_rounded,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Cerrar',
-                    iconSize: 18,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: widget.onClose,
-                    icon: const Icon(Icons.close_rounded),
-                  ),
-                ],
+            ),
+          ),
+          if (hasQuery) ...[
+            const SizedBox(width: 8),
+            Text(
+              counterText,
+              key: const ValueKey('attachment_preview_search_counter'),
+              style: TextStyle(
+                fontSize: 11.2,
+                fontWeight: FontWeight.w600,
+                color: total == 0 ? cs.error : cs.onSurfaceVariant,
               ),
             ),
-
-            // Contenido del visor
-            Expanded(
-              child: widget.hasDiffSupport && _showDiffMode
-                  ? _buildDiffBody(cs, isDark)
-                  : _buildBody(cs, isDark),
-            ),
           ],
-        ),
+          const SizedBox(width: 4),
+          IconButton(
+            key: const ValueKey('attachment_preview_search_prev'),
+            tooltip: 'Coincidencia anterior (Shift+Enter)',
+            iconSize: 17,
+            visualDensity: VisualDensity.compact,
+            onPressed: total > 0 ? () => _stepMatch(-1) : null,
+            icon: const Icon(Icons.keyboard_arrow_up_rounded),
+          ),
+          IconButton(
+            key: const ValueKey('attachment_preview_search_next'),
+            tooltip: 'Siguiente coincidencia (Enter)',
+            iconSize: 17,
+            visualDensity: VisualDensity.compact,
+            onPressed: total > 0 ? () => _stepMatch(1) : null,
+            icon: const Icon(Icons.keyboard_arrow_down_rounded),
+          ),
+          IconButton(
+            key: const ValueKey('attachment_preview_search_close'),
+            tooltip: 'Cerrar búsqueda (Esc)',
+            iconSize: 16,
+            visualDensity: VisualDensity.compact,
+            onPressed: _closeSearchBar,
+            icon: const Icon(Icons.close_rounded),
+          ),
+        ],
       ),
     );
   }
@@ -1030,6 +1439,7 @@ class _AzureDevOpsAttachmentPreviewDialogState
             sideBySide: _diffSideBySide,
             showAllLines:
                 _diffShowAllLines || diff.isNewInTarget || !hasChanges,
+            searchQuery: _searchVisible ? _searchQuery : '',
             controller: _diffController,
           ),
         ),
@@ -1120,21 +1530,64 @@ class _AzureDevOpsAttachmentPreviewDialogState
   }
 
   Widget _buildMonospaceText(String text, ColorScheme cs, bool isDark) {
+    final baseStyle = TextStyle(
+      fontFamily: 'Consolas',
+      fontSize: 12.2,
+      height: 1.48,
+      color: cs.onSurface,
+    );
+
+    Widget textWidget;
+    if (text.isEmpty) {
+      textWidget = SelectableText('(Archivo vacío)', style: baseStyle);
+    } else if (_searchVisible &&
+        _searchQuery.isNotEmpty &&
+        _textMatches.isNotEmpty) {
+      final spans = <TextSpan>[];
+      var cursor = 0;
+      for (var i = 0; i < _textMatches.length; i++) {
+        final m = _textMatches[i];
+        if (m.start > cursor) {
+          spans.add(TextSpan(text: text.substring(cursor, m.start)));
+        }
+        final isActive = i == _currentMatchIndex;
+        spans.add(
+          TextSpan(
+            text: text.substring(m.start, m.end),
+            style: TextStyle(
+              backgroundColor: isActive
+                  ? const Color(0xFFFFB74D)
+                  : (isDark
+                        ? const Color(0xFF854D0E)
+                        : const Color(0xFFFFF3B0)),
+              color: isActive
+                  ? const Color(0xFF1A1A1A)
+                  : (isDark ? Colors.white : const Color(0xFF1A1A1A)),
+              fontWeight: isActive ? FontWeight.w700 : null,
+            ),
+          ),
+        );
+        cursor = m.end;
+      }
+      if (cursor < text.length) {
+        spans.add(TextSpan(text: text.substring(cursor)));
+      }
+      textWidget = SelectableText.rich(
+        TextSpan(style: baseStyle, children: spans),
+      );
+    } else {
+      textWidget = SelectableText(text, style: baseStyle);
+    }
+
     return Container(
       color: isDark ? const Color(0xFF14161B) : cs.surfaceContainerLowest,
       child: SingleChildScrollView(
+        controller: _textVerticalScrollCtrl,
         padding: const EdgeInsets.all(14),
         child: SingleChildScrollView(
+          controller: _textHorizontalScrollCtrl,
           scrollDirection: Axis.horizontal,
-          child: SelectableText(
-            text.isEmpty ? '(Archivo vacío)' : text,
-            style: TextStyle(
-              fontFamily: 'Consolas',
-              fontSize: 12.2,
-              height: 1.48,
-              color: cs.onSurface,
-            ),
-          ),
+          child: textWidget,
         ),
       ),
     );
@@ -1208,4 +1661,23 @@ class _AzureDevOpsAttachmentPreviewDialogState
       ),
     );
   }
+}
+
+class _TextSearchMatch {
+  final int start;
+  final int end;
+  final int lineIndex;
+
+  const _TextSearchMatch({
+    required this.start,
+    required this.end,
+    required this.lineIndex,
+  });
+}
+
+class _DiffSearchMatch {
+  final int lineNum;
+  final bool isModSide;
+
+  const _DiffSearchMatch({required this.lineNum, required this.isModSide});
 }

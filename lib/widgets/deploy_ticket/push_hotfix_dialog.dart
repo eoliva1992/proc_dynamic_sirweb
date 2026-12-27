@@ -19,6 +19,7 @@ import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart' show showFloatingDialog;
 import '../git_repository_config_dialog.dart';
+import 'create_hotfix_branch_dialog.dart';
 import 'git_auth_recovery_dialog.dart';
 import 'git_terminal_console.dart';
 import 'script_code_editor_dialog.dart';
@@ -42,6 +43,14 @@ class PushHotfixDialog extends StatefulWidget {
   final Future<GitCommandResult> Function(String localPath, String branchName)?
   branchPuller;
 
+  /// Callback opcional para abrir el flujo de creación de nueva rama hotfix
+  /// (inyectable en pruebas; por defecto abre `CreateHotfixBranchDialog`).
+  final Future<DeployTicket?> Function(
+    BuildContext context,
+    DeployTicket ticket,
+  )?
+  onCreateHotfixBranch;
+
   /// Permite iniciar el diálogo en estado completado (útil para pruebas de UI).
   final bool initiallyCompleted;
 
@@ -51,6 +60,7 @@ class PushHotfixDialog extends StatefulWidget {
     this.onClose,
     this.branchesLoader,
     this.branchPuller,
+    this.onCreateHotfixBranch,
     this.initiallyCompleted = false,
   });
 
@@ -149,6 +159,12 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     final branch = _currentBranch.trim();
     return branch.isNotEmpty && !GitService.isProtectedBranch(branch);
   }
+
+  HotfixBranchTicketCheck get _branchTicketCheck =>
+      GitService.evaluateHotfixBranchForTicket(
+        branchName: _currentBranch,
+        numeroSolicitud: widget.ticket.numeroSolicitud,
+      );
 
   final List<GitCommandLog> _commandLogs = [];
   List<ExportedDeployFile> _exportedFiles = [];
@@ -479,6 +495,94 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         setState(() => _loadingBranches = false);
       }
     }
+  }
+
+  Future<void> _openCreateHotfixBranchFlow() async {
+    if (_isBusy || _loadingBranches) return;
+
+    final updatedTicket = widget.onCreateHotfixBranch != null
+        ? await widget.onCreateHotfixBranch!(context, widget.ticket)
+        : await CreateHotfixBranchDialog.show(
+            context,
+            ticket: widget.ticket,
+            allowPushStep: false,
+          );
+
+    if (!mounted || updatedTicket == null) return;
+
+    setState(() {
+      _loadingBranches = true;
+      _branchesError = null;
+    });
+
+    try {
+      final configService = GitRepositoryConfigService();
+      final config = await configService.getConfig();
+      final resolved = await configService.resolveEffectiveLocalRepo(
+        updatedTicket,
+      );
+
+      final nextRemote =
+          updatedTicket.rutaRepositorio?.trim().isNotEmpty == true
+          ? updatedTicket.rutaRepositorio!.trim()
+          : config.rutaRepositorio;
+      final nextLocal = resolved.path.isNotEmpty ? resolved.path : _localPath;
+
+      final catalog = await _fetchBranchCatalog(
+        localPath: nextLocal,
+        remoteUrl: nextRemote,
+        authType: config.authType,
+        username: config.gitUsername,
+        token: config.personalAccessToken,
+        fetchRemote: false,
+      );
+
+      if (!mounted || _cancelRequested) return;
+      final nextBranch = _pickDefaultBranch(
+        branches: catalog.branches,
+        checkedOutBranch: catalog.checkedOutBranch,
+      );
+
+      setState(() {
+        _remoteUrl = nextRemote;
+        _localPath = nextLocal;
+        _isTicketOverride = resolved.isTicketOverride;
+        _authType = config.authType;
+        _username = config.gitUsername;
+        _token = config.personalAccessToken;
+        _checkedOutBranch = catalog.checkedOutBranch;
+        _availableBranches = catalog.branches;
+        _branchesError = catalog.error;
+        if (nextBranch.isNotEmpty) {
+          _currentBranch = nextBranch;
+        }
+        _errorMessage = null;
+      });
+    } catch (e) {
+      if (mounted && !_cancelRequested) {
+        setState(() {
+          _branchesError = e.toString().replaceFirst('Exception: ', '');
+        });
+      }
+    } finally {
+      if (mounted && _loadingBranches) {
+        setState(() => _loadingBranches = false);
+      }
+    }
+  }
+
+  Future<_WrongBranchAction?> _confirmPushOnOtherTicketBranch(
+    HotfixBranchTicketCheck check,
+  ) {
+    return showFloatingDialog<_WrongBranchAction>(
+      context,
+      (ctx, close) => _WrongHotfixBranchDialog(
+        check: check,
+        ticketNumeroSolicitud: widget.ticket.numeroSolicitud,
+        onClose: close,
+      ),
+      barrierDismissible: false,
+    );
   }
 
   Future<void> _pullSelectedBranch() async {
@@ -861,6 +965,19 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
         'No se permite hacer push directo a la rama protegida "$targetBranch". Selecciona otra rama.',
       );
       return;
+    }
+
+    final branchCheck = _branchTicketCheck;
+    if (branchCheck.belongsToOtherTicket) {
+      final action = await _confirmPushOnOtherTicketBranch(branchCheck);
+      if (!mounted) return;
+      if (action == _WrongBranchAction.createNewBranch) {
+        await _openCreateHotfixBranchFlow();
+        return;
+      }
+      if (action != _WrongBranchAction.pushSelected) {
+        return;
+      }
     }
 
     final commitMsg = _commitMsgCtrl.text.trim();
@@ -2711,6 +2828,9 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
     final checkedOutIsProtected =
         _checkedOutBranch != null &&
         GitService.isProtectedBranch(_checkedOutBranch!);
+    final branchCheck = _branchTicketCheck;
+    final isOtherTicketBranch =
+        _hasValidTargetBranch && branchCheck.belongsToOtherTicket;
     final canSelectBranch =
         !_isBusy && !_loadingBranches && _availableBranches.isNotEmpty;
     final canPull =
@@ -2778,9 +2898,12 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
                     color: isDark ? const Color(0xFF101318) : Colors.white,
                     borderRadius: BorderRadius.circular(7),
                     border: Border.all(
-                      color: selectedOption == null && checkedOutIsProtected
-                          ? Colors.amber.withValues(alpha: 0.65)
+                      color:
+                          isOtherTicketBranch ||
+                              (selectedOption == null && checkedOutIsProtected)
+                          ? Colors.amber.withValues(alpha: 0.75)
                           : borderColor,
+                      width: isOtherTicketBranch ? 1.2 : 1.0,
                     ),
                   ),
                   child: Row(
@@ -2897,6 +3020,82 @@ class _PushHotfixDialogState extends State<PushHotfixDialog> {
             ),
           ],
         ),
+        if (isOtherTicketBranch) ...[
+          const SizedBox(height: 8),
+          Container(
+            key: const ValueKey('push_wrong_ticket_branch_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.amber.shade900.withValues(alpha: 0.30)
+                  : Colors.amber.shade50.withValues(alpha: 0.9),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: isDark
+                    ? Colors.amber.shade700.withValues(alpha: 0.65)
+                    : Colors.amber.shade300.withValues(alpha: 0.8),
+                width: 0.9,
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 16,
+                  color: isDark ? Colors.amber.shade200 : Colors.amber.shade900,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'La rama "$_currentBranch" pertenece a otro ticket '
+                    '(${branchCheck.detectedBranchTicketToken ?? 'otro'}). '
+                    'El ticket actual es #${widget.ticket.numeroSolicitud} '
+                    '(sugerida: ${branchCheck.suggestedBranchName}).',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: isDark
+                          ? Colors.amber.shade100
+                          : Colors.amber.shade900,
+                      height: 1.25,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  key: const ValueKey('push_banner_create_branch_btn'),
+                  onPressed: (_isBusy || _loadingBranches)
+                      ? null
+                      : _openCreateHotfixBranchFlow,
+                  icon: const Icon(Icons.add_rounded, size: 14),
+                  label: const Text(
+                    'Crear nueva rama',
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: isDark
+                        ? Colors.amber.shade100
+                        : Colors.amber.shade900,
+                    side: BorderSide(
+                      color: isDark
+                          ? Colors.amber.shade600.withValues(alpha: 0.8)
+                          : Colors.amber.shade700.withValues(alpha: 0.7),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (checkedOutIsProtected) ...[
           const SizedBox(height: 6),
           Row(
@@ -3708,6 +3907,339 @@ class _BranchPickerDialogState extends State<_BranchPickerDialog> {
           ],
         ),
       ),
+    );
+  }
+}
+
+enum _WrongBranchAction { cancel, createNewBranch, pushSelected }
+
+class _WrongHotfixBranchDialog extends StatelessWidget {
+  final HotfixBranchTicketCheck check;
+  final String ticketNumeroSolicitud;
+  final void Function([_WrongBranchAction? result]) onClose;
+
+  const _WrongHotfixBranchDialog({
+    required this.check,
+    required this.ticketNumeroSolicitud,
+    required this.onClose,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final bg = isDark ? cs.surfaceContainerHigh : cs.surface;
+    final borderColor = cs.outlineVariant.withValues(
+      alpha: isDark ? 0.35 : 0.6,
+    );
+
+    return Center(
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
+          key: const ValueKey('push_wrong_ticket_branch_dialog'),
+          width: 510,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: borderColor, width: 1.0),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
+                blurRadius: 28,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ConstellationHeader(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(16, 12, 10, 14),
+                onDark: true,
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(16),
+                  topRight: Radius.circular(16),
+                ),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      const Color(0xFFD97706),
+                      Color.lerp(
+                            const Color(0xFFD97706),
+                            isDark ? Colors.black : const Color(0xFF78350F),
+                            0.38,
+                          ) ??
+                          const Color(0xFF92400E),
+                    ],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.18),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.35),
+                          width: 1.6,
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.warning_amber_rounded,
+                        size: 24,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Rama Hotfix de Otro Ticket',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.25,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'La rama seleccionada no corresponde a este ticket',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.88),
+                              fontSize: 12,
+                              height: 1.25,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      color: Colors.white70,
+                      tooltip: 'Cancelar',
+                      splashRadius: 18,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onPressed: () => onClose(_WrongBranchAction.cancel),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? Colors.amber.shade900.withValues(alpha: 0.28)
+                            : Colors.amber.shade50.withValues(alpha: 0.85),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isDark
+                              ? Colors.amber.shade700.withValues(alpha: 0.6)
+                              : Colors.amber.shade300.withValues(alpha: 0.75),
+                          width: 0.9,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _infoRow(
+                            label: 'Rama seleccionada:',
+                            value: check.branchName,
+                            isDark: isDark,
+                            monospace: true,
+                          ),
+                          const SizedBox(height: 6),
+                          _infoRow(
+                            label: 'Pertenece al ticket:',
+                            value:
+                                '#${check.detectedBranchTicketToken ?? 'desconocido'}',
+                            isDark: isDark,
+                            highlightColor: isDark
+                                ? Colors.amber.shade200
+                                : Colors.amber.shade900,
+                          ),
+                          const SizedBox(height: 6),
+                          _infoRow(
+                            label: 'Ticket actual:',
+                            value: '#$ticketNumeroSolicitud',
+                            isDark: isDark,
+                          ),
+                          const SizedBox(height: 6),
+                          _infoRow(
+                            label: 'Rama sugerida:',
+                            value: check.suggestedBranchName,
+                            isDark: isDark,
+                            monospace: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '¿Deseas crear una nueva rama hotfix para el ticket #$ticketNumeroSolicitud '
+                      'o continuar haciendo push en la rama seleccionada?',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton(
+                      key: const ValueKey('push_wrong_branch_cancel_btn'),
+                      onPressed: () => onClose(_WrongBranchAction.cancel),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        foregroundColor: cs.onSurfaceVariant,
+                        side: BorderSide(
+                          color: cs.outlineVariant.withValues(
+                            alpha: isDark ? 0.5 : 0.8,
+                          ),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      child: const Text(
+                        'Cancelar',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('push_wrong_branch_continue_btn'),
+                      onPressed: () => onClose(_WrongBranchAction.pushSelected),
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 15),
+                      label: const Text(
+                        'Hacer push en esta rama',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        foregroundColor: isDark
+                            ? Colors.amber.shade200
+                            : Colors.amber.shade900,
+                        side: BorderSide(
+                          color: isDark
+                              ? Colors.amber.shade600.withValues(alpha: 0.75)
+                              : Colors.amber.shade700.withValues(alpha: 0.75),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                    ),
+                    FilledButton.icon(
+                      key: const ValueKey('push_wrong_branch_create_btn'),
+                      onPressed: () =>
+                          onClose(_WrongBranchAction.createNewBranch),
+                      icon: const Icon(Icons.add_rounded, size: 16),
+                      label: const Text(
+                        'Crear nueva rama',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.amber.shade800,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _infoRow({
+    required String label,
+    required String value,
+    required bool isDark,
+    bool monospace = false,
+    Color? highlightColor,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 132,
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: isDark ? Colors.white70 : Colors.black54,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontFamily: monospace ? 'Consolas, monospace' : null,
+              fontWeight: FontWeight.w700,
+              color: highlightColor ?? (isDark ? Colors.white : Colors.black87),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

@@ -18,6 +18,11 @@ class AppTab {
   bool isDirty = false;
   String? currentEditorCode;
 
+  /// Se incrementa cuando el usuario descarta cambios (cambio de ambiente o
+  /// refresco forzado) para que `CodeEditorPanel` limpie su estado local y
+  /// recargue el código del servidor aunque coincida con el texto previo.
+  int reloadRevision = 0;
+
   /// Snippet interactivo a insertar en Monaco cuando se abre una plantilla interactiva.
   String? initialSnippet;
 

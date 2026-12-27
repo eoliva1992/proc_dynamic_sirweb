@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Persists per-procedure draft code keyed by procId+ambiente.
@@ -8,6 +9,12 @@ abstract final class EditorDraftService {
   static SharedPreferences? _prefs;
   static Future<SharedPreferences> _getInstance() async =>
       _prefs ??= await SharedPreferences.getInstance();
+
+  /// Visible for testing.
+  @visibleForTesting
+  static void setMockPrefs(SharedPreferences prefs) {
+    _prefs = prefs;
+  }
 
   static Future<void> save(String procId, String ambiente, String code) async {
     final prefs = await _getInstance();

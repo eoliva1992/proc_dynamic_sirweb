@@ -122,6 +122,10 @@ class NativeDiffController extends ChangeNotifier {
   int? _lineScrollRequest;
   int? get lineScrollRequest => _lineScrollRequest;
 
+  /// Línea de mod/destino (1-based) a la que scrollear. null = sin solicitud pendiente.
+  int? _modLineScrollRequest;
+  int? get modLineScrollRequest => _modLineScrollRequest;
+
   void _init(int total) {
     _tot = total;
     _cur = total > 0 ? 0 : -1;
@@ -146,6 +150,15 @@ class NativeDiffController extends ChangeNotifier {
   /// Solicita al viewer que scrollee hasta la línea [lineNum] (1-based, lado ORIGEN).
   void scrollToOrigLine(int lineNum) {
     _lineScrollRequest = lineNum;
+    _modLineScrollRequest = null;
+    _scrollOnNotify = false;
+    notifyListeners();
+  }
+
+  /// Solicita al viewer que scrollee hasta la línea [lineNum] (1-based, lado DESTINO).
+  void scrollToModLine(int lineNum) {
+    _modLineScrollRequest = lineNum;
+    _lineScrollRequest = null;
     _scrollOnNotify = false;
     notifyListeners();
   }
@@ -547,6 +560,11 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
       widget.controller!._lineScrollRequest = null;
       _scrollToOrigLineInView(lineReq);
     }
+    final modLineReq = widget.controller?.modLineScrollRequest;
+    if (modLineReq != null) {
+      widget.controller!._modLineScrollRequest = null;
+      _scrollToModLineInView(modLineReq);
+    }
     setState(() {});
     // Scroll a hunk solo en navegación explícita (next/previous).
     if (widget.controller?._scrollOnNotify == true) {
@@ -570,6 +588,28 @@ class _NativeDiffViewerState extends State<NativeDiffViewer> {
     } else {
       for (var i = 0; i < _unified.length; i++) {
         if (_unified[i].origNum == origLineNum) {
+          _goto(_uCtrl, i * _kLineH);
+          return;
+        }
+      }
+    }
+  }
+
+  /// Scrollea al primer row que tiene [modLineNum] en el lado derecho (SBS)
+  /// o como número de línea mod (unified).
+  void _scrollToModLineInView(int modLineNum) {
+    if (widget.sideBySide) {
+      for (var i = 0; i < _sbs.length; i++) {
+        if (_sbs[i].rightNum == modLineNum || _sbs[i].leftNum == modLineNum) {
+          final off = i * _kLineH;
+          _goto(_lCtrl, off);
+          _goto(_rCtrl, off);
+          return;
+        }
+      }
+    } else {
+      for (var i = 0; i < _unified.length; i++) {
+        if (_unified[i].modNum == modLineNum) {
           _goto(_uCtrl, i * _kLineH);
           return;
         }

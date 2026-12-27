@@ -11,7 +11,9 @@ import '../../models/deploy_ticket.dart';
 import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
 import '../../services/notification_service.dart';
+import '../../services/pinned_items_service.dart';
 import '../app_toast.dart';
+import '../copilot/work_item_copilot_dialog.dart';
 import '../guided_tour/tour_catalog.dart';
 import '../guided_tour/tour_tooltip_card.dart';
 import 'azure_devops_auth_dialog.dart';
@@ -19,6 +21,7 @@ import 'azure_devops_create_work_item_dialog.dart';
 import 'azure_devops_quick_action_dialogs.dart';
 import 'azure_devops_work_item_panel.dart';
 import 'deploy_ticket_editor_dialog.dart';
+import 'deploy_ticket_group_header.dart';
 import 'devops_project_selector.dart';
 import 'devops_state_multi_selector.dart';
 import 'devops_work_item_type_multi_selector.dart';
@@ -88,6 +91,9 @@ class _DevOpsPanelResizeHandleState extends State<DevOpsPanelResizeHandle> {
   }
 }
 
+/// Criterio de agrupación para la lista de Work Items candidatos.
+enum AzureDevOpsCandidatesGroupBy { none, project, state }
+
 /// Vista de **Work Items Candidatos a Pase (WIQL)**
 /// (`GET /tools/azure-devops/workitems-pase`).
 class AzureDevOpsCandidatesView extends StatefulWidget {
@@ -116,6 +122,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   static const String _prefKeyFilters = 'azure_devops_candidates_filters_v1';
   static const String _prefKeyCompactMode =
       'azure_devops_candidates_compact_mode_v1';
+  static const String _prefKeyGroupBy = 'azure_devops_candidates_group_by_v1';
   static const double _minInspectorWidth = 320.0;
   static const double _defaultInspectorWidth = 470.0;
   static const double _maxInspectorWidth = 780.0;
@@ -126,6 +133,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   bool _inspectorOpen = false;
   int _inspectorRefreshTick = 0;
   bool _compactMode = false;
+  AzureDevOpsCandidatesGroupBy _groupBy = AzureDevOpsCandidatesGroupBy.none;
+  final Set<String> _collapsedGroups = <String>{};
   Timer? _searchDebounce;
   final FocusNode _listFocusNode = FocusNode(
     debugLabel: 'candidates_list_focus',
@@ -155,6 +164,10 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   StreamSubscription? _eventsSub;
 
   List<AzureDevOpsWorkItemSummary> _items = const [];
+  List<AzureDevOpsWorkItemSummary> _pinnedItems = const [];
+  Set<int> _filteredWorkItemIds = const {};
+  bool _pinnedSectionCollapsed = false;
+  int _pinnedResolveEpoch = 0;
   List<AzureDevOpsProjectOption> _availableProjects = const [];
   List<AzureDevOpsWorkItemStateOption> _availableStates = const [];
   List<AzureDevOpsWorkItemTypeOption> _availableTypes = const [];
@@ -262,6 +275,9 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
             reverseCurve: Curves.easeInCubic,
           ),
         );
+    PinnedItemsService.workItemIdsListenable.addListener(
+      _onPinnedWorkItemsChanged,
+    );
     unawaited(_initAsync());
     _eventsSub = NotificationService.instance.azureDevOpsEventsController.stream
         .listen((notif) {
@@ -291,6 +307,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   }
 
   Future<void> _initAsync() async {
+    await PinnedItemsService.load();
+    if (!mounted) return;
     if (AzureDevOpsAuthService.instance.authContext.value == null) {
       final creds = await AzureDevOpsAuthService.instance.loadCredentials();
       if (creds != null && creds.isConfigured) {
@@ -589,6 +607,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       final saved = prefs.getDouble(_prefKeyInspectorWidth);
       final savedFiltersRaw = prefs.getString(_prefKeyFilters);
       final savedCompact = prefs.getBool(_prefKeyCompactMode);
+      final savedGroupBy = prefs.getString(_prefKeyGroupBy);
       if (!mounted) return false;
       var hasSavedAssignedTo = false;
       setState(() {
@@ -597,6 +616,14 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         }
         if (savedCompact != null) {
           _compactMode = savedCompact;
+        }
+        if (savedGroupBy != null) {
+          for (final v in AzureDevOpsCandidatesGroupBy.values) {
+            if (v.name == savedGroupBy) {
+              _groupBy = v;
+              break;
+            }
+          }
         }
         if (savedFiltersRaw != null && savedFiltersRaw.trim().isNotEmpty) {
           try {
@@ -695,6 +722,73 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     } catch (_) {}
   }
 
+  Future<void> _setGroupBy(AzureDevOpsCandidatesGroupBy next) async {
+    if (_groupBy == next) return;
+    setState(() => _groupBy = next);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefKeyGroupBy, next.name);
+    } catch (_) {}
+  }
+
+  String _groupLabelForWorkItem(AzureDevOpsWorkItemSummary wi) {
+    switch (_groupBy) {
+      case AzureDevOpsCandidatesGroupBy.none:
+        return '';
+      case AzureDevOpsCandidatesGroupBy.project:
+        return resolveAzureDevOpsProjectName(
+              project: wi.project,
+              areaPath: wi.areaPath,
+              url: wi.webUrl,
+            ) ??
+            'Sin proyecto';
+      case AzureDevOpsCandidatesGroupBy.state:
+        final st = wi.state.trim();
+        return st.isNotEmpty ? st : 'Sin estado DevOps';
+    }
+  }
+
+  Color _accentColorForGroup(String label, ColorScheme cs, bool isDark) {
+    if (_groupBy == AzureDevOpsCandidatesGroupBy.project) {
+      return projectGroupAccentColor(label, isDark: isDark);
+    }
+    if (_groupBy == AzureDevOpsCandidatesGroupBy.state) {
+      final lower = label.trim().toLowerCase();
+      for (final st in _availableStates) {
+        if (st.name.trim().toLowerCase() == lower) {
+          final hex = st.color?.replaceAll('#', '').trim() ?? '';
+          if (hex.length == 6) {
+            final parsed = int.tryParse('FF$hex', radix: 16);
+            if (parsed != null) return Color(parsed);
+          }
+          break;
+        }
+      }
+      if (lower.contains('hecho') ||
+          lower.contains('cerrad') ||
+          lower.contains('complet') ||
+          lower.contains('done') ||
+          lower.contains('closed')) {
+        return Colors.green;
+      }
+      if (lower.contains('curso') ||
+          lower.contains('progreso') ||
+          lower.contains('desarrollo') ||
+          lower.contains('activo') ||
+          lower.contains('active') ||
+          lower.contains('doing')) {
+        return const Color(0xFF0078D4);
+      }
+      if (lower.contains('bloque') ||
+          lower.contains('rechaz') ||
+          lower.contains('removed')) {
+        return Colors.redAccent;
+      }
+      return Colors.amber.shade700;
+    }
+    return cs.primary;
+  }
+
   void _scheduleDebouncedFetch() {
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 350), () {
@@ -711,24 +805,163 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         ctx.findAncestorWidgetOfExactType<EditableText>() != null;
   }
 
+  void _onPinnedWorkItemsChanged() {
+    if (!mounted) return;
+    unawaited(_resolvePinnedWorkItems());
+  }
+
+  List<AzureDevOpsWorkItemSummary> get _unpinnedItems {
+    if (_pinnedItems.isEmpty) return _items;
+    final pinnedIds = _pinnedItems.map((e) => e.id).toSet();
+    return _items.where((e) => !pinnedIds.contains(e.id)).toList();
+  }
+
+  List<AzureDevOpsWorkItemSummary> get _visibleItemsOrder {
+    final pinnedVisible = _pinnedSectionCollapsed
+        ? const <AzureDevOpsWorkItemSummary>[]
+        : _pinnedItems;
+    return [...pinnedVisible, ..._unpinnedItems];
+  }
+
+  List<AzureDevOpsWorkItemSummary> get _allKnownItems => [
+    ..._pinnedItems,
+    ..._unpinnedItems,
+  ];
+
+  bool _isPinnedOutOfFilter(AzureDevOpsWorkItemSummary wi) {
+    if (_loading && _items.isEmpty) return false;
+    return !_filteredWorkItemIds.contains(wi.id);
+  }
+
+  Future<void> _togglePinWorkItem(AzureDevOpsWorkItemSummary wi) async {
+    if (wi.id <= 0) return;
+    final nowPinned = await PinnedItemsService.toggleWorkItemPin(wi);
+    if (!mounted) return;
+    AppToast.info(
+      nowPinned
+          ? 'Work Item #${wi.id} anclado'
+          : 'Work Item #${wi.id} desanclado',
+    );
+  }
+
+  Future<void> _resolvePinnedWorkItems() async {
+    final epoch = ++_pinnedResolveEpoch;
+    final pinnedIds = PinnedItemsService.pinnedWorkItemIds;
+    if (pinnedIds.isEmpty) {
+      if (mounted && _pinnedItems.isNotEmpty) {
+        setState(() {
+          _pinnedItems = const [];
+          _syncSelectedAfterListChange();
+        });
+      }
+      return;
+    }
+
+    final currentById = <int, AzureDevOpsWorkItemSummary>{
+      for (final wi in _items) wi.id: wi,
+    };
+    final prevPinnedById = <int, AzureDevOpsWorkItemSummary>{
+      for (final wi in _pinnedItems) wi.id: wi,
+    };
+
+    // 1) Mostrar inmediatamente desde _items, estado previo o snapshot en caché.
+    final immediate = <AzureDevOpsWorkItemSummary>[];
+    final missingIds = <int>[];
+    for (final id in pinnedIds) {
+      final fromFiltered = currentById[id];
+      if (fromFiltered != null) {
+        immediate.add(fromFiltered);
+        unawaited(PinnedItemsService.updateWorkItemSnapshot(fromFiltered));
+      } else {
+        missingIds.add(id);
+        final fallback =
+            prevPinnedById[id] ?? PinnedItemsService.getWorkItemSnapshot(id);
+        if (fallback != null) {
+          immediate.add(fallback);
+        }
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _pinnedItems = immediate;
+        _syncSelectedAfterListChange();
+      });
+    }
+
+    if (missingIds.isEmpty) return;
+
+    // 2) Hidratar en paralelo por ID los Work Items anclados fuera de filtro.
+    final fetchedById = <int, AzureDevOpsWorkItemSummary>{};
+    await Future.wait(
+      missingIds.map((id) async {
+        try {
+          final detail = await AzureDevOpsService.instance.getWorkItemDetail(
+            id,
+            incluirComentarios: false,
+          );
+          fetchedById[id] = detail.summary;
+          unawaited(PinnedItemsService.updateWorkItemSnapshot(detail.summary));
+        } catch (_) {
+          // Conservar snapshot local si la consulta individual falla.
+        }
+      }),
+    );
+
+    if (!mounted || epoch != _pinnedResolveEpoch) return;
+
+    final refreshedIds = PinnedItemsService.pinnedWorkItemIds;
+    final resolved = <AzureDevOpsWorkItemSummary>[];
+    for (final id in refreshedIds) {
+      final wi =
+          currentById[id] ??
+          fetchedById[id] ??
+          prevPinnedById[id] ??
+          PinnedItemsService.getWorkItemSnapshot(id);
+      if (wi != null) {
+        resolved.add(wi);
+      }
+    }
+
+    setState(() {
+      _pinnedItems = resolved;
+      _syncSelectedAfterListChange();
+    });
+    if (fetchedById.isNotEmpty) {
+      unawaited(_prefetchWorkItemTypeMetadata(fetchedById.values.toList()));
+    }
+  }
+
+  void _syncSelectedAfterListChange() {
+    if (_selected == null) return;
+    final all = _allKnownItems;
+    _selected = all.where((e) => e.id == _selected!.id).firstOrNull;
+    if (_selected == null) {
+      _inspectorOpen = false;
+      _inspectorAnimCtrl.reverse();
+    }
+  }
+
   void _moveSelectionBy(int delta) {
-    if (_isEditingText || _items.isEmpty) return;
+    final visible = _visibleItemsOrder;
+    if (_isEditingText || visible.isEmpty) return;
     final currentIdx =
         _focusedIndex ??
         (_selected != null
-            ? _items.indexWhere((e) => e.id == _selected!.id)
+            ? visible.indexWhere((e) => e.id == _selected!.id)
             : -1);
     final nextIdx = currentIdx < 0
-        ? (delta > 0 ? 0 : _items.length - 1)
-        : (currentIdx + delta).clamp(0, _items.length - 1);
+        ? (delta > 0 ? 0 : visible.length - 1)
+        : (currentIdx + delta).clamp(0, visible.length - 1);
     setState(() => _focusedIndex = nextIdx);
   }
 
   void _openFocusedCandidate() {
-    if (_isEditingText || _items.isEmpty) return;
+    final visible = _visibleItemsOrder;
+    if (_isEditingText || visible.isEmpty) return;
     final idx = _focusedIndex;
-    if (idx == null || idx < 0 || idx >= _items.length) return;
-    _openInspectorFor(_items[idx]);
+    if (idx == null || idx < 0 || idx >= visible.length) return;
+    _openInspectorFor(visible[idx]);
   }
 
   void _clearAllActiveFilters() {
@@ -747,6 +980,9 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
   @override
   void dispose() {
+    PinnedItemsService.workItemIdsListenable.removeListener(
+      _onPinnedWorkItemsChanged,
+    );
     _searchDebounce?.cancel();
     _listFocusNode.dispose();
     _inspectorAnimCtrl.dispose();
@@ -822,17 +1058,13 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       if (!mounted || targetEpoch != _projectEpoch) return;
       setState(() {
         _items = list;
+        _filteredWorkItemIds = {for (final wi in list) wi.id};
         _loading = false;
         _error = null;
         _lastUpdatedAt = DateTime.now();
-        if (_selected != null) {
-          _selected = list.where((e) => e.id == _selected!.id).firstOrNull;
-          if (_selected == null) {
-            _inspectorOpen = false;
-            _inspectorAnimCtrl.reverse();
-          }
-        }
+        _syncSelectedAfterListChange();
       });
+      unawaited(_resolvePinnedWorkItems());
       unawaited(_prefetchWorkItemTypeMetadata(list));
     } on AzureDevOpsApiException catch (e) {
       if (!mounted) return;
@@ -1121,6 +1353,16 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  void _openWorkItemCopilot(AzureDevOpsWorkItemSummary wi) {
+    WorkItemCopilotDialog.showForWorkItemId(
+      context,
+      workItemId: wi.id,
+      initialTitle: wi.title,
+      initialWorkItemType: wi.workItemType,
+      ticketDespliegueId: wi.ticketsDespliegueIds.firstOrNull,
+    );
+  }
+
   Widget _buildInspectorQuickActionsBar({
     required AzureDevOpsWorkItemSummary wi,
     required ColorScheme cs,
@@ -1176,6 +1418,16 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                   'Ver histórico y agregar comentarios al Work Item #${wi.id}',
               isDark: isDark,
               onPressed: () => _openQuickComments(wi),
+            ),
+            const SizedBox(width: 6),
+            _buildInspectorQuickActionChip(
+              key: const ValueKey('candidates_inspector_quick_copilot_btn'),
+              icon: Icons.auto_awesome_rounded,
+              color: cs.primary,
+              label: 'Analizar',
+              tooltip: 'Analizar Work Item #${wi.id} con Copilot',
+              isDark: isDark,
+              onPressed: () => _openWorkItemCopilot(wi),
             ),
           ],
         ),
@@ -1532,6 +1784,143 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
               ),
             ),
           ),
+        ),
+        const SizedBox(width: 8),
+        MenuAnchor(
+          menuChildren: [
+            MenuItemButton(
+              key: const ValueKey('candidates_groupby_none'),
+              leadingIcon: Icon(
+                Icons.format_list_bulleted_rounded,
+                size: 15,
+                color: _groupBy == AzureDevOpsCandidatesGroupBy.none
+                    ? cs.primary
+                    : cs.onSurfaceVariant,
+              ),
+              trailingIcon: _groupBy == AzureDevOpsCandidatesGroupBy.none
+                  ? Icon(Icons.check_rounded, size: 14, color: cs.primary)
+                  : null,
+              onPressed: () => _setGroupBy(AzureDevOpsCandidatesGroupBy.none),
+              child: const Text('Sin agrupar', style: TextStyle(fontSize: 12)),
+            ),
+            MenuItemButton(
+              key: const ValueKey('candidates_groupby_project'),
+              leadingIcon: Icon(
+                Icons.folder_outlined,
+                size: 15,
+                color: _groupBy == AzureDevOpsCandidatesGroupBy.project
+                    ? cs.primary
+                    : cs.onSurfaceVariant,
+              ),
+              trailingIcon: _groupBy == AzureDevOpsCandidatesGroupBy.project
+                  ? Icon(Icons.check_rounded, size: 14, color: cs.primary)
+                  : null,
+              onPressed: () =>
+                  _setGroupBy(AzureDevOpsCandidatesGroupBy.project),
+              child: const Text(
+                'Agrupar por proyecto',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
+            MenuItemButton(
+              key: const ValueKey('candidates_groupby_state'),
+              leadingIcon: Icon(
+                Icons.flag_outlined,
+                size: 15,
+                color: _groupBy == AzureDevOpsCandidatesGroupBy.state
+                    ? cs.primary
+                    : cs.onSurfaceVariant,
+              ),
+              trailingIcon: _groupBy == AzureDevOpsCandidatesGroupBy.state
+                  ? Icon(Icons.check_rounded, size: 14, color: cs.primary)
+                  : null,
+              onPressed: () => _setGroupBy(AzureDevOpsCandidatesGroupBy.state),
+              child: const Text(
+                'Agrupar por estado DevOps',
+                style: TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+          builder: (context, menu, _) {
+            final isGrouped = _groupBy != AzureDevOpsCandidatesGroupBy.none;
+            final activeIcon = _groupBy == AzureDevOpsCandidatesGroupBy.project
+                ? Icons.folder_rounded
+                : _groupBy == AzureDevOpsCandidatesGroupBy.state
+                ? Icons.flag_rounded
+                : Icons.workspaces_outline;
+            final activeLabel = _groupBy == AzureDevOpsCandidatesGroupBy.none
+                ? 'Agrupar'
+                : _groupBy == AzureDevOpsCandidatesGroupBy.project
+                ? 'Agrupado: Proyecto'
+                : 'Agrupado: Estado';
+            return Tooltip(
+              message: _groupBy == AzureDevOpsCandidatesGroupBy.none
+                  ? 'Agrupar candidatos'
+                  : _groupBy == AzureDevOpsCandidatesGroupBy.project
+                  ? 'Agrupado por proyecto'
+                  : 'Agrupado por estado DevOps',
+              child: OutlinedButton(
+                key: const ValueKey('candidates_groupby_btn'),
+                onPressed: () {
+                  if (menu.isOpen) {
+                    menu.close();
+                  } else {
+                    menu.open();
+                  }
+                },
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  backgroundColor: isGrouped
+                      ? cs.primary.withValues(alpha: isDark ? 0.24 : 0.13)
+                      : (isDark
+                            ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                            : cs.surface),
+                  side: BorderSide(
+                    color: isGrouped
+                        ? cs.primary.withValues(alpha: isDark ? 0.7 : 0.6)
+                        : cs.outlineVariant.withValues(
+                            alpha: isDark ? 0.5 : 0.75,
+                          ),
+                    width: isGrouped ? 1.2 : 1,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      activeIcon,
+                      size: 15,
+                      color: isGrouped ? cs.primary : cs.onSurface,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      activeLabel,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: isGrouped
+                            ? FontWeight.w700
+                            : FontWeight.w600,
+                        color: isGrouped ? cs.primary : cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      Icons.arrow_drop_down_rounded,
+                      size: 16,
+                      color: isGrouped ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
         ),
         const SizedBox(width: 8),
         FilledButton.icon(
@@ -2032,6 +2421,251 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  Widget _buildOutOfFilterBadge(bool isDark) {
+    final accent = isDark ? Colors.amber.shade300 : Colors.amber.shade800;
+    return Tooltip(
+      message:
+          'Este Work Item está anclado y no coincide con los filtros actuales',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: isDark ? 0.16 : 0.11),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: accent.withValues(alpha: isDark ? 0.36 : 0.28),
+            width: 0.7,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.push_pin_rounded, size: 10, color: accent),
+            const SizedBox(width: 3),
+            Text(
+              'Fuera de filtro',
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: accent,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPinnedCandidatesEmptyFilterBanner({
+    required ColorScheme cs,
+    required bool isDark,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1F222A) : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: 0.5),
+          width: 0.9,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.filter_alt_outlined,
+            size: 18,
+            color: cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'No hay otros Work Items candidatos que coincidan con los filtros aplicados.',
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.filter_alt_off_rounded, size: 14),
+            label: const Text('Limpiar filtros'),
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              textStyle: const TextStyle(fontSize: 11.5),
+            ),
+            onPressed: _clearAllActiveFilters,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCandidatesListView({
+    required ColorScheme cs,
+    required bool isDark,
+  }) {
+    final pinned = _pinnedItems;
+    final unpinned = _unpinnedItems;
+    final pinnedAccent = isDark ? Colors.amber.shade400 : Colors.amber.shade700;
+
+    if (pinned.isEmpty && _groupBy == AzureDevOpsCandidatesGroupBy.none) {
+      return ListView.separated(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+        itemCount: unpinned.length,
+        separatorBuilder: (_, _) => SizedBox(height: _compactMode ? 5 : 8),
+        itemBuilder: (context, index) => _buildCandidateCard(
+          wi: unpinned[index],
+          index: index,
+          cs: cs,
+          isDark: isDark,
+        ),
+      );
+    }
+
+    final entries = <Object>[];
+    var focusIndexCounter = 0;
+
+    if (pinned.isNotEmpty) {
+      entries.add(('__pinned__', pinned.length));
+      if (!_pinnedSectionCollapsed) {
+        for (final wi in pinned) {
+          entries.add((focusIndexCounter++, wi));
+        }
+      }
+    }
+
+    if (unpinned.isEmpty && pinned.isNotEmpty && _items.isEmpty) {
+      entries.add('__empty_filtered__');
+    } else if (_groupBy == AzureDevOpsCandidatesGroupBy.none) {
+      if (pinned.isNotEmpty && unpinned.isNotEmpty) {
+        entries.add('__results_header__');
+      }
+      for (final wi in unpinned) {
+        entries.add((focusIndexCounter++, wi));
+      }
+    } else {
+      final grouped = <String, List<(int, AzureDevOpsWorkItemSummary)>>{};
+      for (final wi in unpinned) {
+        final label = _groupLabelForWorkItem(wi);
+        grouped.putIfAbsent(label, () => []).add((focusIndexCounter++, wi));
+      }
+
+      for (final entry in grouped.entries) {
+        final collapseKey = '${_groupBy.name}:${entry.key}';
+        final isCollapsed = _collapsedGroups.contains(collapseKey);
+        entries.add((entry.key, entry.value.length));
+        if (!isCollapsed) {
+          entries.addAll(entry.value);
+        }
+      }
+    }
+
+    final categoryIcon = _groupBy == AzureDevOpsCandidatesGroupBy.project
+        ? Icons.folder_rounded
+        : Icons.flag_rounded;
+
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      itemCount: entries.length,
+      itemBuilder: (context, idx) {
+        final item = entries[idx];
+        if (item == '__empty_filtered__') {
+          return _buildPinnedCandidatesEmptyFilterBanner(
+            cs: cs,
+            isDark: isDark,
+          );
+        }
+        if (item == '__results_header__') {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
+            child: Row(
+              children: [
+                Text(
+                  'Resultados (${unpinned.length})',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.3,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Divider(
+                    height: 1,
+                    thickness: 0.8,
+                    color: cs.outlineVariant.withValues(alpha: 0.45),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+        if (item is (String, int)) {
+          final (label, count) = item;
+          if (label == '__pinned__') {
+            return DeployTicketGroupHeader(
+              headerKey: const ValueKey('pinned_candidates_section_header'),
+              label: 'Anclados',
+              count: count,
+              singularUnit: 'work item',
+              pluralUnit: 'work items',
+              accent: pinnedAccent,
+              categoryIcon: Icons.push_pin_rounded,
+              collapsed: _pinnedSectionCollapsed,
+              isFirst: idx == 0,
+              bottomSpacing: _pinnedSectionCollapsed
+                  ? 0
+                  : (_compactMode ? 6 : 8),
+              rounded: true,
+              onToggleCollapsed: () {
+                setState(() {
+                  _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
+                });
+              },
+            );
+          }
+          final accent = _accentColorForGroup(label, cs, isDark);
+          final collapseKey = '${_groupBy.name}:$label';
+          final isCollapsed = _collapsedGroups.contains(collapseKey);
+          return DeployTicketGroupHeader(
+            headerKey: ValueKey('candidates_group_header_$label'),
+            label: label,
+            count: count,
+            singularUnit: 'candidato',
+            pluralUnit: 'candidatos',
+            accent: accent,
+            categoryIcon: categoryIcon,
+            collapsed: isCollapsed,
+            isFirst: idx == 0,
+            bottomSpacing: isCollapsed ? 0 : (_compactMode ? 6 : 8),
+            rounded: true,
+            onToggleCollapsed: () {
+              setState(() {
+                if (isCollapsed) {
+                  _collapsedGroups.remove(collapseKey);
+                } else {
+                  _collapsedGroups.add(collapseKey);
+                }
+              });
+            },
+          );
+        }
+
+        final (originalIndex, wi) = item as (int, AzureDevOpsWorkItemSummary);
+        return Padding(
+          padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
+          child: _buildCandidateCard(
+            wi: wi,
+            index: originalIndex,
+            cs: cs,
+            isDark: isDark,
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildEmptyOrErrorState({
     required ColorScheme cs,
     required bool isDark,
@@ -2239,6 +2873,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     final isSelected = _inspectorOpen && _selected?.id == wi.id;
     final isFocused = _focusedIndex == index;
     final isHovered = _hoveredWorkItemId == wi.id;
+    final isPinned = PinnedItemsService.isWorkItemPinned(wi.id);
+    final isOutOfFilter = isPinned && _isPinnedOutOfFilter(wi);
+    final pinColor = isPinned
+        ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
+        : cs.onSurfaceVariant;
     final typeColor = _workItemTypeAccent(wi.workItemType, cs);
     final accentColor = wi.tieneTicketDespliegueLocal
         ? Colors.green
@@ -2347,6 +2986,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
+            key: ValueKey('candidate_card_quick_copilot_btn_${wi.id}'),
+            tooltip: 'Analizar Work Item #${wi.id} con Copilot',
+            icon: Icon(Icons.auto_awesome_rounded, size: 16, color: cs.primary),
+            onPressed: () => _openWorkItemCopilot(wi),
+          ),
+          IconButton(
             key: ValueKey('candidate_card_quick_state_btn_${wi.id}'),
             tooltip: 'Cambiar estado Work Item #${wi.id}',
             icon: const Icon(
@@ -2377,12 +3022,48 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
             ),
             onPressed: () => _openQuickComments(wi),
           ),
+          IconButton(
+            key: ValueKey('candidate_pin_btn_${wi.id}'),
+            tooltip: isPinned
+                ? 'Desanclar Work Item #${wi.id}'
+                : 'Anclar Work Item #${wi.id}',
+            icon: Icon(
+              isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+              size: 16,
+              color: pinColor,
+            ),
+            onPressed: () => _togglePinWorkItem(wi),
+          ),
         ],
       ),
     );
 
     final quickActionsMenu = MenuAnchor(
       menuChildren: [
+        MenuItemButton(
+          leadingIcon: Icon(
+            isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+            size: 16,
+            color: pinColor,
+          ),
+          onPressed: () => _togglePinWorkItem(wi),
+          child: Text(
+            isPinned ? 'Desanclar Work Item' : 'Anclar Work Item',
+            style: const TextStyle(fontSize: 12),
+          ),
+        ),
+        MenuItemButton(
+          leadingIcon: Icon(
+            Icons.auto_awesome_rounded,
+            size: 16,
+            color: cs.primary,
+          ),
+          onPressed: () => _openWorkItemCopilot(wi),
+          child: const Text(
+            'Analizar Work Item con Copilot',
+            style: TextStyle(fontSize: 12),
+          ),
+        ),
         MenuItemButton(
           leadingIcon: const Icon(
             Icons.published_with_changes_rounded,
@@ -2524,6 +3205,10 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                             ),
                             const SizedBox(width: 8),
                             DevOpsStateBadge(state: wi.state),
+                            if (isOutOfFilter) ...[
+                              const SizedBox(width: 6),
+                              _buildOutOfFilterBadge(isDark),
+                            ],
                             if (wi.assignedTo != null) ...[
                               const SizedBox(width: 8),
                               ConstrainedBox(
@@ -2544,6 +3229,26 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                             const SizedBox(width: 6),
                             localTicketAction,
                             const SizedBox(width: 2),
+                            IconButton(
+                              key: ValueKey('candidate_pin_btn_${wi.id}'),
+                              tooltip: isPinned
+                                  ? 'Desanclar Work Item #${wi.id}'
+                                  : 'Anclar Work Item #${wi.id}',
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.all(4),
+                              constraints: const BoxConstraints(
+                                minWidth: 26,
+                                minHeight: 26,
+                              ),
+                              icon: Icon(
+                                isPinned
+                                    ? Icons.push_pin_rounded
+                                    : Icons.push_pin_outlined,
+                                size: 15,
+                                color: pinColor,
+                              ),
+                              onPressed: () => _togglePinWorkItem(wi),
+                            ),
                             quickActionsMenu,
                           ],
                         ),
@@ -2650,6 +3355,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                       ),
                                     ),
                                     DevOpsStateBadge(state: wi.state),
+                                    if (isOutOfFilter)
+                                      _buildOutOfFilterBadge(isDark),
                                     if (wi.tieneTicketDespliegueLocal)
                                       Container(
                                         padding: const EdgeInsets.symmetric(
@@ -3021,9 +3728,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                       _maxInspectorWidth,
                     );
                     final showInspector = _inspectorOpen && _selected != null;
+                    final hasAnyVisible =
+                        _items.isNotEmpty || _pinnedItems.isNotEmpty;
 
                     final Widget innerListContent;
-                    if (_loading && _items.isEmpty) {
+                    if (_loading && !hasAnyVisible) {
                       innerListContent = ListView.separated(
                         key: const ValueKey('candidates_skeleton_list'),
                         padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
@@ -3044,7 +3753,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                         actionLabel: 'Reintentar',
                         onAction: _refreshAll,
                       );
-                    } else if (_items.isEmpty) {
+                    } else if (!hasAnyVisible) {
                       innerListContent = _buildEmptyOrErrorState(
                         cs: cs,
                         isDark: isDark,
@@ -3058,21 +3767,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                       );
                     } else {
                       innerListContent = AnimatedOpacity(
-                        key: ValueKey('candidates_list_$_compactMode'),
+                        key: ValueKey(
+                          'candidates_list_${_compactMode}_${_groupBy.name}',
+                        ),
                         duration: const Duration(milliseconds: 160),
                         opacity: _loading ? 0.55 : 1.0,
-                        child: ListView.separated(
-                          padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-                          itemCount: _items.length,
-                          separatorBuilder: (_, _) =>
-                              SizedBox(height: _compactMode ? 5 : 8),
-                          itemBuilder: (context, index) => _buildCandidateCard(
-                            wi: _items[index],
-                            index: index,
-                            cs: cs,
-                            isDark: isDark,
-                          ),
-                        ),
+                        child: _buildCandidatesListView(cs: cs, isDark: isDark),
                       );
                     }
 
@@ -3249,6 +3949,50 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                                       ],
                                                     ],
                                                   ),
+                                                ),
+                                                Builder(
+                                                  builder: (_) {
+                                                    final wi = _selected!;
+                                                    final pinned =
+                                                        PinnedItemsService.isWorkItemPinned(
+                                                          wi.id,
+                                                        );
+                                                    return IconButton(
+                                                      key: const ValueKey(
+                                                        'candidates_inspector_pin_btn',
+                                                      ),
+                                                      tooltip: pinned
+                                                          ? 'Desanclar Work Item'
+                                                          : 'Anclar Work Item',
+                                                      padding: EdgeInsets.zero,
+                                                      constraints:
+                                                          const BoxConstraints(
+                                                            minWidth: 28,
+                                                            minHeight: 28,
+                                                          ),
+                                                      icon: Icon(
+                                                        pinned
+                                                            ? Icons
+                                                                  .push_pin_rounded
+                                                            : Icons
+                                                                  .push_pin_outlined,
+                                                        size: 16,
+                                                        color: pinned
+                                                            ? (isDark
+                                                                  ? Colors
+                                                                        .amber
+                                                                        .shade400
+                                                                  : Colors
+                                                                        .amber
+                                                                        .shade700)
+                                                            : null,
+                                                      ),
+                                                      onPressed: () =>
+                                                          _togglePinWorkItem(
+                                                            wi,
+                                                          ),
+                                                    );
+                                                  },
                                                 ),
                                                 IconButton(
                                                   key: const ValueKey(

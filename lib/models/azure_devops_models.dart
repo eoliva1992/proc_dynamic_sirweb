@@ -161,6 +161,32 @@ class AzureDevOpsWorkItemSummary {
     );
   }
 
+  /// Serialización completa para caché local (round-trip con [AzureDevOpsWorkItemSummary.fromJson]).
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'rev': rev,
+      if (project != null) 'project': project,
+      'workItemType': workItemType,
+      'title': title,
+      'state': state,
+      if (reason != null) 'reason': reason,
+      if (assignedTo != null) 'assignedTo': assignedTo,
+      if (assignedToEmail != null) 'assignedToEmail': assignedToEmail,
+      if (createdBy != null) 'createdBy': createdBy,
+      if (createdByEmail != null) 'createdByEmail': createdByEmail,
+      if (iterationPath != null) 'iterationPath': iterationPath,
+      if (areaPath != null) 'areaPath': areaPath,
+      if (priority != null) 'priority': priority,
+      'tags': tags,
+      if (createdDate != null) 'createdDate': createdDate,
+      if (changedDate != null) 'changedDate': changedDate,
+      if (webUrl != null) 'webUrl': webUrl,
+      'tieneTicketDespliegueLocal': tieneTicketDespliegueLocal,
+      'ticketsDespliegueIds': ticketsDespliegueIds,
+    };
+  }
+
   AzureDevOpsWorkItemSummary copyWith({
     int? id,
     int? rev,
@@ -1316,6 +1342,138 @@ int? extractAzureDevOpsWorkItemId({String? url}) {
     final parsed = int.tryParse(trailingMatch.group(1)!);
     if (parsed != null && parsed > 0) return parsed;
   }
+  return null;
+}
+
+/// Resultado de parsear una entrada libre de Work Item IDs y/o URLs de Azure DevOps.
+class ParsedAzureDevOpsWorkItemIds {
+  final List<int> ids;
+  final List<String> invalidTokens;
+
+  const ParsedAzureDevOpsWorkItemIds({
+    required this.ids,
+    required this.invalidTokens,
+  });
+
+  bool get hasValidIds => ids.isNotEmpty;
+  bool get hasInvalidTokens => invalidTokens.isNotEmpty;
+}
+
+/// Parsea una cadena con uno o varios Work Item IDs (ej. `339737`, `#339737`,
+/// `WI-339737`, `339737, 339740`) y/o URLs de Azure DevOps
+/// (`https://dev.azure.com/.../_workitems/edit/347025` o `?workitem=347025`).
+///
+/// Preserva el orden de ingreso, deduplica IDs y reporta cualquier token no
+/// interpretable en [ParsedAzureDevOpsWorkItemIds.invalidTokens].
+ParsedAzureDevOpsWorkItemIds parseAzureDevOpsWorkItemIds(String? raw) {
+  if (raw == null || raw.trim().isEmpty) {
+    return const ParsedAzureDevOpsWorkItemIds(ids: [], invalidTokens: []);
+  }
+  final tokens = raw
+      .trim()
+      .split(RegExp(r'[,;\s]+'))
+      .map((t) => t.trim())
+      .where((t) => t.isNotEmpty);
+
+  final ids = <int>[];
+  final seen = <int>{};
+  final invalid = <String>[];
+
+  for (final token in tokens) {
+    final fromUrl = extractAzureDevOpsWorkItemId(url: token);
+    if (fromUrl != null) {
+      if (seen.add(fromUrl)) ids.add(fromUrl);
+      continue;
+    }
+
+    if (token.contains('://')) {
+      final parsedUri = Uri.tryParse(token);
+      if (parsedUri != null) {
+        String? queryWi;
+        for (final entry in parsedUri.queryParameters.entries) {
+          if (entry.key.toLowerCase() == 'workitem') {
+            queryWi = entry.value.trim();
+            break;
+          }
+        }
+        final fromQuery = queryWi != null ? int.tryParse(queryWi) : null;
+        if (fromQuery != null && fromQuery > 0) {
+          if (seen.add(fromQuery)) ids.add(fromQuery);
+          continue;
+        }
+      }
+    }
+
+    final cleaned = token.replaceFirst(
+      RegExp(r'^(?:wi[-#:]?|#)', caseSensitive: false),
+      '',
+    );
+    if (RegExp(r'^\d+$').hasMatch(cleaned)) {
+      final parsed = int.tryParse(cleaned);
+      if (parsed != null && parsed > 0) {
+        if (seen.add(parsed)) ids.add(parsed);
+        continue;
+      }
+    }
+
+    invalid.add(token);
+  }
+
+  return ParsedAzureDevOpsWorkItemIds(
+    ids: List.unmodifiable(ids),
+    invalidTokens: List.unmodifiable(invalid),
+  );
+}
+
+/// Resuelve el nombre del proyecto de Azure DevOps a partir de:
+/// 1. [project] explícito (ej. `wi.project`),
+/// 2. el primer segmento de [areaPath] antes de `\` o `/` (ej. `SirWeb\Backend` → `SirWeb`),
+/// 3. la URL del Work Item en Azure DevOps (ej. `https://dev.azure.com/org/Proyecto/_workitems/edit/123` → `Proyecto`).
+///
+/// Retorna `null` si no se puede determinar.
+String? resolveAzureDevOpsProjectName({
+  String? project,
+  String? areaPath,
+  String? url,
+}) {
+  final cleanProject = project?.trim() ?? '';
+  if (cleanProject.isNotEmpty) return cleanProject;
+
+  final cleanArea = areaPath?.trim() ?? '';
+  if (cleanArea.isNotEmpty) {
+    final firstSegment = cleanArea.split(RegExp(r'[\\/]+')).first.trim();
+    if (firstSegment.isNotEmpty) return firstSegment;
+  }
+
+  final cleanUrl = url?.trim() ?? '';
+  if (cleanUrl.isNotEmpty) {
+    final uri = Uri.tryParse(cleanUrl);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final host = uri.host.toLowerCase();
+      final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      final workItemsIdx = segments.indexWhere(
+        (s) => s.toLowerCase() == '_workitems',
+      );
+      if (workItemsIdx > 0) {
+        final rawProject = segments[workItemsIdx - 1];
+        final decoded = Uri.decodeComponent(rawProject).trim();
+        if (decoded.isNotEmpty && !decoded.startsWith('_')) {
+          return decoded;
+        }
+      } else if (host == 'dev.azure.com' && segments.length >= 2) {
+        final decoded = Uri.decodeComponent(segments[1]).trim();
+        if (decoded.isNotEmpty && !decoded.startsWith('_')) {
+          return decoded;
+        }
+      } else if (host.endsWith('.visualstudio.com') && segments.isNotEmpty) {
+        final decoded = Uri.decodeComponent(segments[0]).trim();
+        if (decoded.isNotEmpty && !decoded.startsWith('_')) {
+          return decoded;
+        }
+      }
+    }
+  }
+
   return null;
 }
 

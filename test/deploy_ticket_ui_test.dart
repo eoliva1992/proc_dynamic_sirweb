@@ -21,6 +21,7 @@ import 'package:proc_dynamic_sirweb/services/deploy_ticket_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_pases_views.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_card_menu.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_group_header.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_tickets_browser_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_editor_dialog.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_order_tab.dart';
@@ -4629,7 +4630,68 @@ dbconfig:
       expect(capturedQueries.last['projects'], '*');
       expect(find.text('Todos los proyectos'), findsOneWidget);
 
+      // Agrupar por proyecto y verificar encabezados destacados + colapsar/expandir
+      await tester.tap(find.byKey(const ValueKey('candidates_groupby_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_groupby_project')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Agrupado: Proyecto'), findsOneWidget);
+      final sirWebHeader = find.byKey(
+        const ValueKey('candidates_group_header_SirWeb'),
+      );
+      final interHeader = find.byKey(
+        const ValueKey('candidates_group_header_App_Intermediarios'),
+      );
+      expect(sirWebHeader, findsOneWidget);
+      expect(interHeader, findsOneWidget);
+      expect(find.text('PBI en SirWeb'), findsOneWidget);
+
+      // Colapsar grupo SirWeb oculta su WI; volver a tocar lo expande
+      await tester.tap(sirWebHeader);
+      await tester.pumpAndSettle();
+      expect(find.text('PBI en SirWeb'), findsNothing);
+      expect(find.text('Historia en App_Intermediarios'), findsOneWidget);
+
+      await tester.tap(sirWebHeader);
+      await tester.pumpAndSettle();
+      expect(find.text('PBI en SirWeb'), findsOneWidget);
+
+      // Volver a Sin agrupar
+      await tester.tap(find.byKey(const ValueKey('candidates_groupby_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('candidates_groupby_none')));
+      await tester.pumpAndSettle();
+      expect(sirWebHeader, findsNothing);
+
       ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  test(
+    'projectGroupAccentColor devuelve colores deterministas distintos por proyecto y neutro para Sin proyecto',
+    () {
+      final sirWebLight = projectGroupAccentColor('SirWeb', isDark: false);
+      final sirWebLightAgain = projectGroupAccentColor('sirweb', isDark: false);
+      final interLight = projectGroupAccentColor(
+        'App_Intermediarios',
+        isDark: false,
+      );
+      final sinProyectoLight = projectGroupAccentColor(
+        'Sin proyecto',
+        isDark: false,
+      );
+      final sinProyectoDark = projectGroupAccentColor(
+        'Sin proyecto',
+        isDark: true,
+      );
+
+      expect(sirWebLight, equals(sirWebLightAgain));
+      expect(sirWebLight, isNot(equals(interLight)));
+      expect(sinProyectoLight, equals(Colors.blueGrey.shade600));
+      expect(sinProyectoDark, equals(Colors.blueGrey.shade300));
     },
   );
 
@@ -5065,6 +5127,31 @@ dbconfig:
         find.byKey(const ValueKey('deploy_tickets_group_header_Prueba')),
         findsOneWidget,
       );
+
+      // Agrupar por proyecto, verificar pill activo y colapsar/expandir grupo
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_groupby_btn')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_groupby_project')),
+      );
+      await tester.pumpAndSettle();
+      final projectHeader = find.byKey(
+        const ValueKey('deploy_tickets_group_header_SIRWEB'),
+      );
+      expect(projectHeader, findsOneWidget);
+      expect(find.text('Proyecto'), findsOneWidget);
+      expect(find.textContaining('55010'), findsWidgets);
+
+      // Colapsar oculta las filas del grupo; volver a tocar las restaura
+      await tester.tap(projectHeader);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('55010'), findsNothing);
+
+      await tester.tap(projectHeader);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('55010'), findsWidgets);
 
       // Abrir inspector y verificar summary card + filtro de artefactos en 0
       await tester.tap(

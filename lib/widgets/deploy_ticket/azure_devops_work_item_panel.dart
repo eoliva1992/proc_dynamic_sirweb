@@ -13,6 +13,7 @@ import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
 import '../../services/notification_service.dart';
 import '../app_toast.dart';
+import '../copilot/work_item_copilot_dialog.dart';
 import '../floating_window.dart' show showFloatingDialog;
 import 'azure_devops_attachment_preview_dialog.dart';
 import 'azure_devops_auth_dialog.dart';
@@ -30,8 +31,10 @@ class AzureDevOpsWorkItemPanel extends StatefulWidget {
   final int workItemId;
   final String? ticketDespliegueId;
   final List<String> knownStates;
+  final int initialTabIndex;
   final VoidCallback? onMutated;
   final VoidCallback? onOpenLocalTicket;
+  final ValueChanged<int>? onExpandToModal;
   final bool isExpandedWindow;
 
   const AzureDevOpsWorkItemPanel({
@@ -39,8 +42,10 @@ class AzureDevOpsWorkItemPanel extends StatefulWidget {
     required this.workItemId,
     this.ticketDespliegueId,
     this.knownStates = const [],
+    this.initialTabIndex = 0,
     this.onMutated,
     this.onOpenLocalTicket,
+    this.onExpandToModal,
     this.isExpandedWindow = false,
   });
 
@@ -140,7 +145,11 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(
+      length: 4,
+      initialIndex: widget.initialTabIndex.clamp(0, 3),
+      vsync: this,
+    );
     _comentarioCtrl.addListener(_onComposerTextChanged);
     _loadAll();
     _eventsSub = NotificationService.instance.azureDevOpsEventsController.stream
@@ -1865,18 +1874,39 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                     ),
                   ),
                   const Spacer(),
+                  if (_detail != null)
+                    IconButton(
+                      tooltip: 'Analizar Work Item con GitHub Copilot',
+                      iconSize: 17,
+                      visualDensity: VisualDensity.compact,
+                      color: cs.primary,
+                      onPressed: () {
+                        WorkItemCopilotDialog.show(
+                          context,
+                          detail: _detail!,
+                          pipelines: _pipelines,
+                          ticketDespliegueId: widget.ticketDespliegueId,
+                        );
+                      },
+                      icon: const Icon(Icons.auto_awesome_rounded),
+                    ),
                   if (!widget.isExpandedWindow)
                     IconButton(
                       tooltip: 'Abrir en ventana ampliada',
                       iconSize: 17,
                       visualDensity: VisualDensity.compact,
                       onPressed: () {
+                        if (widget.onExpandToModal != null) {
+                          widget.onExpandToModal!(_tabController.index);
+                          return;
+                        }
                         showAzureDevOpsWorkItemWindow(
                           context,
                           workItemId: widget.workItemId,
                           title: s.title,
                           ticketDespliegueId: widget.ticketDespliegueId,
                           knownStates: widget.knownStates,
+                          initialTabIndex: _tabController.index,
                           onMutated: () {
                             _loadAll();
                             widget.onMutated?.call();
@@ -3974,63 +4004,65 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           Expanded(
             child: detail.comments.isEmpty
                 ? Center(
-                    child: Container(
-                      margin: const EdgeInsets.all(20),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 22,
-                        vertical: 20,
-                      ),
-                      constraints: const BoxConstraints(maxWidth: 340),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? cs.surfaceContainerLow
-                            : cs.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: cs.outlineVariant.withValues(
-                            alpha: isDark ? 0.35 : 0.55,
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(20),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 22,
+                          vertical: 20,
+                        ),
+                        constraints: const BoxConstraints(maxWidth: 340),
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? cs.surfaceContainerLow
+                              : cs.surfaceContainerLowest,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(
+                              alpha: isDark ? 0.35 : 0.55,
+                            ),
                           ),
                         ),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: BoxDecoration(
-                              color: cs.primary.withValues(
-                                alpha: isDark ? 0.16 : 0.1,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
+                                color: cs.primary.withValues(
+                                  alpha: isDark ? 0.16 : 0.1,
+                                ),
+                                shape: BoxShape.circle,
                               ),
-                              shape: BoxShape.circle,
+                              child: Icon(
+                                Icons.chat_bubble_outline_rounded,
+                                size: 20,
+                                color: cs.primary,
+                              ),
                             ),
-                            child: Icon(
-                              Icons.chat_bubble_outline_rounded,
-                              size: 20,
-                              color: cs.primary,
+                            const SizedBox(height: 10),
+                            Text(
+                              'Sin comentarios registrados.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 10),
-                          Text(
-                            'Sin comentarios registrados.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: cs.onSurface,
+                            const SizedBox(height: 4),
+                            Text(
+                              'Usa el editor inferior para iniciar la conversación. Soporta formato Markdown e imágenes.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.35,
+                                color: cs.onSurfaceVariant,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Usa el editor inferior para iniciar la conversación. Soporta formato Markdown e imágenes.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              height: 1.35,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   )
@@ -4399,86 +4431,88 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           Expanded(
             child: attachments.isEmpty
                 ? Center(
-                    child: Container(
-                      margin: const EdgeInsets.all(20),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 22,
-                        vertical: 20,
-                      ),
-                      constraints: const BoxConstraints(maxWidth: 340),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? cs.surfaceContainerLow
-                            : cs.surfaceContainerLowest,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: cs.outlineVariant.withValues(
-                            alpha: isDark ? 0.35 : 0.55,
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(20),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 22,
+                          vertical: 20,
+                        ),
+                        constraints: const BoxConstraints(maxWidth: 340),
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? cs.surfaceContainerLow
+                              : cs.surfaceContainerLowest,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(
+                              alpha: isDark ? 0.35 : 0.55,
+                            ),
                           ),
                         ),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: BoxDecoration(
-                              color: cs.primary.withValues(
-                                alpha: isDark ? 0.16 : 0.1,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
+                                color: cs.primary.withValues(
+                                  alpha: isDark ? 0.16 : 0.1,
+                                ),
+                                shape: BoxShape.circle,
                               ),
-                              shape: BoxShape.circle,
+                              child: Icon(
+                                Icons.attach_file_rounded,
+                                size: 20,
+                                color: cs.primary,
+                              ),
                             ),
-                            child: Icon(
-                              Icons.attach_file_rounded,
-                              size: 20,
-                              color: cs.primary,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Text(
-                            'Sin archivos adjuntos en este Work Item.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: cs.onSurface,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Adjunta capturas, logs o evidencia de pruebas directamente al Work Item.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              height: 1.35,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          FilledButton.tonalIcon(
-                            onPressed: _uploadingAttachment
-                                ? null
-                                : _pickAndUploadAttachments,
-                            icon: const Icon(
-                              Icons.upload_file_rounded,
-                              size: 15,
-                            ),
-                            label: const Text(
-                              'Adjuntar archivo',
+                            const SizedBox(height: 10),
+                            Text(
+                              'Sin archivos adjuntos en este Work Item.',
+                              textAlign: TextAlign.center,
                               style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
                               ),
                             ),
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Adjunta capturas, logs o evidencia de pruebas directamente al Work Item.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.35,
+                                color: cs.onSurfaceVariant,
                               ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 12),
+                            FilledButton.tonalIcon(
+                              onPressed: _uploadingAttachment
+                                  ? null
+                                  : _pickAndUploadAttachments,
+                              icon: const Icon(
+                                Icons.upload_file_rounded,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                'Adjuntar archivo',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   )

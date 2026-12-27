@@ -12,6 +12,7 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   http: ^1.2.1
+  crypto: ^3.0.6
   mobx: ^2.3.0
   flutter_mobx: ^2.2.0
   flutter_js: 0.8.7

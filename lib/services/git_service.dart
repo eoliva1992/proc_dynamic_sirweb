@@ -157,6 +157,30 @@ class GitBranchOption {
       'GitBranchOption(name: $name, local: $isLocal, remote: $isRemote, current: $isCurrent)';
 }
 
+/// Resultado de validar si una rama hotfix corresponde al número de solicitud
+/// del ticket actual según la nomenclatura `hf_{ticket}_{yymmdd}` (ignorando la fecha).
+class HotfixBranchTicketCheck {
+  final String branchName;
+  final String expectedTicketToken;
+  final String? detectedBranchTicketToken;
+  final bool belongsToCurrentTicket;
+  final bool belongsToOtherTicket;
+  final String suggestedBranchName;
+
+  const HotfixBranchTicketCheck({
+    required this.branchName,
+    required this.expectedTicketToken,
+    required this.detectedBranchTicketToken,
+    required this.belongsToCurrentTicket,
+    required this.belongsToOtherTicket,
+    required this.suggestedBranchName,
+  });
+
+  @override
+  String toString() =>
+      'HotfixBranchTicketCheck(branch: $branchName, expected: $expectedTicketToken, detected: $detectedBranchTicketToken, current: $belongsToCurrentTicket, other: $belongsToOtherTicket)';
+}
+
 /// Servicio que encapsula operaciones Git mediante CLI local (`Process.run`).
 ///
 /// Todas las operaciones se ejecutan dentro del directorio raíz local del repositorio
@@ -855,15 +879,18 @@ class GitService {
     return runGit(['status', '--short']);
   }
 
+  /// Sanitiza un número de solicitud conservando únicamente caracteres alfanuméricos.
+  static String sanitizeTicketToken(String numeroSolicitud) {
+    return numeroSolicitud.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').trim();
+  }
+
   /// Sanitiza el número de solicitud y genera el nombre oficial sugerido:
   /// `hf_{numeroSolicitud_sanitizado}_{yymmdd}`
   static String formatHotfixBranchName({
     required String numeroSolicitud,
     DateTime? date,
   }) {
-    final sanitizedSol = numeroSolicitud
-        .replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')
-        .trim();
+    final sanitizedSol = sanitizeTicketToken(numeroSolicitud);
     final d = date ?? DateTime.now();
     final yy = (d.year % 100).toString().padLeft(2, '0');
     final mm = d.month.toString().padLeft(2, '0');
@@ -872,6 +899,82 @@ class GitService {
 
     final base = sanitizedSol.isNotEmpty ? sanitizedSol : 'ticket';
     return 'hf_${base}_$dateStr';
+  }
+
+  /// Evalúa si [branchName] es una rama hotfix (`hf_{ticket}_{yymmdd}` o `hotfix/{ticket}...`)
+  /// correspondiente a [numeroSolicitud] ignorando la fecha `yymmdd`.
+  ///
+  /// - Si la rama es una hotfix con el mismo token sanitizado del ticket → `belongsToCurrentTicket = true`.
+  /// - Si la rama es una hotfix con un token distinto → `belongsToOtherTicket = true` y se expone
+  ///   `detectedBranchTicketToken`.
+  /// - Si [numeroSolicitud] está vacío o la rama no sigue el patrón hotfix → `belongsToOtherTicket = false`.
+  static HotfixBranchTicketCheck evaluateHotfixBranchForTicket({
+    required String branchName,
+    required String numeroSolicitud,
+    DateTime? date,
+  }) {
+    var normalized = branchName.trim();
+    normalized = normalized.replaceFirst(
+      RegExp(
+        r'^(?:refs/heads/|refs/remotes/origin/|origin/)',
+        caseSensitive: false,
+      ),
+      '',
+    );
+
+    final expectedToken = sanitizeTicketToken(numeroSolicitud);
+    final suggested = formatHotfixBranchName(
+      numeroSolicitud: numeroSolicitud,
+      date: date,
+    );
+
+    if (normalized.isEmpty || expectedToken.isEmpty) {
+      return HotfixBranchTicketCheck(
+        branchName: normalized,
+        expectedTicketToken: expectedToken,
+        detectedBranchTicketToken: null,
+        belongsToCurrentTicket: false,
+        belongsToOtherTicket: false,
+        suggestedBranchName: suggested,
+      );
+    }
+
+    final hfMatch =
+        RegExp(
+          r'^hf_([a-zA-Z0-9]+)(?:_\d{6})?(?:_.*)?$',
+          caseSensitive: false,
+        ).firstMatch(normalized) ??
+        RegExp(
+          r'^hotfix/([a-zA-Z0-9]+)(?:[_/-].*)?$',
+          caseSensitive: false,
+        ).firstMatch(normalized);
+
+    if (hfMatch != null) {
+      final detectedToken = hfMatch.group(1)!;
+      final matchesCurrent =
+          detectedToken.toLowerCase() == expectedToken.toLowerCase();
+      return HotfixBranchTicketCheck(
+        branchName: normalized,
+        expectedTicketToken: expectedToken,
+        detectedBranchTicketToken: detectedToken,
+        belongsToCurrentTicket: matchesCurrent,
+        belongsToOtherTicket: !matchesCurrent,
+        suggestedBranchName: suggested,
+      );
+    }
+
+    final sanitizedBranch = sanitizeTicketToken(normalized).toLowerCase();
+    final containsTicket = sanitizedBranch.contains(
+      expectedToken.toLowerCase(),
+    );
+    return HotfixBranchTicketCheck(
+      branchName: normalized,
+      expectedTicketToken: expectedToken,
+      detectedBranchTicketToken: null,
+      belongsToCurrentTicket: containsTicket,
+      belongsToOtherTicket: false,
+      suggestedBranchName: suggested,
+    );
   }
 
   /// Construye una URL web navegable para abrir el repositorio remoto en el navegador,

@@ -234,6 +234,7 @@ enum _CtxMenuAction {
 class CodeEditorPanel extends StatefulWidget {
   final Procedimiento procedimiento;
   final String ambiente;
+  final int reloadRevision;
   final ValueChanged<bool>? onDirtyChanged;
   final Future<void> Function(String code)? onSave;
   final Future<void> Function(String code)? onCompile;
@@ -249,6 +250,7 @@ class CodeEditorPanel extends StatefulWidget {
     super.key,
     required this.procedimiento,
     required this.ambiente,
+    this.reloadRevision = 0,
     this.onDirtyChanged,
     this.onSave,
     this.onCompile,
@@ -409,6 +411,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   final GlobalKey _tourEditorCanvasKey = GlobalKey();
 
   final Set<String> _modifiedProcs = {};
+  bool _suppressContentChanged = false;
   final Map<String, int> _errorCounts = {};
   final Map<String, List<PlSqlIssue>> _compileErrorsPerProc = {};
   final Map<String, List<PlSqlIssue>> _backendIssuesPerProc = {};
@@ -591,15 +594,30 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     if (!old.isActiveTab && widget.isActiveTab) {
       _maybeAutoStartEditorTour();
     }
+    final ambienteChanged = old.ambiente != widget.ambiente;
+    final reloadRequested = old.reloadRevision != widget.reloadRevision;
+    if (ambienteChanged || reloadRequested) {
+      // Cancelar cualquier guardado diferido de borrador del ambiente/estado
+      // anterior y limpiar flags locales para permitir la carga del nuevo
+      // ambiente o versión del servidor.
+      _draftDebounce?.cancel();
+      final id = widget.procedimiento.cdProcedimiento;
+      _modifiedProcs.remove(id);
+      _draftVisible.remove(id);
+    }
     if (old.procedimiento.cdProcedimiento !=
         widget.procedimiento.cdProcedimiento) {
       _switchToProc(widget.procedimiento);
-    } else if (old.procedimiento.deTexto != widget.procedimiento.deTexto) {
-      // Mismo procedimiento, texto distinto: el panel se monta con la versión
-      // que trae el listado y recibe después la versión completa del backend.
-      _refreshProcText(widget.procedimiento);
+    } else if (reloadRequested ||
+        old.procedimiento.deTexto != widget.procedimiento.deTexto) {
+      // Mismo procedimiento, texto distinto o recarga forzada tras descartar:
+      // sincronizar el documento con la versión recibida del backend.
+      _refreshProcText(
+        widget.procedimiento,
+        force: reloadRequested || ambienteChanged,
+      );
     }
-    if (old.ambiente != widget.ambiente) {
+    if (ambienteChanged) {
       // `didUpdateWidget` corre dentro de la fase de build: mostrar el toast
       // acá dispara `AppLog.notifyListeners()` y rompe a los `ListenableBuilder`
       // que escuchan el log ("setState() called during build"). Se difiere al
@@ -613,21 +631,38 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   }
 
   /// Sincroniza el documento con una versión más reciente del mismo
-  /// procedimiento, respetando los cambios sin guardar del usuario.
-  Future<void> _refreshProcText(Procedimiento proc) async {
+  /// procedimiento, respetando los cambios sin guardar del usuario salvo
+  /// cuando [force] indica un descarte explícito o cambio de ambiente.
+  Future<void> _refreshProcText(
+    Procedimiento proc, {
+    bool force = false,
+  }) async {
     final id = proc.cdProcedimiento;
     final i = _openProcs.indexWhere((p) => p.cdProcedimiento == id);
     if (i >= 0) _openProcs[i] = proc;
-    // Nunca pisar ediciones locales ni un draft restaurado.
-    if (_modifiedProcs.contains(id)) return;
+    // Nunca pisar ediciones locales ni un draft restaurado salvo descarte forzado.
+    if (!force && _modifiedProcs.contains(id)) return;
     final doc = _docs[id];
     if (doc == null) return;
-    await _withCtrl((_) => doc.setText(proc.deTexto));
+    _draftDebounce?.cancel();
+    _suppressContentChanged = true;
+    try {
+      await _withCtrl((_) => doc.setText(proc.deTexto));
+    } finally {
+      _suppressContentChanged = false;
+    }
     if (!mounted) return;
     setState(() {
+      if (force) {
+        _modifiedProcs.remove(id);
+        _draftVisible.remove(id);
+      }
       _editorFullText = proc.deTexto;
       _charCount = proc.deTexto.length;
     });
+    if (force) {
+      widget.onDirtyChanged?.call(false);
+    }
     widget.onCodeChanged?.call(proc.deTexto);
   }
 
@@ -2724,6 +2759,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   }
 
   void _onContentChanged(String code) {
+    if (_suppressContentChanged) return;
     _editorFullText =
         code; // mantener texto completo para el completion por FROM
     if (_charCount != code.length) {
@@ -2731,6 +2767,13 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     }
     widget.onCodeChanged?.call(code);
     final id = _activeProcId;
+    if (id != null &&
+        code == widget.procedimiento.deTexto &&
+        !_modifiedProcs.contains(id)) {
+      // Ignora el eco tardío del contentDebounce de Monaco tras un setText
+      // programático (ej. recarga al cambiar de ambiente).
+      return;
+    }
     if (id != null && !_modifiedProcs.contains(id)) {
       setState(() => _modifiedProcs.add(id));
       widget.onDirtyChanged?.call(true);
@@ -2768,7 +2811,12 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     );
     final doc = _docs[procId];
     if (doc != null) {
-      await _withCtrl((_) => doc.setText(proc.deTexto));
+      _suppressContentChanged = true;
+      try {
+        await _withCtrl((_) => doc.setText(proc.deTexto));
+      } finally {
+        _suppressContentChanged = false;
+      }
     }
     _draftDebounce?.cancel();
     await EditorDraftService.clear(procId, widget.ambiente);

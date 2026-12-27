@@ -24,21 +24,31 @@ class CreateHotfixBranchDialog extends StatefulWidget {
   final void Function([DeployTicket? result])? onClose;
   final bool initiallyCompleted;
 
+  /// Si es `false`, al finalizar la creación muestra un botón para volver al
+  /// invocador (ej. `PushHotfixDialog`) sin anidar un nuevo diálogo de push.
+  final bool allowPushStep;
+
   const CreateHotfixBranchDialog({
     super.key,
     required this.ticket,
     this.onClose,
     this.initiallyCompleted = false,
+    this.allowPushStep = true,
   });
 
   /// Muestra el diálogo usando `showFloatingDialog` para que quede en el overlay superior.
   static Future<DeployTicket?> show(
     BuildContext context, {
     required DeployTicket ticket,
+    bool allowPushStep = true,
   }) {
     return showFloatingDialog<DeployTicket>(
       context,
-      (ctx, close) => CreateHotfixBranchDialog(ticket: ticket, onClose: close),
+      (ctx, close) => CreateHotfixBranchDialog(
+        ticket: ticket,
+        onClose: close,
+        allowPushStep: allowPushStep,
+      ),
       barrierDismissible: false,
     );
   }
@@ -1296,39 +1306,62 @@ class _CreateHotfixBranchDialogState extends State<CreateHotfixBranchDialog> {
                         label: const Text('Crear / Activar Rama'),
                       ),
                     ] else ...[
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: isDark
-                              ? Colors.tealAccent.shade200
-                              : Colors.teal.shade700,
-                          side: BorderSide(
-                            color: isDark
-                                ? Colors.tealAccent.shade200.withValues(
-                                    alpha: 0.5,
-                                  )
-                                : Colors.teal.shade700.withValues(alpha: 0.6),
+                      if (widget.allowPushStep) ...[
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: isDark
+                                ? Colors.tealAccent.shade200
+                                : Colors.teal.shade700,
+                            side: BorderSide(
+                              color: isDark
+                                  ? Colors.tealAccent.shade200.withValues(
+                                      alpha: 0.5,
+                                    )
+                                  : Colors.teal.shade700.withValues(alpha: 0.6),
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
                           ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
+                          onPressed: () => _closeDialog(_completedTicket),
+                          icon: const Icon(
+                            Icons.check_circle_rounded,
+                            size: 18,
                           ),
+                          label: const Text('Listo'),
                         ),
-                        onPressed: () => _closeDialog(_completedTicket),
-                        icon: const Icon(Icons.check_circle_rounded, size: 18),
-                        label: const Text('Listo'),
-                      ),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: Colors.green.shade700,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.green.shade700,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
                           ),
+                          onPressed: () =>
+                              setState(() => _showingPushStep = true),
+                          icon: const Icon(
+                            Icons.cloud_upload_rounded,
+                            size: 18,
+                          ),
+                          label: const Text('Publicar / Push Scripts'),
                         ),
-                        onPressed: () =>
-                            setState(() => _showingPushStep = true),
-                        icon: const Icon(Icons.cloud_upload_rounded, size: 18),
-                        label: const Text('Publicar / Push Scripts'),
-                      ),
+                      ] else
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.teal.shade700,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          onPressed: () => _closeDialog(_completedTicket),
+                          icon: const Icon(
+                            Icons.check_circle_rounded,
+                            size: 18,
+                          ),
+                          label: const Text('Usar esta rama y volver al Push'),
+                        ),
                     ],
                   ],
                 ),

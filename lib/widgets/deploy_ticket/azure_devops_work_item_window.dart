@@ -13,6 +13,8 @@ VoidCallback showAzureDevOpsWorkItemWindow(
   String? title,
   String? ticketDespliegueId,
   List<String> knownStates = const [],
+  int initialTabIndex = 0,
+  bool startLarge = true,
   VoidCallback? onMutated,
   VoidCallback? onOpenLocalTicket,
 }) {
@@ -23,6 +25,8 @@ VoidCallback showAzureDevOpsWorkItemWindow(
       title: title,
       ticketDespliegueId: ticketDespliegueId,
       knownStates: knownStates,
+      initialTabIndex: initialTabIndex,
+      startLarge: startLarge,
       onMutated: onMutated,
       onOpenLocalTicket: onOpenLocalTicket,
       onClose: close,
@@ -35,6 +39,8 @@ class AzureDevOpsWorkItemWindow extends StatefulWidget {
   final String? title;
   final String? ticketDespliegueId;
   final List<String> knownStates;
+  final int initialTabIndex;
+  final bool startLarge;
   final VoidCallback? onMutated;
   final VoidCallback? onOpenLocalTicket;
   final VoidCallback onClose;
@@ -45,6 +51,8 @@ class AzureDevOpsWorkItemWindow extends StatefulWidget {
     this.title,
     this.ticketDespliegueId,
     this.knownStates = const [],
+    this.initialTabIndex = 0,
+    this.startLarge = true,
     this.onMutated,
     this.onOpenLocalTicket,
     required this.onClose,
@@ -80,17 +88,26 @@ class _AzureDevOpsWorkItemWindowState extends State<AzureDevOpsWorkItemWindow> {
   void _ensureInitialGeometry(Size screen) {
     if (_initialized) return;
     _initialized = true;
-    final w = (screen.width - 64).clamp(_minW, 1080.0);
-    final h = (screen.height - 64).clamp(_minH, 800.0);
+    final maxW = (screen.width - 24).clamp(_minW, double.infinity);
+    final maxH = (screen.height - 24).clamp(_minH, double.infinity);
+    final w = widget.startLarge
+        ? (screen.width * 0.94).clamp(_minW, maxW)
+        : (screen.width - 64).clamp(_minW, 1080.0);
+    final h = widget.startLarge
+        ? (screen.height * 0.92).clamp(_minH, maxH)
+        : (screen.height - 64).clamp(_minH, 800.0);
     _winW = w;
     _winH = h;
-    _restoreW = w;
-    _restoreH = h;
+    _restoreW = (screen.width - 64).clamp(_minW, 1080.0);
+    _restoreH = (screen.height - 64).clamp(_minH, 800.0);
     _position = Offset(
       ((screen.width - w) / 2).clamp(12.0, screen.width - 120),
       ((screen.height - h) / 2).clamp(12.0, screen.height - 120),
     );
-    _restorePos = _position;
+    _restorePos = Offset(
+      ((screen.width - _restoreW) / 2).clamp(12.0, screen.width - 120),
+      ((screen.height - _restoreH) / 2).clamp(12.0, screen.height - 120),
+    );
   }
 
   void _toggleMinimize() {
@@ -329,6 +346,7 @@ class _AzureDevOpsWorkItemWindowState extends State<AzureDevOpsWorkItemWindow> {
                           workItemId: widget.workItemId,
                           ticketDespliegueId: widget.ticketDespliegueId,
                           knownStates: widget.knownStates,
+                          initialTabIndex: widget.initialTabIndex,
                           onMutated: widget.onMutated,
                           onOpenLocalTicket: widget.onOpenLocalTicket,
                           isExpandedWindow: true,

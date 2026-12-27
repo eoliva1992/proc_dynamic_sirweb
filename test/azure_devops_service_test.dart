@@ -1277,6 +1277,69 @@ void main() {
         );
       },
     );
+
+    test(
+      'parseAzureDevOpsWorkItemIds soporta ID único, #ID, múltiples IDs, URLs y reporta inválidos',
+      () {
+        final single = parseAzureDevOpsWorkItemIds('339737');
+        expect(single.ids, [339737]);
+        expect(single.invalidTokens, isEmpty);
+
+        final withPrefix = parseAzureDevOpsWorkItemIds('#339737, WI-339740');
+        expect(withPrefix.ids, [339737, 339740]);
+        expect(withPrefix.invalidTokens, isEmpty);
+
+        final mixedAndDedup = parseAzureDevOpsWorkItemIds(
+          'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347025, '
+          '339737; #347025 '
+          'https://dev.azure.com/humanoseguros/SirWeb/_boards/board/t/SirWeb?workitem=347099 '
+          'foo-bar 0',
+        );
+        expect(mixedAndDedup.ids, [347025, 339737, 347099]);
+        expect(mixedAndDedup.invalidTokens, ['foo-bar', '0']);
+
+        final empty = parseAzureDevOpsWorkItemIds('   ');
+        expect(empty.ids, isEmpty);
+        expect(empty.invalidTokens, isEmpty);
+      },
+    );
+
+    test(
+      'resolveAzureDevOpsProjectName resuelve proyecto por campo explícito, areaPath o URL',
+      () {
+        expect(
+          resolveAzureDevOpsProjectName(
+            project: 'SirWeb',
+            areaPath: 'Otro\\Area',
+            url:
+                'https://dev.azure.com/humanoseguros/Tercero/_workitems/edit/1',
+          ),
+          'SirWeb',
+        );
+        expect(
+          resolveAzureDevOpsProjectName(
+            areaPath: r'App_Intermediarios\Backend',
+          ),
+          'App_Intermediarios',
+        );
+        expect(
+          resolveAzureDevOpsProjectName(areaPath: 'PortalWeb/Frontend'),
+          'PortalWeb',
+        );
+        expect(
+          resolveAzureDevOpsProjectName(
+            url:
+                'https://dev.azure.com/humanoseguros/Mi%20Proyecto/_workitems/edit/347025',
+          ),
+          'Mi Proyecto',
+        );
+        expect(
+          resolveAzureDevOpsProjectName(url: 'https://matriz.local/ticket/1'),
+          isNull,
+        );
+        expect(resolveAzureDevOpsProjectName(), isNull);
+      },
+    );
   });
 
   group('Metadata, campos dinámicos y adjuntos', () {

@@ -427,6 +427,40 @@ class DeployTicket {
     );
   }
 
+  /// Serialización completa para caché local (round-trip con [DeployTicket.fromJson]).
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'version': version,
+      'autoriza': autoriza,
+      'url': url,
+      'tipoSolicitud': tipoSolicitud,
+      'numeroSolicitud': numeroSolicitud,
+      'reglasNegocio': reglasNegocio,
+      'procedimientos': procedimientos,
+      'paquetes': paquetes,
+      'funciones': funciones,
+      'sql': sql.map((e) => e.toJson()).toList(),
+      'reverseSql': reverseSql.map((e) => e.toJson()).toList(),
+      'objetos': objetos,
+      'triggers': triggers,
+      'bloqueLogico': bloqueLogico.map((e) => e.toJson()).toList(),
+      'ordenEjecucion': ordenEjecucion.map((e) => e.toJson()).toList(),
+      'noteIds': noteIds,
+      'database': database,
+      'databaseDestino': databaseDestino,
+      'hrEjecucion': hrEjecucion,
+      'rutaDirectorioLocal': rutaDirectorioLocal,
+      'rutaRepositorio': rutaRepositorio,
+      'usuarioCrea': usuarioCrea,
+      'usuarioActualiza': usuarioActualiza,
+      if (fechaCreacion != null)
+        'fechaCreacion': fechaCreacion!.toIso8601String(),
+      if (fechaModificacion != null)
+        'fechaModificacion': fechaModificacion!.toIso8601String(),
+    };
+  }
+
   Map<String, dynamic> toJsonForCreate() {
     String? joinOrNull(List<String> list) =>
         list.isEmpty ? null : list.join(',');

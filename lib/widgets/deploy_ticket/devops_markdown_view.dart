@@ -409,6 +409,9 @@ class DevOpsMarkdownView extends StatefulWidget {
   final double fontSize;
   final double lineHeight;
   final bool selectable;
+  final Color? textColor;
+  final bool shrinkWrapWidth;
+  final bool normalizeHtml;
   final void Function(String url)? onTapLink;
   final DevOpsLocalImageResolver? localImageResolver;
 
@@ -418,6 +421,9 @@ class DevOpsMarkdownView extends StatefulWidget {
     this.fontSize = 12.5,
     this.lineHeight = 1.48,
     this.selectable = true,
+    this.textColor,
+    this.shrinkWrapWidth = false,
+    this.normalizeHtml = true,
     this.onTapLink,
     this.localImageResolver,
   });
@@ -429,6 +435,7 @@ class DevOpsMarkdownView extends StatefulWidget {
 class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
   final List<TapGestureRecognizer> _recognizers = [];
   String? _cachedRawData;
+  bool? _cachedNormalizeHtml;
   String _cachedNormalized = '';
   List<md.Node> _cachedNodes = const [];
 
@@ -441,15 +448,21 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
   @override
   void didUpdateWidget(covariant DevOpsMarkdownView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.data != widget.data) {
+    if (oldWidget.data != widget.data ||
+        oldWidget.normalizeHtml != widget.normalizeHtml) {
       _ensureParsed(widget.data);
     }
   }
 
   void _ensureParsed(String raw) {
-    if (_cachedRawData == raw) return;
+    if (_cachedRawData == raw && _cachedNormalizeHtml == widget.normalizeHtml) {
+      return;
+    }
     _cachedRawData = raw;
-    _cachedNormalized = normalizeDevOpsRichTextToMarkdown(raw);
+    _cachedNormalizeHtml = widget.normalizeHtml;
+    _cachedNormalized = widget.normalizeHtml
+        ? normalizeDevOpsRichTextToMarkdown(raw)
+        : raw.replaceAll('\r\n', '\n').trim();
     if (_cachedNormalized.isEmpty) {
       _cachedNodes = const [];
       return;
@@ -503,7 +516,7 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
     final baseStyle = TextStyle(
       fontSize: widget.fontSize,
       height: widget.lineHeight,
-      color: cs.onSurface,
+      color: widget.textColor ?? cs.onSurface,
     );
 
     final widgets = _buildBlockWidgets(
@@ -514,7 +527,9 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
     );
 
     final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment: widget.shrinkWrapWidth
+          ? CrossAxisAlignment.start
+          : CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: widgets,
     );

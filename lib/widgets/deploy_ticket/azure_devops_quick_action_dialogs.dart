@@ -3115,23 +3115,37 @@ class _AzureDevOpsCommentsDialogState
                 ),
               ),
             )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (!_editorExpanded)
-                  Expanded(
-                    child: Container(
-                      color: isDark
-                          ? const Color(0xFF191A1F)
-                          : cs.surfaceContainerLowest.withValues(alpha: 0.55),
-                      child: _buildChatFeed(cs, isDark),
-                    ),
-                  ),
-                if (_editorExpanded)
-                  Expanded(child: _buildComposerDock(cs, isDark))
-                else
-                  _buildComposerDock(cs, isDark),
-              ],
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                final composerMaxHeight = _editorExpanded
+                    ? constraints.maxHeight
+                    : (constraints.maxHeight * 0.62).clamp(160.0, 340.0);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!_editorExpanded)
+                      Expanded(
+                        child: Container(
+                          color: isDark
+                              ? const Color(0xFF191A1F)
+                              : cs.surfaceContainerLowest.withValues(
+                                  alpha: 0.55,
+                                ),
+                          child: _buildChatFeed(cs, isDark),
+                        ),
+                      ),
+                    if (_editorExpanded)
+                      Expanded(child: _buildComposerDock(cs, isDark))
+                    else
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: composerMaxHeight,
+                        ),
+                        child: _buildComposerDock(cs, isDark),
+                      ),
+                  ],
+                );
+              },
             ),
     );
   }

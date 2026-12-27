@@ -244,5 +244,46 @@ SELECT 1 FROM DUAL;
       );
       expect(find.textContaining('HTML', findRichText: true), findsOneWidget);
     });
+
+    testWidgets(
+      'normalizeHtml: false preserva Markdown GFM incluso cuando menciona etiquetas HTML como <br> o <div>',
+      (tester) async {
+        const aiMarkdown = '''
+## Resumen del análisis
+
+- Campo afectado: `<div>` y `<br>` en el reporte.
+- **Causa raíz**: falta validación.
+
+| Campo | Estado |
+| --- | --- |
+| `CD_DATO` | OK |
+''';
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: DevOpsMarkdownView(
+                  data: aiMarkdown,
+                  normalizeHtml: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Resumen del análisis', findRichText: true),
+          findsOneWidget,
+        );
+        // No debe colapsar los encabezados ni las tablas en texto plano
+        expect(
+          find.textContaining('## Resumen', findRichText: true),
+          findsNothing,
+        );
+        expect(find.byType(Table), findsOneWidget);
+      },
+    );
   });
 }

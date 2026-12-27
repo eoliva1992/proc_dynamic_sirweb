@@ -21,10 +21,12 @@ import '../../services/git_repository_config_service.dart';
 import '../../services/git_service.dart';
 import '../../services/note_service.dart';
 import '../../services/notification_service.dart';
+import '../../services/pinned_items_service.dart';
 import '../../services/tour_service.dart';
 import '../ambiente_selector.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
+import '../copilot/work_item_copilot_dialog.dart';
 import '../floating_window.dart';
 import '../git_repository_config_dialog.dart';
 import '../guided_tour/tour_catalog.dart';
@@ -36,12 +38,14 @@ import 'azure_devops_pases_views.dart';
 import 'azure_devops_quick_action_dialogs.dart';
 import 'azure_devops_upload_ticket_files_dialog.dart';
 import 'azure_devops_work_item_panel.dart';
+import 'azure_devops_work_item_window.dart';
 import 'create_hotfix_branch_dialog.dart';
 import 'create_ticket_folder_dialog.dart';
 import 'deploy_script_config_dialog.dart';
 import 'deploy_ticket_artifact_opener.dart';
 import 'deploy_ticket_card_menu.dart';
 import 'deploy_ticket_editor_dialog.dart';
+import 'deploy_ticket_group_header.dart';
 import 'deploy_ticket_export_progress_dialog.dart';
 import 'deploy_ticket_transfer_dialog.dart';
 import 'devops_project_selector.dart';
@@ -53,7 +57,7 @@ import 'script_code_editor_dialog.dart';
 
 enum DeployTicketViewMode { list, grid }
 
-enum DeployTicketGroupBy { none, devOpsState, destinationEnv }
+enum DeployTicketGroupBy { none, devOpsState, destinationEnv, project }
 
 enum DeployBrowserSection { tickets, devOpsCandidates }
 
@@ -180,10 +184,15 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   int _inspectorTab = 0;
 
   List<DeployTicket> _items = [];
+  List<DeployTicket> _pinnedTickets = [];
+  Set<String> _filteredTicketIds = const {};
+  bool _pinnedSectionCollapsed = false;
+  int _pinnedResolveEpoch = 0;
   bool _loading = true;
   String? _error;
   Set<String> _ticketIdsWithLastPublish = const {};
   final Set<String> _regeneratingPublishTicketIds = <String>{};
+  final Set<String> _collapsedGroups = <String>{};
 
   // Enriquecimiento consolidado de Azure DevOps (no bloqueante)
   Map<String, TicketPaseConsolidado> _consolidatedByTicketId = {};
@@ -514,6 +523,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     final defaultRange = _defaultThreeMonthsRange();
     _fechaDesde = defaultRange.desde;
     _fechaHasta = defaultRange.hasta;
+    PinnedItemsService.ticketIdsListenable.addListener(_onPinnedTicketsChanged);
     _refreshGitConfigCache();
     unawaited(_initAsync());
     _devOpsEventsSub = NotificationService
@@ -533,11 +543,155 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   }
 
   Future<void> _initAsync() async {
-    await _loadPreferences();
+    await Future.wait([_loadPreferences(), PinnedItemsService.load()]);
     if (!mounted) return;
     await _fetchTickets();
     if (!mounted) return;
     unawaited(_verifyAndLoadDevOpsSilently());
+  }
+
+  void _onPinnedTicketsChanged() {
+    if (!mounted) return;
+    unawaited(_resolvePinnedTickets());
+  }
+
+  List<DeployTicket> get _unpinnedItems {
+    if (_pinnedTickets.isEmpty) return _items;
+    final pinnedIds = _pinnedTickets.map((t) => t.id).toSet();
+    return _items.where((t) => !pinnedIds.contains(t.id)).toList();
+  }
+
+  List<DeployTicket> get _visibleTicketsOrder {
+    final pinnedVisible = _pinnedSectionCollapsed
+        ? const <DeployTicket>[]
+        : _pinnedTickets;
+    return [...pinnedVisible, ..._unpinnedItems];
+  }
+
+  List<DeployTicket> get _allKnownTickets => [
+    ..._pinnedTickets,
+    ..._unpinnedItems,
+  ];
+
+  bool _isPinnedOutOfFilter(DeployTicket ticket) {
+    if (_loading && _items.isEmpty) return false;
+    return !_filteredTicketIds.contains(ticket.id);
+  }
+
+  Future<void> _togglePinTicket(DeployTicket ticket) async {
+    if (ticket.id.trim().isEmpty) return;
+    final nowPinned = await PinnedItemsService.toggleTicketPin(ticket);
+    if (!mounted) return;
+    AppToast.info(
+      nowPinned
+          ? 'Ticket ${ticket.numeroSolicitud} anclado'
+          : 'Ticket ${ticket.numeroSolicitud} desanclado',
+    );
+  }
+
+  Future<void> _resolvePinnedTickets() async {
+    final epoch = ++_pinnedResolveEpoch;
+    final pinnedIds = PinnedItemsService.pinnedTicketIds;
+    if (pinnedIds.isEmpty) {
+      if (mounted && _pinnedTickets.isNotEmpty) {
+        setState(() {
+          _pinnedTickets = [];
+          if (_selectedTicket != null &&
+              !_items.any((t) => t.id == _selectedTicket!.id)) {
+            _selectedTicket = _items.firstOrNull;
+          }
+        });
+      }
+      return;
+    }
+
+    final currentById = <String, DeployTicket>{
+      for (final t in _items)
+        if (t.id.isNotEmpty) t.id: t,
+    };
+    final prevPinnedById = <String, DeployTicket>{
+      for (final t in _pinnedTickets)
+        if (t.id.isNotEmpty) t.id: t,
+    };
+
+    // 1) Mostrar inmediatamente desde _items, estado previo o snapshot en caché.
+    final immediate = <DeployTicket>[];
+    final missingIds = <String>[];
+    for (final id in pinnedIds) {
+      final fromFiltered = currentById[id];
+      if (fromFiltered != null) {
+        immediate.add(fromFiltered);
+        unawaited(PinnedItemsService.updateTicketSnapshot(fromFiltered));
+      } else {
+        missingIds.add(id);
+        final fallback =
+            prevPinnedById[id] ?? PinnedItemsService.getTicketSnapshot(id);
+        if (fallback != null) {
+          immediate.add(fallback);
+        }
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _pinnedTickets = immediate;
+        _syncSelectedTicketAfterListChange();
+      });
+    }
+
+    if (missingIds.isEmpty) return;
+
+    // 2) Hidratar en paralelo por ID los anclados que quedaron fuera del filtro.
+    final fetchedById = <String, DeployTicket>{};
+    await Future.wait(
+      missingIds.map((id) async {
+        try {
+          final fresh = await DeployTicketService.instance.getById(id);
+          fetchedById[id] = fresh;
+          unawaited(PinnedItemsService.updateTicketSnapshot(fresh));
+        } catch (_) {
+          // Si falla la carga individual, se conserva el snapshot cacheado.
+        }
+      }),
+    );
+
+    if (!mounted || epoch != _pinnedResolveEpoch) return;
+
+    final refreshedIds = PinnedItemsService.pinnedTicketIds;
+    final resolved = <DeployTicket>[];
+    for (final id in refreshedIds) {
+      final ticket =
+          currentById[id] ??
+          fetchedById[id] ??
+          prevPinnedById[id] ??
+          PinnedItemsService.getTicketSnapshot(id);
+      if (ticket != null) {
+        resolved.add(ticket);
+      }
+    }
+
+    setState(() {
+      _pinnedTickets = resolved;
+      _syncSelectedTicketAfterListChange();
+    });
+    if (fetchedById.isNotEmpty) {
+      unawaited(_refreshLastPublishCache(fetchedById.values.toList()));
+    }
+  }
+
+  void _syncSelectedTicketAfterListChange() {
+    final all = _allKnownTickets;
+    if (_selectedTicket != null) {
+      final match = all.where((t) => t.id == _selectedTicket!.id);
+      _selectedTicket = match.isNotEmpty ? match.first : all.firstOrNull;
+    } else if (_focusedWorkItemId != null) {
+      final matchByWi = all
+          .where((t) => _resolveWorkItemId(t) == _focusedWorkItemId)
+          .firstOrNull;
+      _selectedTicket = matchByWi ?? all.firstOrNull;
+    } else {
+      _selectedTicket = all.firstOrNull;
+    }
   }
 
   Future<void> _verifyAndLoadDevOpsSilently() async {
@@ -880,6 +1034,24 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       return consolidated!.workItemId;
     }
     return extractAzureDevOpsWorkItemId(url: ticket.url);
+  }
+
+  void _openWorkItemCopilot(int workItemId, {DeployTicket? ticket}) {
+    final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    final initialTitle = wi?.title.trim().isNotEmpty == true
+        ? wi!.title
+        : (ticket?.numeroSolicitud.trim().isNotEmpty == true
+              ? ticket!.numeroSolicitud
+              : null);
+    WorkItemCopilotDialog.showForWorkItemId(
+      context,
+      workItemId: workItemId,
+      initialTitle: initialTitle,
+      initialWorkItemType: wi?.workItemType,
+      ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
+          ? ticket.id
+          : null,
+    );
   }
 
   /// Precarga los metadatos de cada `workItemType` distinto (1 solicitud por tipo)
@@ -1325,6 +1497,9 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   @override
   void dispose() {
+    PinnedItemsService.ticketIdsListenable.removeListener(
+      _onPinnedTicketsChanged,
+    );
     _filtersSidebarAnimCtrl.dispose();
     _inspectorAnimCtrl.dispose();
     _devOpsEventsSub?.cancel();
@@ -1550,6 +1725,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           _consolidatedSummary = res;
           _consolidatedByTicketId = consolidatedMap;
           _items = mergedItems;
+          _filteredTicketIds = {
+            for (final t in mergedItems)
+              if (t.id.isNotEmpty) t.id,
+          };
           _page = res.pagina;
           _hasMore = res.tieneSiguiente;
           _hasPrev = res.tienePrevio;
@@ -1557,21 +1736,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           _loadingDevOps = false;
           _lastUpdatedAt = DateTime.now();
 
-          if (_selectedTicket != null) {
-            final match = _items.where((t) => t.id == _selectedTicket!.id);
-            _selectedTicket = match.isNotEmpty
-                ? match.first
-                : _items.firstOrNull;
-          } else if (_focusedWorkItemId != null) {
-            final matchByWi = _items
-                .where((t) => _resolveWorkItemId(t) == _focusedWorkItemId)
-                .firstOrNull;
-            _selectedTicket = matchByWi ?? _items.firstOrNull;
-          } else {
-            _selectedTicket = _items.firstOrNull;
-          }
+          _syncSelectedTicketAfterListChange();
           unawaited(_refreshLastPublishCache(mergedItems));
         });
+        unawaited(_resolvePinnedTickets());
         unawaited(_prefetchWorkItemTypeMetadata(consolidatedMap.values));
         return;
       }
@@ -1592,26 +1760,19 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       if (!mounted) return;
       setState(() {
         _items = result.items;
+        _filteredTicketIds = {
+          for (final t in result.items)
+            if (t.id.isNotEmpty) t.id,
+        };
         _page = result.pagina;
         _hasMore = result.tieneSiguiente;
         _hasPrev = result.tienePrevio;
         _loading = false;
         _lastUpdatedAt = DateTime.now();
 
-        if (_selectedTicket != null) {
-          final match = _items.where((t) => t.id == _selectedTicket!.id);
-          _selectedTicket = match.isNotEmpty ? match.first : _items.firstOrNull;
-        } else {
-          if (_focusedWorkItemId != null) {
-            final matchByWi = _items
-                .where((t) => _resolveWorkItemId(t) == _focusedWorkItemId)
-                .firstOrNull;
-            _selectedTicket = matchByWi ?? _items.firstOrNull;
-          } else {
-            _selectedTicket = _items.firstOrNull;
-          }
-        }
+        _syncSelectedTicketAfterListChange();
       });
+      unawaited(_resolvePinnedTickets());
       unawaited(_fetchDevOpsConsolidation(silent: true));
       unawaited(_refreshLastPublishCache(result.items));
     } on AzureDevOpsApiException catch (e) {
@@ -1761,6 +1922,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     if (confirmed == true) {
       try {
         await DeployTicketService.instance.delete(ticket.id);
+        await PinnedItemsService.unpinTicket(ticket.id);
         AppToast.success(
           'Ticket ${ticket.numeroSolicitud} eliminado correctamente',
         );
@@ -2322,19 +2484,20 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   }
 
   void _moveTicketSelection(int delta) {
+    final visible = _visibleTicketsOrder;
     if (_minimized ||
         _activeSection != DeployBrowserSection.tickets ||
-        _items.isEmpty ||
+        visible.isEmpty ||
         _isTextInputFocused()) {
       return;
     }
     final currentIdx = _selectedTicket == null
         ? -1
-        : _items.indexWhere((t) => t.id == _selectedTicket!.id);
+        : visible.indexWhere((t) => t.id == _selectedTicket!.id);
     final nextIdx = currentIdx < 0
-        ? (delta > 0 ? 0 : _items.length - 1)
-        : (currentIdx + delta).clamp(0, _items.length - 1);
-    final nextTicket = _items[nextIdx];
+        ? (delta > 0 ? 0 : visible.length - 1)
+        : (currentIdx + delta).clamp(0, visible.length - 1);
+    final nextTicket = visible[nextIdx];
     setState(() {
       _selectedTicket = nextTicket;
       _focusedWorkItemId = _resolveWorkItemId(nextTicket);
@@ -2342,13 +2505,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   }
 
   void _openInspectorForSelectedFromKeyboard() {
+    final visible = _visibleTicketsOrder;
     if (_minimized ||
         _activeSection != DeployBrowserSection.tickets ||
-        _items.isEmpty ||
+        visible.isEmpty ||
         _isTextInputFocused()) {
       return;
     }
-    final target = _selectedTicket ?? _items.first;
+    final target = _selectedTicket ?? visible.first;
     _handleTicketTap(target);
   }
 
@@ -3602,33 +3766,128 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                           style: TextStyle(fontSize: 12),
                         ),
                       ),
+                      MenuItemButton(
+                        key: const ValueKey('deploy_tickets_groupby_project'),
+                        leadingIcon: Icon(
+                          Icons.folder_outlined,
+                          size: 15,
+                          color: _groupBy == DeployTicketGroupBy.project
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                        ),
+                        trailingIcon: _groupBy == DeployTicketGroupBy.project
+                            ? Icon(
+                                Icons.check_rounded,
+                                size: 14,
+                                color: cs.primary,
+                              )
+                            : null,
+                        onPressed: () {
+                          setState(
+                            () => _groupBy = DeployTicketGroupBy.project,
+                          );
+                          _savePreference(
+                            _prefKeyGroupBy,
+                            DeployTicketGroupBy.project.name,
+                          );
+                        },
+                        child: const Text(
+                          'Agrupar por proyecto',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
                     ],
-                    builder: (context, menu, _) => IconButton(
-                      key: const ValueKey('deploy_tickets_groupby_btn'),
-                      tooltip: _groupBy == DeployTicketGroupBy.none
+                    builder: (context, menu, _) {
+                      final isGrouped = _groupBy != DeployTicketGroupBy.none;
+                      final tooltip = _groupBy == DeployTicketGroupBy.none
                           ? 'Agrupar tickets'
                           : _groupBy == DeployTicketGroupBy.devOpsState
                           ? 'Agrupado por estado DevOps'
-                          : 'Agrupado por ambiente destino',
-                      icon: Icon(
-                        Icons.workspaces_outline,
-                        size: 16.5,
-                        color: _groupBy != DeployTicketGroupBy.none
-                            ? cs.primary
-                            : cs.onSurfaceVariant,
-                      ),
-                      style: IconButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        minimumSize: const Size(32, 32),
-                        backgroundColor: _groupBy != DeployTicketGroupBy.none
-                            ? cs.primary.withValues(alpha: 0.12)
-                            : null,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
+                          : _groupBy == DeployTicketGroupBy.project
+                          ? 'Agrupado por proyecto'
+                          : 'Agrupado por ambiente destino';
+                      if (!isGrouped) {
+                        return IconButton(
+                          key: const ValueKey('deploy_tickets_groupby_btn'),
+                          tooltip: tooltip,
+                          icon: Icon(
+                            Icons.workspaces_outline,
+                            size: 16.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          style: IconButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            minimumSize: const Size(32, 32),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          onPressed: () =>
+                              menu.isOpen ? menu.close() : menu.open(),
+                        );
+                      }
+                      final activeIcon = _groupBy == DeployTicketGroupBy.project
+                          ? Icons.folder_rounded
+                          : _groupBy == DeployTicketGroupBy.devOpsState
+                          ? Icons.flag_rounded
+                          : Icons.dns_rounded;
+                      final activeLabel =
+                          _groupBy == DeployTicketGroupBy.project
+                          ? 'Proyecto'
+                          : _groupBy == DeployTicketGroupBy.devOpsState
+                          ? 'Estado'
+                          : 'Ambiente';
+                      return Tooltip(
+                        message: tooltip,
+                        child: Material(
+                          color: cs.primary.withValues(
+                            alpha: isDark ? 0.22 : 0.12,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(
+                              color: cs.primary.withValues(
+                                alpha: isDark ? 0.55 : 0.45,
+                              ),
+                              width: 1,
+                            ),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: const ValueKey('deploy_tickets_groupby_btn'),
+                            onTap: () =>
+                                menu.isOpen ? menu.close() : menu.open(),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 5,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(activeIcon, size: 14, color: cs.primary),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    activeLabel,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.arrow_drop_down_rounded,
+                                    size: 16,
+                                    color: cs.primary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                      onPressed: () => menu.isOpen ? menu.close() : menu.open(),
-                    ),
+                      );
+                    },
                   ),
                 if (_viewMode == DeployTicketViewMode.list)
                   IconButton(
@@ -4979,10 +5238,11 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
 
   Widget _buildBody(ColorScheme cs, Color divColor, bool isDark) {
     final Widget mainContent;
+    final hasAnyVisible = _items.isNotEmpty || _pinnedTickets.isNotEmpty;
     final bool canShowInspector =
-        !(_loading && _items.isEmpty) && _error == null && _items.isNotEmpty;
+        !(_loading && !hasAnyVisible) && _error == null && hasAnyVisible;
 
-    if (_loading && _items.isEmpty) {
+    if (_loading && !hasAnyVisible) {
       mainContent = _buildSkeletonLoader(cs, divColor, isDark);
     } else if (_error != null) {
       mainContent = Center(
@@ -5020,7 +5280,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
           ),
         ),
       );
-    } else if (_items.isEmpty) {
+    } else if (!hasAnyVisible) {
       mainContent = Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24.0),
@@ -5390,6 +5650,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       case DeployTicketGroupBy.destinationEnv:
         final dest = ticket.databaseDestino?.trim();
         return (dest != null && dest.isNotEmpty) ? dest : 'PROD';
+      case DeployTicketGroupBy.project:
+        final wi = _consolidatedFor(ticket)?.workItem;
+        return resolveAzureDevOpsProjectName(
+              project: wi?.project,
+              areaPath: wi?.areaPath,
+              url: wi?.webUrl ?? ticket.url,
+            ) ??
+            'Sin proyecto';
     }
   }
 
@@ -5440,102 +5708,220 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     );
   }
 
+  Widget _buildOutOfFilterBadge(bool isDark) {
+    final accent = isDark ? Colors.amber.shade300 : Colors.amber.shade800;
+    return Tooltip(
+      message: 'Este ticket está anclado y no coincide con los filtros actuales',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: isDark ? 0.16 : 0.11),
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(
+            color: accent.withValues(alpha: isDark ? 0.36 : 0.28),
+            width: 0.7,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.push_pin_rounded, size: 10, color: accent),
+            const SizedBox(width: 3),
+            Text(
+              'Fuera de filtro',
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: accent,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPinnedSectionEmptyFilterBanner(
+    ColorScheme cs,
+    Color divColor,
+    bool isDark,
+  ) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 16),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1F222A) : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: divColor, width: 0.9),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.filter_alt_outlined,
+            size: 18,
+            color: cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _hasActiveFilters
+                  ? 'No hay otros tickets que coincidan con los filtros aplicados.'
+                  : 'No hay otros tickets en esta página.',
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ),
+          if (_hasActiveFilters) ...[
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.filter_alt_off_rounded, size: 14),
+              label: const Text('Limpiar Filtros'),
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                textStyle: const TextStyle(fontSize: 11.5),
+              ),
+              onPressed: _clearFilters,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildTicketsList(ColorScheme cs, Color divColor, bool isDark) {
-    if (_groupBy != DeployTicketGroupBy.none) {
+    final pinned = _pinnedTickets;
+    final unpinned = _unpinnedItems;
+    final pinnedAccent = isDark ? Colors.amber.shade400 : Colors.amber.shade700;
+
+    final entries = <Object>[];
+
+    if (pinned.isNotEmpty) {
+      entries.add(('__pinned__', pinned.length, pinned.first));
+      if (!_pinnedSectionCollapsed) {
+        entries.addAll(pinned);
+      }
+    }
+
+    if (unpinned.isEmpty && pinned.isNotEmpty && _items.isEmpty) {
+      entries.add('__empty_filtered__');
+    } else if (_groupBy != DeployTicketGroupBy.none) {
       final grouped = <String, List<DeployTicket>>{};
-      for (final t in _items) {
+      for (final t in unpinned) {
         final label = _groupLabelForTicket(t);
         grouped.putIfAbsent(label, () => []).add(t);
       }
-      final entries = <Object>[];
       for (final entry in grouped.entries) {
+        final collapseKey = '${_groupBy.name}:${entry.key}';
+        final isCollapsed = _collapsedGroups.contains(collapseKey);
         entries.add((entry.key, entry.value.length, entry.value.first));
-        entries.addAll(entry.value);
+        if (!isCollapsed) {
+          entries.addAll(entry.value);
+        }
       }
-
-      return ListView.builder(
-        itemCount: entries.length,
-        itemBuilder: (context, idx) {
-          final item = entries[idx];
-          if (item is (String, int, DeployTicket)) {
-            final (label, count, sample) = item;
-            final accent = _groupBy == DeployTicketGroupBy.devOpsState
-                ? _accentColorForTicket(sample, label)
-                : AmbienteSelector.colorForAmbiente(label);
-            return Container(
-              key: ValueKey('deploy_tickets_group_header_$label'),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-              decoration: BoxDecoration(
-                color: isDark
-                    ? const Color(0xFF23252C)
-                    : cs.surfaceContainerLow,
-                border: Border(
-                  top: idx == 0
-                      ? BorderSide.none
-                      : BorderSide(color: divColor, width: 0.8),
-                  bottom: BorderSide(color: divColor, width: 0.8),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: cs.onSurface,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 1,
-                    ),
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      '$count',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        color: accent,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }
-          final ticket = item as DeployTicket;
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _buildTicketListRow(ticket, idx, cs, divColor, isDark),
-              Divider(height: 1, thickness: 0.8, color: divColor),
-            ],
-          );
-        },
-      );
+    } else {
+      if (pinned.isNotEmpty && unpinned.isNotEmpty) {
+        entries.add('__results_header__');
+      }
+      entries.addAll(unpinned);
     }
 
-    return ListView.separated(
-      itemCount: _items.length,
-      separatorBuilder: (_, _) =>
-          Divider(height: 1, thickness: 0.8, color: divColor),
-      itemBuilder: (context, index) =>
-          _buildTicketListRow(_items[index], index, cs, divColor, isDark),
+    final categoryIcon = _groupBy == DeployTicketGroupBy.project
+        ? Icons.folder_rounded
+        : _groupBy == DeployTicketGroupBy.devOpsState
+        ? Icons.flag_rounded
+        : Icons.dns_rounded;
+
+    return ListView.builder(
+      itemCount: entries.length,
+      itemBuilder: (context, idx) {
+        final item = entries[idx];
+        if (item == '__empty_filtered__') {
+          return _buildPinnedSectionEmptyFilterBanner(cs, divColor, isDark);
+        }
+        if (item == '__results_header__') {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+            child: Row(
+              children: [
+                Text(
+                  'Resultados (${unpinned.length})',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.3,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Divider(height: 1, thickness: 0.8, color: divColor),
+                ),
+              ],
+            ),
+          );
+        }
+        if (item is (String, int, DeployTicket)) {
+          final (label, count, sample) = item;
+          if (label == '__pinned__') {
+            return DeployTicketGroupHeader(
+              headerKey: const ValueKey('pinned_tickets_section_header'),
+              label: 'Anclados',
+              count: count,
+              singularUnit: 'ticket',
+              pluralUnit: 'tickets',
+              accent: pinnedAccent,
+              categoryIcon: Icons.push_pin_rounded,
+              collapsed: _pinnedSectionCollapsed,
+              isFirst: idx == 0,
+              rounded: false,
+              onToggleCollapsed: () {
+                setState(() {
+                  _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
+                });
+              },
+            );
+          }
+          final accent = _groupBy == DeployTicketGroupBy.devOpsState
+              ? _accentColorForTicket(sample, label)
+              : _groupBy == DeployTicketGroupBy.project
+              ? projectGroupAccentColor(label, isDark: isDark)
+              : AmbienteSelector.colorForAmbiente(label);
+          final collapseKey = '${_groupBy.name}:$label';
+          final isCollapsed = _collapsedGroups.contains(collapseKey);
+          return DeployTicketGroupHeader(
+            headerKey: ValueKey('deploy_tickets_group_header_$label'),
+            label: label,
+            count: count,
+            singularUnit: 'ticket',
+            pluralUnit: 'tickets',
+            accent: accent,
+            categoryIcon: categoryIcon,
+            collapsed: isCollapsed,
+            isFirst: idx == 0,
+            rounded: false,
+            onToggleCollapsed: () {
+              setState(() {
+                if (isCollapsed) {
+                  _collapsedGroups.remove(collapseKey);
+                } else {
+                  _collapsedGroups.add(collapseKey);
+                }
+              });
+            },
+          );
+        }
+        final ticket = item as DeployTicket;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildTicketListRow(ticket, idx, cs, divColor, isDark),
+            Divider(height: 1, thickness: 0.8, color: divColor),
+          ],
+        );
+      },
     );
   }
 
@@ -5558,6 +5944,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     final devOpsUrl = wi?.webUrl ?? ticket.url;
     final accentColor = _accentColorForTicket(ticket, wi?.state);
     final menuController = _menuControllerForKey(itemKey);
+    final isPinned = PinnedItemsService.isTicketPinned(ticket.id);
+    final isOutOfFilter = isPinned && _isPinnedOutOfFilter(ticket);
 
     final actionsBar = _buildTicketActionsBar(
       ticket: ticket,
@@ -5586,23 +5974,23 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
             menuController.showAt(event.position);
           }
         },
-        child: Material(
-          color: isSelected
-              ? cs.primary.withValues(alpha: 0.09)
-              : isHovered
-              ? cs.primary.withValues(alpha: 0.035)
-              : Colors.transparent,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border(
-                left: BorderSide(
-                  color: isSelected
-                      ? cs.primary
-                      : accentColor.withValues(alpha: isHovered ? 0.95 : 0.55),
-                  width: 3,
-                ),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(
+                color: isSelected
+                    ? cs.primary
+                    : accentColor.withValues(alpha: isHovered ? 0.95 : 0.55),
+                width: 3,
               ),
             ),
+          ),
+          child: Material(
+            color: isSelected
+                ? cs.primary.withValues(alpha: 0.09)
+                : isHovered
+                ? cs.primary.withValues(alpha: 0.035)
+                : Colors.transparent,
             child: _compactRows
                 ? InkWell(
                     onTap: () => _handleTicketTap(ticket),
@@ -5630,6 +6018,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                             ticket.databaseDestino ?? 'PROD',
                             isDark,
                           ),
+                          if (isOutOfFilter) ...[
+                            const SizedBox(width: 6),
+                            _buildOutOfFilterBadge(isDark),
+                          ],
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
@@ -5692,6 +6084,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                           ticket.databaseDestino ?? 'PROD',
                           isDark,
                         ),
+                        if (isOutOfFilter) _buildOutOfFilterBadge(isDark),
                       ],
                     ),
                     subtitle: Padding(
@@ -5913,7 +6306,40 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (ticket.id.isNotEmpty) ...[
+              Builder(
+                builder: (_) {
+                  final pinned = PinnedItemsService.isTicketPinned(ticket.id);
+                  final pinColor = pinned
+                      ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
+                      : mutedColor;
+                  return IconButton(
+                    key: ValueKey('ticket_pin_btn_${ticket.id}'),
+                    tooltip: pinned ? 'Desanclar ticket' : 'Anclar ticket',
+                    icon: Icon(
+                      pinned
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                      size: iconSize,
+                      color: pinned ? pinColor : tone(pinColor),
+                    ),
+                    onPressed: () => _togglePinTicket(ticket),
+                  );
+                },
+              ),
+              buildDivider(),
+            ],
             // Grupo 1: Azure DevOps y Enlace
+            if (wiId != null)
+              IconButton(
+                tooltip: 'Analizar Work Item #$wiId con Copilot',
+                icon: Icon(
+                  Icons.auto_awesome_rounded,
+                  size: iconSize,
+                  color: tone(cs.primary),
+                ),
+                onPressed: () => _openWorkItemCopilot(wiId, ticket: ticket),
+              ),
             if (wiId != null)
               IconButton(
                 tooltip: 'Cambiar estado Work Item #$wiId',
@@ -5981,6 +6407,13 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
               canPush: _canPushTicket(ticket),
               hasRepository: _resolveRemoteRepoUrl(ticket).isNotEmpty,
               iconSize: iconSize,
+              onAnalyzeWorkItem: wiId != null
+                  ? () => _openWorkItemCopilot(wiId, ticket: ticket)
+                  : null,
+              onTogglePin: ticket.id.isNotEmpty
+                  ? () => _togglePinTicket(ticket)
+                  : null,
+              isPinned: PinnedItemsService.isTicketPinned(ticket.id),
               onCommentWorkItem: wiId != null
                   ? () => _openQuickCommentsDialog(ticket)
                   : null,
@@ -6013,31 +6446,141 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   }
 
   Widget _buildGridView(ColorScheme cs, Color divColor, bool isDark) {
-    return GridView.builder(
-      padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 400,
-        mainAxisExtent: 210,
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 10,
-      ),
-      itemCount: _items.length,
-      itemBuilder: (context, index) {
-        final ticket = _items[index];
-        final itemKey = ticket.id.isNotEmpty
-            ? ticket.id
-            : '${ticket.numeroSolicitud}_$index';
-        final isSelected = _selectedTicket?.id == ticket.id;
-        final isHovered = _hoveredTicketKey == itemKey;
-        final consolidated = _consolidatedFor(ticket);
-        final wi = consolidated?.workItem;
-        final wiId = _resolveWorkItemId(ticket);
-        final isSyncing = _syncingTicketId == ticket.id;
-        final devOpsUrl = wi?.webUrl ?? ticket.url;
-        final accentColor = _accentColorForTicket(ticket, wi?.state);
-        final menuController = _menuControllerForKey(itemKey);
+    final pinned = _pinnedTickets;
+    final unpinned = _unpinnedItems;
+    final pinnedAccent = isDark ? Colors.amber.shade400 : Colors.amber.shade700;
 
-        return MouseRegion(
+    const gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
+      maxCrossAxisExtent: 400,
+      mainAxisExtent: 210,
+      crossAxisSpacing: 10,
+      mainAxisSpacing: 10,
+    );
+
+    if (pinned.isEmpty) {
+      return GridView.builder(
+        padding: const EdgeInsets.all(12),
+        gridDelegate: gridDelegate,
+        itemCount: unpinned.length,
+        itemBuilder: (context, index) => _buildTicketGridCard(
+          unpinned[index],
+          index,
+          cs,
+          divColor,
+          isDark,
+        ),
+      );
+    }
+
+    return CustomScrollView(
+      slivers: [
+        SliverToBoxAdapter(
+          child: DeployTicketGroupHeader(
+            headerKey: const ValueKey('pinned_tickets_section_header'),
+            label: 'Anclados',
+            count: pinned.length,
+            singularUnit: 'ticket',
+            pluralUnit: 'tickets',
+            accent: pinnedAccent,
+            categoryIcon: Icons.push_pin_rounded,
+            collapsed: _pinnedSectionCollapsed,
+            isFirst: true,
+            rounded: false,
+            onToggleCollapsed: () {
+              setState(() {
+                _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
+              });
+            },
+          ),
+        ),
+        if (!_pinnedSectionCollapsed)
+          SliverPadding(
+            padding: const EdgeInsets.all(12),
+            sliver: SliverGrid(
+              gridDelegate: gridDelegate,
+              delegate: SliverChildBuilderDelegate(
+                (context, index) => _buildTicketGridCard(
+                  pinned[index],
+                  index,
+                  cs,
+                  divColor,
+                  isDark,
+                ),
+                childCount: pinned.length,
+              ),
+            ),
+          ),
+        if (unpinned.isEmpty && _items.isEmpty)
+          SliverToBoxAdapter(
+            child: _buildPinnedSectionEmptyFilterBanner(cs, divColor, isDark),
+          )
+        else if (unpinned.isNotEmpty) ...[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Row(
+                children: [
+                  Text(
+                    'Resultados (${unpinned.length})',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.3,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Divider(height: 1, thickness: 0.8, color: divColor),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.all(12),
+            sliver: SliverGrid(
+              gridDelegate: gridDelegate,
+              delegate: SliverChildBuilderDelegate(
+                (context, index) => _buildTicketGridCard(
+                  unpinned[index],
+                  index,
+                  cs,
+                  divColor,
+                  isDark,
+                ),
+                childCount: unpinned.length,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildTicketGridCard(
+    DeployTicket ticket,
+    int index,
+    ColorScheme cs,
+    Color divColor,
+    bool isDark,
+  ) {
+    final itemKey = ticket.id.isNotEmpty
+        ? ticket.id
+        : '${ticket.numeroSolicitud}_$index';
+    final isSelected = _selectedTicket?.id == ticket.id;
+    final isHovered = _hoveredTicketKey == itemKey;
+    final consolidated = _consolidatedFor(ticket);
+    final wi = consolidated?.workItem;
+    final wiId = _resolveWorkItemId(ticket);
+    final isSyncing = _syncingTicketId == ticket.id;
+    final devOpsUrl = wi?.webUrl ?? ticket.url;
+    final accentColor = _accentColorForTicket(ticket, wi?.state);
+    final menuController = _menuControllerForKey(itemKey);
+    final isPinned = PinnedItemsService.isTicketPinned(ticket.id);
+    final isOutOfFilter = isPinned && _isPinnedOutOfFilter(ticket);
+
+    return MouseRegion(
           onEnter: (_) => setState(() => _hoveredTicketKey = itemKey),
           onExit: (_) {
             if (_hoveredTicketKey == itemKey) {
@@ -6129,6 +6672,10 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                               ticket.databaseDestino ?? 'PROD',
                               isDark,
                             ),
+                            if (isOutOfFilter) ...[
+                              const SizedBox(width: 6),
+                              _buildOutOfFilterBadge(isDark),
+                            ],
                             const Spacer(),
                             Icon(
                               Icons.layers_outlined,
@@ -6249,8 +6796,6 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
             ),
           ),
         );
-      },
-    );
   }
 
   int _countArtifacts(DeployTicket t) {
@@ -6319,6 +6864,42 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                     },
                   ),
                 ),
+                if (t != null && t.id.isNotEmpty) ...[
+                  const SizedBox(width: 4),
+                  Builder(
+                    builder: (_) {
+                      final pinned = PinnedItemsService.isTicketPinned(t.id);
+                      return IconButton(
+                        key: const ValueKey('deploy_tickets_inspector_pin_btn'),
+                        tooltip: pinned ? 'Desanclar ticket' : 'Anclar ticket',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          pinned
+                              ? Icons.push_pin_rounded
+                              : Icons.push_pin_outlined,
+                          size: 17,
+                          color: pinned
+                              ? (isDark
+                                    ? Colors.amber.shade400
+                                    : Colors.amber.shade700)
+                              : null,
+                        ),
+                        onPressed: () => _togglePinTicket(t),
+                      );
+                    },
+                  ),
+                ],
+                if (resolvedWorkItemId != null) ...[
+                  const SizedBox(width: 4),
+                  IconButton(
+                    key: const ValueKey('deploy_tickets_inspector_expand_btn'),
+                    tooltip: 'Abrir ticket Azure en modal amplio',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.open_in_full_rounded, size: 17),
+                    onPressed: () =>
+                        _openWorkItemInModal(resolvedWorkItemId, ticket: t),
+                  ),
+                ],
                 const SizedBox(width: 4),
                 IconButton(
                   tooltip: 'Cerrar inspector',
@@ -6410,6 +6991,16 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
               onPressed: () =>
                   _openQuickCommentsForWorkItem(workItemId, ticket: ticket),
             ),
+            const SizedBox(width: 6),
+            _buildInspectorQuickActionChip(
+              key: const ValueKey('inspector_quick_copilot_btn'),
+              icon: Icons.auto_awesome_rounded,
+              color: cs.primary,
+              label: 'Analizar',
+              tooltip: 'Analizar Work Item #$workItemId con Copilot',
+              isDark: isDark,
+              onPressed: () => _openWorkItemCopilot(workItemId, ticket: ticket),
+            ),
           ],
         ),
       ),
@@ -6453,6 +7044,43 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     );
   }
 
+  void _openWorkItemInModal(
+    int workItemId, {
+    DeployTicket? ticket,
+    int initialTabIndex = 0,
+  }) {
+    final consolidated = _consolidatedFor(ticket);
+    final rawTitle = consolidated?.workItem?.title.trim();
+    final fallbackParts = <String>[
+      if (ticket != null && ticket.tipoSolicitud.trim().isNotEmpty)
+        ticket.tipoSolicitud.trim(),
+      if (ticket != null && ticket.numeroSolicitud.trim().isNotEmpty)
+        ticket.numeroSolicitud.trim(),
+    ];
+    final fallbackTitle = fallbackParts.isNotEmpty
+        ? fallbackParts.join(' · ')
+        : null;
+    final title = (rawTitle != null && rawTitle.isNotEmpty)
+        ? rawTitle
+        : fallbackTitle;
+
+    _setInspectorOpen(false);
+    showAzureDevOpsWorkItemWindow(
+      context,
+      workItemId: workItemId,
+      title: title,
+      ticketDespliegueId: ticket?.id,
+      knownStates: _observedDevOpsStates,
+      initialTabIndex: initialTabIndex,
+      onMutated: () {
+        if (!mounted) return;
+        setState(() => _devOpsInspectorRefreshTick++);
+        _fetchDevOpsConsolidation(silent: true, forceRefresh: true);
+      },
+      onOpenLocalTicket: ticket != null ? () => _openEditDialog(ticket) : null,
+    );
+  }
+
   Widget _buildDevOpsInspectorContent(
     DeployTicket? ticket,
     int? workItemId,
@@ -6472,6 +7100,11 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         onOpenLocalTicket: ticket != null
             ? () => _openEditDialog(ticket)
             : null,
+        onExpandToModal: (tabIndex) => _openWorkItemInModal(
+          workItemId,
+          ticket: ticket,
+          initialTabIndex: tabIndex,
+        ),
       );
     }
 

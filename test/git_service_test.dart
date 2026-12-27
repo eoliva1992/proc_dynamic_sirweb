@@ -34,6 +34,84 @@ void main() {
     );
 
     test(
+      'evaluateHotfixBranchForTicket valida pertenencia por número de solicitud ignorando la fecha',
+      () {
+        final date = DateTime(2026, 12, 22);
+
+        // Mismo ticket con fecha distinta -> pertenece al ticket actual, no alerta
+        final sameTicketDiffDate = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'hf_INC330701_260101',
+          numeroSolicitud: 'INC-330701',
+          date: date,
+        );
+        expect(sameTicketDiffDate.belongsToCurrentTicket, isTrue);
+        expect(sameTicketDiffDate.belongsToOtherTicket, isFalse);
+        expect(
+          sameTicketDiffDate.detectedBranchTicketToken,
+          equals('INC330701'),
+        );
+        expect(
+          sameTicketDiffDate.suggestedBranchName,
+          equals('hf_INC330701_261222'),
+        );
+
+        // Case-insensitive -> no alerta
+        final sameTicketLower = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'hf_inc330701_261027',
+          numeroSolicitud: 'INC-330701',
+          date: date,
+        );
+        expect(sameTicketLower.belongsToCurrentTicket, isTrue);
+        expect(sameTicketLower.belongsToOtherTicket, isFalse);
+
+        // Rama hotfix de otro ticket -> alerta y expone token detectado
+        final otherTicket = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'hf_INC999999_261027',
+          numeroSolicitud: 'INC-330701',
+          date: date,
+        );
+        expect(otherTicket.belongsToCurrentTicket, isFalse);
+        expect(otherTicket.belongsToOtherTicket, isTrue);
+        expect(otherTicket.detectedBranchTicketToken, equals('INC999999'));
+        expect(otherTicket.suggestedBranchName, equals('hf_INC330701_261222'));
+
+        // Prefijo origin/ y hotfix/ también se normalizan
+        final remoteOther = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'origin/hf_88888_261201',
+          numeroSolicitud: '12345/ABC',
+          date: date,
+        );
+        expect(remoteOther.belongsToOtherTicket, isTrue);
+        expect(remoteOther.detectedBranchTicketToken, equals('88888'));
+
+        final slashHotfixOther = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'hotfix/99999-fix',
+          numeroSolicitud: '12345',
+          date: date,
+        );
+        expect(slashHotfixOther.belongsToOtherTicket, isTrue);
+        expect(slashHotfixOther.detectedBranchTicketToken, equals('99999'));
+
+        // Rama no-hotfix personalizada -> no se marca como de otro ticket
+        final customBranch = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'feature/ajustes-generales',
+          numeroSolicitud: 'INC-330701',
+          date: date,
+        );
+        expect(customBranch.belongsToOtherTicket, isFalse);
+        expect(customBranch.detectedBranchTicketToken, isNull);
+
+        // Número de solicitud vacío -> no alerta
+        final emptyTicket = GitService.evaluateHotfixBranchForTicket(
+          branchName: 'hf_INC999999_261027',
+          numeroSolicitud: '   ',
+          date: date,
+        );
+        expect(emptyTicket.belongsToOtherTicket, isFalse);
+      },
+    );
+
+    test(
       'parseBranchList unifica locales y remotas, excluye master/main y prioriza rama chequeada',
       () {
         final branches = GitService.parseBranchList(

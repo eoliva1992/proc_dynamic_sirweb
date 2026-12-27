@@ -12,6 +12,7 @@ import 'app_navigator.dart';
 import 'providers/theme_provider.dart';
 import 'screens/main_screen.dart';
 import 'services/app_log.dart';
+import 'services/copilot_config_service.dart';
 import 'services/favorites_service.dart';
 import 'services/file_association_service.dart';
 import 'services/schema_service.dart';
@@ -121,6 +122,7 @@ Future<void> main(List<String> args) async {
       await FavoritesService.load();
       unawaited(ServerConfigService().getBaseUrl());
       unawaited(SchemaService.instance.loadMetadata());
+      unawaited(CopilotConfigService.instance.loadConfig());
       unawaited(FileAssociationService.registerOpenWithIfNeeded());
 
       // Catch any unhandled Flutter framework errors: show on-screen instead of closing

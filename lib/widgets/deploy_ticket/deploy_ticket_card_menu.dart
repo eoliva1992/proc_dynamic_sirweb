@@ -58,12 +58,15 @@ class DeployTicketCardMenu extends StatefulWidget {
   final VoidCallback? onChangeWorkItemState;
   final VoidCallback? onCertifyWorkItem;
   final VoidCallback? onCommentWorkItem;
+  final VoidCallback? onAnalyzeWorkItem;
   final VoidCallback? onUploadFilesToAzure;
   final VoidCallback? onSyncDevOps;
   final bool isSyncing;
   final VoidCallback? onDelete;
   final bool canDelete;
   final String? deleteDisabledReason;
+  final VoidCallback? onTogglePin;
+  final bool isPinned;
   final bool canPush;
   final bool hasRepository;
   final double iconSize;
@@ -86,12 +89,15 @@ class DeployTicketCardMenu extends StatefulWidget {
     this.onChangeWorkItemState,
     this.onCertifyWorkItem,
     this.onCommentWorkItem,
+    this.onAnalyzeWorkItem,
     this.onUploadFilesToAzure,
     this.onSyncDevOps,
     this.isSyncing = false,
     this.onDelete,
     this.canDelete = true,
     this.deleteDisabledReason,
+    this.onTogglePin,
+    this.isPinned = false,
     this.canPush = true,
     this.hasRepository = false,
     this.iconSize = 16,
@@ -205,12 +211,41 @@ class _DeployTicketCardMenuState extends State<DeployTicketCardMenu> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (widget.onTogglePin != null) ...[
+                    _MenuItem(
+                      icon: widget.isPinned
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                      iconColor: widget.isPinned
+                          ? Colors.amber.shade700
+                          : theme.colorScheme.onSurfaceVariant,
+                      label: widget.isPinned
+                          ? 'Desanclar ticket'
+                          : 'Anclar ticket',
+                      onTap: () {
+                        _hideMenu();
+                        widget.onTogglePin!();
+                      },
+                    ),
+                    Divider(height: 10, thickness: 0.8, color: borderColor),
+                  ],
                   if (widget.onChangeWorkItemState != null ||
                       widget.onCertifyWorkItem != null ||
                       widget.onCommentWorkItem != null ||
+                      widget.onAnalyzeWorkItem != null ||
                       widget.onUploadFilesToAzure != null ||
                       widget.onSyncDevOps != null) ...[
                     const _SectionHeader(label: 'AZURE DEVOPS'),
+                    if (widget.onAnalyzeWorkItem != null)
+                      _MenuItem(
+                        icon: Icons.auto_awesome_rounded,
+                        iconColor: theme.colorScheme.primary,
+                        label: 'Analizar Work Item con Copilot',
+                        onTap: () {
+                          _hideMenu();
+                          widget.onAnalyzeWorkItem!();
+                        },
+                      ),
                     if (widget.onUploadFilesToAzure != null)
                       _MenuItem(
                         icon: Icons.cloud_upload_outlined,

@@ -1,5 +1,5 @@
 import 'dart:convert' show jsonEncode;
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter_monaco/flutter_monaco.dart' as fm;
 
@@ -546,6 +546,12 @@ const String _kSnippetNavigatorJs = r'''
 
         // Tab / Shift+Tab
         if (isTab) {
+          var hasAlt = !!(e.altKey || (e.browserEvent && e.browserEvent.altKey));
+          if (hasCtrl || hasAlt) {
+            return;
+          }
+
+          var hasShift = !!(e.shiftKey || (e.browserEvent && e.browserEvent.shiftKey));
           var suggestVisible = isSuggestWidgetVisible();
 
           // Si el menú de sugerencias NO está visible, nos aseguramos de que no autocomplete
@@ -563,18 +569,18 @@ const String _kSnippetNavigatorJs = r'''
             if (nav && nav.placeholders && nav.placeholders.length > 0) {
               e.preventDefault();
               e.stopPropagation();
-              var direction = (e.shiftKey || (e.browserEvent && e.browserEvent.shiftKey)) ? -1 : 1;
-              nav.jump(direction);
+              nav.jump(hasShift ? -1 : 1);
               return;
             }
 
-            // Si no hay snippet ni sugerencias visibles, Tab solo debe insertar sangría / tabulación normal
-            // Si Monaco estuviera intentando aceptar una sugerencia invisible por tabCompletion,
-            // prevenimos y disparamos la acción de tabulación del editor.
+            // Si no hay snippet ni sugerencias visibles:
+            // - Shift+Tab desindenta la selección o la línea actual ('outdent').
+            // - Tab inserta sangría / tabulación normal ('tab').
+            // Prevenimos el evento para evitar que Monaco acepte una sugerencia invisible por tabCompletion.
             e.preventDefault();
             e.stopPropagation();
             try {
-              ed.trigger('keyboard', 'tab', null);
+              ed.trigger('keyboard', hasShift ? 'outdent' : 'tab', null);
             } catch (_) {}
             return;
           }
@@ -609,6 +615,10 @@ const String _kSnippetNavigatorJs = r'''
   } catch (_) {}
 })();
 ''';
+
+/// Script JS inyectado por [installMonacoSnippetNavigator], expuesto solo para pruebas.
+@visibleForTesting
+const String monacoSnippetNavigatorJsForTesting = _kSnippetNavigatorJs;
 
 /// Instala el navegador de snippets en la instancia de Monaco Editor.
 Future<void> installMonacoSnippetNavigator(fm.MonacoController ctrl) async {

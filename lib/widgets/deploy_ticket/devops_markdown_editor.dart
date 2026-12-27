@@ -658,10 +658,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                   ),
           ),
         );
-        if (widget.fillAvailableHeight) {
-          return SingleChildScrollView(child: previewContent);
-        }
-        return previewContent;
+        return SingleChildScrollView(child: previewContent);
       }
 
       final shortcuts = <ShortcutActivator, VoidCallback>{
@@ -1142,7 +1139,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
               if (widget.fillAvailableHeight)
                 Expanded(child: buildBody())
               else
-                buildBody(),
+                Flexible(fit: FlexFit.loose, child: buildBody()),
 
               // Footer opcional (ej. botón Comentar + Notificar)
               if (widget.footer != null) widget.footer!,

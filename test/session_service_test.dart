@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:proc_dynamic_sirweb/models/procedimiento.dart';
+import 'package:proc_dynamic_sirweb/services/editor_draft_service.dart';
 import 'package:proc_dynamic_sirweb/services/session_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/app_tab.dart';
 
@@ -11,6 +12,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     SessionService.setMockPrefs(prefs);
+    EditorDraftService.setMockPrefs(prefs);
   });
 
   group('SessionService', () {
@@ -138,5 +140,67 @@ void main() {
       await SessionService.setRestoreEnabled(false);
       expect(await SessionService.loadSession(), isNull);
     });
+
+    test(
+      'discarding on ambiente switch clears old draft and updates session with new ambiente',
+      () async {
+        const procId = 'RN_CALCULO_PRIMA';
+        const desaServerCode = 'BEGIN /* DESA */ NULL; END;';
+        const desaDirtyCode = 'BEGIN /* DESA MODIFICADO */ NULL; END;';
+        const qaServerCode = 'BEGIN /* QA */ NULL; END;';
+
+        final tab = AppTab(ambiente: 'Desa')
+          ..procedimiento = const Procedimiento(
+            cdProcedimiento: procId,
+            deTexto: desaServerCode,
+            inConfiguracion: 'D',
+            version: 3,
+            stProcedimiento: '1',
+          )
+          ..currentEditorCode = desaDirtyCode
+          ..isDirty = true;
+
+        // Estado inicial: el borrador de Desa está guardado en SharedPreferences.
+        await SessionService.saveSession(tabs: [tab], activeTab: 0);
+        expect(await EditorDraftService.load(procId, 'Desa'), desaDirtyCode);
+
+        // Usuario cambia de ambiente a QA y presiona "Descartar":
+        // 1) Se borra el borrador de Desa.
+        await EditorDraftService.clear(procId, tab.ambiente);
+        tab.isDirty = false;
+        tab.currentEditorCode = null;
+        tab.reloadRevision++;
+        tab.ambiente = 'QA';
+
+        // 2) Se guarda sesión intermedia antes de que llegue la respuesta de QA.
+        await SessionService.saveSession(tabs: [tab], activeTab: 0);
+        expect(await EditorDraftService.load(procId, 'Desa'), isNull);
+        expect(await EditorDraftService.load(procId, 'QA'), isNull);
+
+        // 3) Llega el procedimiento desde QA y se actualiza sesión.
+        tab.procedimiento = const Procedimiento(
+          cdProcedimiento: procId,
+          deTexto: qaServerCode,
+          inConfiguracion: 'D',
+          version: 5,
+          stProcedimiento: '1',
+        );
+        tab.currentEditorCode = qaServerCode;
+        await SessionService.saveSession(tabs: [tab], activeTab: 0);
+
+        // No debe quedar borrador sucio ni en Desa ni en QA.
+        expect(await EditorDraftService.load(procId, 'Desa'), isNull);
+        expect(await EditorDraftService.load(procId, 'QA'), isNull);
+
+        // La sesión persistida refleja QA y el código de QA.
+        final loaded = await SessionService.loadSession();
+        expect(loaded, isNotNull);
+        final restored = loaded!.tabs.single.toAppTab();
+        expect(restored.ambiente, 'QA');
+        expect(restored.isDirty, isFalse);
+        expect(restored.procedimiento?.deTexto, qaServerCode);
+        expect(restored.currentEditorCode, qaServerCode);
+      },
+    );
   });
 }

@@ -209,8 +209,12 @@ abstract final class SessionService {
     if (!enabled) return;
 
     // También aseguramos guardar los borradores activos en EditorDraftService
+    // únicamente cuando el tab tiene cambios sin guardar distintos del servidor.
     for (final tab in tabs) {
-      if (tab.procedimiento != null && tab.currentEditorCode != null) {
+      if (tab.procedimiento != null &&
+          tab.isDirty &&
+          tab.currentEditorCode != null &&
+          tab.currentEditorCode != tab.procedimiento!.deTexto) {
         final procId = tab.procedimiento!.cdProcedimiento;
         await EditorDraftService.save(
           procId,
