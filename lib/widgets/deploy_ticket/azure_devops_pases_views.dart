@@ -2472,11 +2472,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       ),
       child: Row(
         children: [
-          Icon(
-            Icons.filter_alt_outlined,
-            size: 18,
-            color: cs.onSurfaceVariant,
-          ),
+          Icon(Icons.filter_alt_outlined, size: 18, color: cs.onSurfaceVariant),
           const SizedBox(width: 10),
           Expanded(
             child: Text(

@@ -127,10 +127,7 @@ void main() {
             return http.Response(
               jsonEncode({
                 'success': true,
-                'data': {
-                  ...t1,
-                  'autoriza': 'APROB_HIDRATADO',
-                },
+                'data': {...t1, 'autoriza': 'APROB_HIDRATADO'},
               }),
               200,
               headers: {'content-type': 'application/json; charset=utf-8'},
@@ -138,10 +135,11 @@ void main() {
           }
 
           if (req.method == 'GET') {
-            final search = (req.url.queryParameters['busqueda'] ??
-                    req.url.queryParameters['numeroSolicitud'] ??
-                    '')
-                .trim();
+            final search =
+                (req.url.queryParameters['busqueda'] ??
+                        req.url.queryParameters['numeroSolicitud'] ??
+                        '')
+                    .trim();
             final items = (returnEmptyOnList || search == 'NO_MATCH')
                 ? <Map<String, dynamic>>[]
                 : (search == 'SOL-002' ? [t2] : [t1, t2]);

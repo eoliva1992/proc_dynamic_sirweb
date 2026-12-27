@@ -5711,7 +5711,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
   Widget _buildOutOfFilterBadge(bool isDark) {
     final accent = isDark ? Colors.amber.shade300 : Colors.amber.shade800;
     return Tooltip(
-      message: 'Este ticket está anclado y no coincide con los filtros actuales',
+      message:
+          'Este ticket está anclado y no coincide con los filtros actuales',
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
         decoration: BoxDecoration(
@@ -5756,11 +5757,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
       ),
       child: Row(
         children: [
-          Icon(
-            Icons.filter_alt_outlined,
-            size: 18,
-            color: cs.onSurfaceVariant,
-          ),
+          Icon(Icons.filter_alt_outlined, size: 18, color: cs.onSurfaceVariant),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
@@ -6317,9 +6314,7 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                     key: ValueKey('ticket_pin_btn_${ticket.id}'),
                     tooltip: pinned ? 'Desanclar ticket' : 'Anclar ticket',
                     icon: Icon(
-                      pinned
-                          ? Icons.push_pin_rounded
-                          : Icons.push_pin_outlined,
+                      pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
                       size: iconSize,
                       color: pinned ? pinColor : tone(pinColor),
                     ),
@@ -6462,13 +6457,8 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         padding: const EdgeInsets.all(12),
         gridDelegate: gridDelegate,
         itemCount: unpinned.length,
-        itemBuilder: (context, index) => _buildTicketGridCard(
-          unpinned[index],
-          index,
-          cs,
-          divColor,
-          isDark,
-        ),
+        itemBuilder: (context, index) =>
+            _buildTicketGridCard(unpinned[index], index, cs, divColor, isDark),
       );
     }
 
@@ -6581,221 +6571,220 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     final isOutOfFilter = isPinned && _isPinnedOutOfFilter(ticket);
 
     return MouseRegion(
-          onEnter: (_) => setState(() => _hoveredTicketKey = itemKey),
-          onExit: (_) {
-            if (_hoveredTicketKey == itemKey) {
-              setState(() => _hoveredTicketKey = null);
-            }
-          },
-          child: Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: (event) {
-              if (event.buttons == kSecondaryMouseButton) {
-                menuController.showAt(event.position);
-              }
-            },
-            child: Card(
-              elevation: isSelected ? 3 : (isHovered ? 2 : 0.5),
-              clipBehavior: Clip.antiAlias,
+      onEnter: (_) => setState(() => _hoveredTicketKey = itemKey),
+      onExit: (_) {
+        if (_hoveredTicketKey == itemKey) {
+          setState(() => _hoveredTicketKey = null);
+        }
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (event) {
+          if (event.buttons == kSecondaryMouseButton) {
+            menuController.showAt(event.position);
+          }
+        },
+        child: Card(
+          elevation: isSelected ? 3 : (isHovered ? 2 : 0.5),
+          clipBehavior: Clip.antiAlias,
+          color: isSelected
+              ? cs.primary.withValues(alpha: 0.08)
+              : (isDark ? const Color(0xFF22242A) : Colors.white),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(
               color: isSelected
-                  ? cs.primary.withValues(alpha: 0.08)
-                  : (isDark ? const Color(0xFF22242A) : Colors.white),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-                side: BorderSide(
-                  color: isSelected
-                      ? cs.primary
-                      : isHovered
-                      ? accentColor.withValues(alpha: 0.55)
-                      : divColor,
-                  width: isSelected ? 1.4 : 0.8,
+                  ? cs.primary
+                  : isHovered
+                  ? accentColor.withValues(alpha: 0.55)
+                  : divColor,
+              width: isSelected ? 1.4 : 0.8,
+            ),
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => _handleTicketTap(ticket),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(
+                    color: isSelected
+                        ? cs.primary
+                        : accentColor.withValues(
+                            alpha: isHovered ? 0.95 : 0.65,
+                          ),
+                    width: 3,
+                  ),
                 ),
               ),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => _handleTicketTap(ticket),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border(
-                      left: BorderSide(
-                        color: isSelected
-                            ? cs.primary
-                            : accentColor.withValues(
-                                alpha: isHovered ? 0.95 : 0.65,
-                              ),
-                        width: 3,
-                      ),
-                    ),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(5),
-                              decoration: BoxDecoration(
-                                color: cs.primary.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Icon(
-                                Icons.assignment_outlined,
-                                size: 16,
-                                color: cs.primary,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Align(
-                                alignment: Alignment.centerLeft,
-                                child: _buildCopyableTicketNumber(ticket),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 150),
-                              child: _buildTipoSolicitudBadge(
-                                ticket.tipoSolicitud,
-                                isDark,
-                                compact: true,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            _buildEnvFlowPill(
-                              ticket.database ?? 'DESA',
-                              ticket.databaseDestino ?? 'PROD',
-                              isDark,
-                            ),
-                            if (isOutOfFilter) ...[
-                              const SizedBox(width: 6),
-                              _buildOutOfFilterBadge(isDark),
-                            ],
-                            const Spacer(),
-                            Icon(
-                              Icons.layers_outlined,
-                              size: 11.5,
-                              color: Colors.grey.shade500,
-                            ),
-                            const SizedBox(width: 3),
-                            Text(
-                              '${_countArtifacts(ticket)}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Colors.grey,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'v${ticket.version}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Colors.grey,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (consolidated != null || wiId != null) ...[
-                          const SizedBox(height: 6),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            children: [
-                              if (consolidated != null)
-                                DevOpsLinkStatusBadge(
-                                  estadoVinculo: consolidated.estadoVinculo,
-                                  workItemId: consolidated.workItemId,
-                                )
-                              else if (wiId != null)
-                                DevOpsLinkStatusBadge(
-                                  estadoVinculo: 'Vinculado',
-                                  workItemId: wiId,
-                                ),
-                              if (wi != null &&
-                                  (wi.project?.trim().isNotEmpty ?? false))
-                                _buildDevOpsProjectBadge(wi.project!, isDark),
-                              if (wi != null &&
-                                  wi.workItemType.trim().isNotEmpty)
-                                _buildDevOpsWorkItemTypeBadge(
-                                  wi.workItemType,
-                                  isDark,
-                                ),
-                              if (wi != null) DevOpsStateBadge(state: wi.state),
-                            ],
+                        Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: cs.primary.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(6),
                           ),
-                        ],
-                        const SizedBox(height: 6),
-                        Text(
-                          wi != null && wi.title.trim().isNotEmpty
-                              ? wi.title
-                              : 'Autoriza: ${ticket.autoriza.isNotEmpty ? ticket.autoriza : "-"}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: isDark ? Colors.white70 : Colors.black87,
+                          child: Icon(
+                            Icons.assignment_outlined,
+                            size: 16,
+                            color: cs.primary,
                           ),
-                          overflow: TextOverflow.ellipsis,
                         ),
-                        const Spacer(),
-                        Row(
-                          children: [
-                            if (ticket.fechaCreacion != null)
-                              Expanded(
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.calendar_today_outlined,
-                                      size: 11,
-                                      color: Colors.grey.shade500,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Flexible(
-                                      child: Text(
-                                        ticket.fechaCreacion!
-                                            .toLocal()
-                                            .toString()
-                                            .split(' ')
-                                            .first,
-                                        style: const TextStyle(
-                                          fontSize: 10.5,
-                                          color: Colors.grey,
-                                        ),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              )
-                            else
-                              const Spacer(),
-                            _buildTicketActionsBar(
-                              ticket: ticket,
-                              wiId: wiId,
-                              devOpsUrl: devOpsUrl,
-                              isSyncing: isSyncing,
-                              cs: cs,
-                              divColor: divColor,
-                              isDark: isDark,
-                              compact: true,
-                              highlighted: isHovered || isSelected,
-                              menuController: menuController,
-                            ),
-                          ],
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: _buildCopyableTicketNumber(ticket),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 150),
+                          child: _buildTipoSolicitudBadge(
+                            ticket.tipoSolicitud,
+                            isDark,
+                            compact: true,
+                          ),
                         ),
                       ],
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        _buildEnvFlowPill(
+                          ticket.database ?? 'DESA',
+                          ticket.databaseDestino ?? 'PROD',
+                          isDark,
+                        ),
+                        if (isOutOfFilter) ...[
+                          const SizedBox(width: 6),
+                          _buildOutOfFilterBadge(isDark),
+                        ],
+                        const Spacer(),
+                        Icon(
+                          Icons.layers_outlined,
+                          size: 11.5,
+                          color: Colors.grey.shade500,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          '${_countArtifacts(ticket)}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'v${ticket.version}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (consolidated != null || wiId != null) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          if (consolidated != null)
+                            DevOpsLinkStatusBadge(
+                              estadoVinculo: consolidated.estadoVinculo,
+                              workItemId: consolidated.workItemId,
+                            )
+                          else if (wiId != null)
+                            DevOpsLinkStatusBadge(
+                              estadoVinculo: 'Vinculado',
+                              workItemId: wiId,
+                            ),
+                          if (wi != null &&
+                              (wi.project?.trim().isNotEmpty ?? false))
+                            _buildDevOpsProjectBadge(wi.project!, isDark),
+                          if (wi != null && wi.workItemType.trim().isNotEmpty)
+                            _buildDevOpsWorkItemTypeBadge(
+                              wi.workItemType,
+                              isDark,
+                            ),
+                          if (wi != null) DevOpsStateBadge(state: wi.state),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+                    Text(
+                      wi != null && wi.title.trim().isNotEmpty
+                          ? wi.title
+                          : 'Autoriza: ${ticket.autoriza.isNotEmpty ? ticket.autoriza : "-"}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const Spacer(),
+                    Row(
+                      children: [
+                        if (ticket.fechaCreacion != null)
+                          Expanded(
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.calendar_today_outlined,
+                                  size: 11,
+                                  color: Colors.grey.shade500,
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    ticket.fechaCreacion!
+                                        .toLocal()
+                                        .toString()
+                                        .split(' ')
+                                        .first,
+                                    style: const TextStyle(
+                                      fontSize: 10.5,
+                                      color: Colors.grey,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else
+                          const Spacer(),
+                        _buildTicketActionsBar(
+                          ticket: ticket,
+                          wiId: wiId,
+                          devOpsUrl: devOpsUrl,
+                          isSyncing: isSyncing,
+                          cs: cs,
+                          divColor: divColor,
+                          isDark: isDark,
+                          compact: true,
+                          highlighted: isHovered || isSelected,
+                          menuController: menuController,
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
-        );
+        ),
+      ),
+    );
   }
 
   int _countArtifacts(DeployTicket t) {

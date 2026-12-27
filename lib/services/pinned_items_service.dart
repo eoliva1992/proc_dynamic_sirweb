@@ -148,7 +148,9 @@ abstract final class PinnedItemsService {
         final rawIds = decoded['ids'];
         if (rawIds is List) {
           for (final item in rawIds) {
-            final id = item is int ? item : int.tryParse(item?.toString() ?? '');
+            final id = item is int
+                ? item
+                : int.tryParse(item?.toString() ?? '');
             if (id != null && id > 0 && seen.add(id)) {
               ids.add(id);
             }
