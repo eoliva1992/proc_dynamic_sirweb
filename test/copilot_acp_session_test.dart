@@ -65,6 +65,7 @@ CopilotAcpLaunchSpec _makeSpec({
   CopilotReasoningEffort reasoning = CopilotReasoningEffort.auto,
   String? agentName,
   List<String> extraDisabledMcpServers = const <String>[],
+  String assetsSignature = '',
 }) {
   return CopilotAcpLaunchSpec(
     cliPath: 'copilot',
@@ -77,6 +78,7 @@ CopilotAcpLaunchSpec _makeSpec({
     useOperationsContext: true,
     agentName: agentName,
     extraDisabledMcpServers: extraDisabledMcpServers,
+    assetsSignature: assetsSignature,
   );
 }
 
@@ -375,9 +377,24 @@ void main() {
         // Cambio de agente -> SÍ debe reiniciar el proceso ACP.
         await session.sendPrompt(
           prompt: 'P3',
-          spec: _makeSpec(model: 'gpt-5', agentName: 'OtroAgente'),
+          spec: _makeSpec(
+            model: 'gpt-5',
+            agentName: 'OtroAgente',
+            assetsSignature: '.github/skills/a/skill.md:1000',
+          ),
         );
         expect(spawnCount, 2);
+
+        // Cambio en firma de skills (`assetsSignature`) -> SÍ debe reiniciar el proceso ACP.
+        await session.sendPrompt(
+          prompt: 'P4',
+          spec: _makeSpec(
+            model: 'gpt-5',
+            agentName: 'OtroAgente',
+            assetsSignature: '.github/skills/a/skill.md:2000',
+          ),
+        );
+        expect(spawnCount, 3);
 
         await session.dispose();
       },

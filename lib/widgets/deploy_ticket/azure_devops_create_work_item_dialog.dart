@@ -20,6 +20,7 @@ import 'azure_devops_quick_action_dialogs.dart'
     show QuickActionFloatingWindowShell;
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
+import 'devops_mention_utils.dart';
 import 'devops_project_selector.dart';
 
 /// Abre una ventana flotante guiada (wizard de 5 pasos) para crear un nuevo
@@ -252,7 +253,44 @@ class _AzureDevOpsCreateWorkItemDialogState
   // Paso 5 (Confirmación)
   final TextEditingController _customFieldsCtrl = TextEditingController();
   final TextEditingController _comentarioCtrl = TextEditingController();
+  final DevOpsMentionTracker _commentMentionTracker = DevOpsMentionTracker();
   bool _customFieldsVisualMode = false;
+
+  List<AzureDevOpsIdentity> get _localMentionSuggestions {
+    final extras = <AzureDevOpsIdentity>[];
+    final assigned = _assignedToCtrl.text.trim();
+    if (assigned.isNotEmpty) {
+      extras.add(
+        AzureDevOpsIdentity(
+          displayName: assigned,
+          uniqueName: assigned.contains('@') ? assigned : null,
+        ),
+      );
+    }
+    for (final recent in _recentAssignedTo) {
+      final clean = recent.trim();
+      if (clean.isEmpty) continue;
+      extras.add(
+        AzureDevOpsIdentity(
+          displayName: clean,
+          uniqueName: clean.contains('@') ? clean : null,
+        ),
+      );
+    }
+    return buildLocalMentionsFromWorkItem(
+      summary: _parentPreview?.summary,
+      comments: _parentPreview?.comments ?? const [],
+      extra: extras,
+    );
+  }
+
+  Future<List<AzureDevOpsIdentity>> _searchMentions(String query) {
+    return AzureDevOpsService.instance.searchIdentities(
+      query: query,
+      project: _effectiveProject,
+    );
+  }
+
   final List<_CustomFieldRow> _customFieldRows = [];
   int _customFieldRowSeq = 0;
   bool _syncingCustomFields = false;
@@ -1331,6 +1369,10 @@ class _AzureDevOpsCreateWorkItemDialogState
         (fileName: clipImg.fileName, bytes: clipImg.bytes),
       ]);
       AppToast.success('Imagen "${clipImg.fileName}" agregada a adjuntos.');
+    } on ClipboardImageException catch (e) {
+      if (mounted) {
+        AppToast.warning(e.message);
+      }
     } catch (e) {
       AppToast.error(
         'No se pudo leer la imagen del portapapeles: ${e.toString().replaceFirst('Exception: ', '')}',
@@ -1809,9 +1851,13 @@ class _AzureDevOpsCreateWorkItemDialogState
     final htmlDesc = (rawDesc.isEmpty || descDraftUris.isNotEmpty)
         ? null
         : markdownToDevOpsHtml(rawDesc);
-    final initialComment = (rawComment.isEmpty || commentDraftUris.isNotEmpty)
+    final outgoingComment = _commentMentionTracker.applyToOutgoingText(
+      rawComment,
+    );
+    final initialComment =
+        (outgoingComment.isEmpty || commentDraftUris.isNotEmpty)
         ? null
-        : rawComment;
+        : outgoingComment;
 
     final effectivePriority =
         (_supportsPriority &&
@@ -1955,7 +2001,7 @@ class _AzureDevOpsCreateWorkItemDialogState
         }
         try {
           final resolvedComment = _replaceDraftImageUris(
-            rawComment,
+            outgoingComment,
             uploadedUrlByDraftUri,
           );
           await AzureDevOpsService.instance.agregarComentario(
@@ -4169,16 +4215,19 @@ class _AzureDevOpsCreateWorkItemDialogState
             title: 'Comentario inicial en historial (opcional)',
             referenceName: 'comentario',
             helperText:
-                'Soporta Markdown, pegar imágenes con Ctrl+V y arrastrar imágenes. Se publicará al crear el Work Item.',
+                'Soporta Markdown, @menciones, pegar imágenes con Ctrl+V y arrastrar imágenes. Se publicará al crear el Work Item.',
             controller: _comentarioCtrl,
             hintText:
-                'Nota opcional para registrar en el historial al crear el Work Item...',
+                'Nota opcional para registrar en el historial al crear el Work Item (@ para mencionar)...',
             icon: Icons.comment_outlined,
             startInPreviewWhenNotEmpty: false,
             minLines: 3,
             maxLines: 6,
             onUploadImage: _registerDraftInlineImage,
             localImageResolver: _resolveDraftInlineImage,
+            onSearchMentions: _searchMentions,
+            suggestedMentions: _localMentionSuggestions,
+            mentionTracker: _commentMentionTracker,
           ),
           const SizedBox(height: 14),
           Material(

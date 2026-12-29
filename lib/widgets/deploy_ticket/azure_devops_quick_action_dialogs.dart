@@ -16,6 +16,7 @@ import '../floating_window.dart'
 import 'azure_devops_auth_dialog.dart';
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
+import 'devops_mention_utils.dart';
 import 'mesa_ayuda_closure_dialog.dart';
 
 /// Abre una ventana flotante rápida para cambiar el estado de un Work Item de
@@ -23,6 +24,7 @@ import 'mesa_ayuda_closure_dialog.dart';
 Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsStateChangeDialog(
   BuildContext context, {
   required int workItemId,
+  String? project,
   String? ticketDespliegueId,
   String? initialState,
   String? workItemTitle,
@@ -34,6 +36,7 @@ Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsStateChangeDialog(
     context,
     (ctx, close) => _AzureDevOpsStateChangeDialog(
       workItemId: workItemId,
+      project: project,
       ticketDespliegueId: ticketDespliegueId,
       initialState: initialState,
       workItemTitle: workItemTitle,
@@ -720,6 +723,7 @@ Future<String?> _uploadQuickInlineImage({
 
 class _AzureDevOpsStateChangeDialog extends StatefulWidget {
   final int workItemId;
+  final String? project;
   final String? ticketDespliegueId;
   final String? initialState;
   final String? workItemTitle;
@@ -730,6 +734,7 @@ class _AzureDevOpsStateChangeDialog extends StatefulWidget {
 
   const _AzureDevOpsStateChangeDialog({
     required this.workItemId,
+    this.project,
     this.ticketDespliegueId,
     this.initialState,
     this.workItemTitle,
@@ -749,6 +754,21 @@ class _AzureDevOpsStateChangeDialogState
   final TextEditingController _estadoCtrl = TextEditingController();
   final TextEditingController _motivoCtrl = TextEditingController();
   final TextEditingController _comentarioCtrl = TextEditingController();
+  final DevOpsMentionTracker _mentionTracker = DevOpsMentionTracker();
+
+  List<AzureDevOpsIdentity> get _localMentionSuggestions =>
+      buildLocalMentionsFromWorkItem(
+        summary: _detail?.summary,
+        comments: _detail?.comments ?? const [],
+      );
+
+  Future<List<AzureDevOpsIdentity>> _searchMentions(String query) {
+    final project = _detail?.summary.project ?? widget.project;
+    return AzureDevOpsService.instance.searchIdentities(
+      query: query,
+      project: project,
+    );
+  }
 
   bool _loading = true;
   bool _submitting = false;
@@ -780,9 +800,13 @@ class _AzureDevOpsStateChangeDialogState
   void initState() {
     super.initState();
     _estadoCtrl.text = (widget.initialState ?? '').trim();
-    _metadata = AzureDevOpsService.instance.getCachedMetadataForType(
-      widget.workItemType,
-    );
+    final cleanProject = (widget.project ?? '').trim();
+    if (cleanProject.isNotEmpty) {
+      _metadata = AzureDevOpsService.instance.getCachedMetadataForType(
+        widget.workItemType,
+        project: cleanProject,
+      );
+    }
     _loadData();
   }
 
@@ -811,11 +835,33 @@ class _AzureDevOpsStateChangeDialogState
                 .catchError((_) => null);
 
       final detail = await detailFuture;
-      final meta =
-          await metaFuture ??
-          AzureDevOpsService.instance.getCachedMetadataForType(
-            detail.summary.workItemType,
+      var meta = await metaFuture;
+
+      final resolvedProject =
+          (detail.summary.project?.trim().isNotEmpty == true
+              ? detail.summary.project!.trim()
+              : null) ??
+          (detail.summary.areaPath?.split('\\').first.trim().isNotEmpty == true
+              ? detail.summary.areaPath!.split('\\').first.trim()
+              : null) ??
+          (widget.project?.trim().isNotEmpty == true
+              ? widget.project!.trim()
+              : null);
+
+      if ((meta == null || meta.states.isEmpty) &&
+          detail.summary.workItemType.trim().isNotEmpty) {
+        try {
+          meta = await AzureDevOpsService.instance.getWorkItemTypeMetadata(
+            workItemType: detail.summary.workItemType,
+            project: resolvedProject,
           );
+        } catch (_) {
+          meta ??= AzureDevOpsService.instance.getCachedMetadataForType(
+            detail.summary.workItemType,
+            project: resolvedProject,
+          );
+        }
+      }
       if (!mounted) return;
       setState(() {
         _detail = detail;
@@ -869,11 +915,20 @@ class _AzureDevOpsStateChangeDialogState
       result.add(opt);
     }
 
-    if (_metadata != null) {
-      for (final st in _metadata!.states) {
+    final metadataStates = _metadata?.states ?? const [];
+    if (metadataStates.isNotEmpty) {
+      // Cuando tenemos metadatos del tipo/proyecto real del Work Item,
+      // mostrar EXCLUSIVAMENTE los estados válidos del proyecto + estado actual
+      // (sin mezclar `knownStates` de otros proyectos).
+      for (final st in metadataStates) {
         addOption(st);
       }
+      if (currentState.trim().isNotEmpty) {
+        addOption(AzureDevOpsWorkItemStateOption(name: currentState.trim()));
+      }
+      return result;
     }
+
     if (currentState.trim().isNotEmpty) {
       addOption(AzureDevOpsWorkItemStateOption(name: currentState.trim()));
     }
@@ -1047,7 +1102,7 @@ class _AzureDevOpsStateChangeDialogState
             : _motivoCtrl.text.trim(),
         comentario: _comentarioCtrl.text.trim().isEmpty
             ? null
-            : _comentarioCtrl.text.trim(),
+            : _mentionTracker.applyToOutgoingText(_comentarioCtrl.text.trim()),
         expectedRev: expectedRev,
         notificarInvolucrados: _notificar,
       );
@@ -1458,7 +1513,7 @@ class _AzureDevOpsStateChangeDialogState
                   icon: Icons.chat_bubble_outline_rounded,
                   controller: _comentarioCtrl,
                   hintText:
-                      'Escribe el contexto del cambio de estado en Markdown (Ctrl+V o arrastra imágenes)...',
+                      'Escribe el contexto del cambio de estado en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
                   emptyPreviewText:
                       'Sin comentario para este cambio de estado.',
                   startInPreviewWhenNotEmpty: false,
@@ -1476,6 +1531,9 @@ class _AzureDevOpsStateChangeDialogState
                     bytes: bytes,
                     project: _detail?.summary.project,
                   ),
+                  onSearchMentions: _searchMentions,
+                  suggestedMentions: _localMentionSuggestions,
+                  mentionTracker: _mentionTracker,
                   onChanged: () => setState(() {}),
                 ),
               ),
@@ -1722,7 +1780,7 @@ class _AzureDevOpsStateChangeDialogState
                       icon: Icons.chat_bubble_outline_rounded,
                       controller: _comentarioCtrl,
                       hintText:
-                          'Escribe el contexto del cambio de estado en Markdown (Ctrl+V o arrastra imágenes)...',
+                          'Escribe el contexto del cambio de estado en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
                       emptyPreviewText:
                           'Sin comentario para este cambio de estado.',
                       startInPreviewWhenNotEmpty: false,
@@ -1740,6 +1798,9 @@ class _AzureDevOpsStateChangeDialogState
                             bytes: bytes,
                             project: _detail?.summary.project,
                           ),
+                      onSearchMentions: _searchMentions,
+                      suggestedMentions: _localMentionSuggestions,
+                      mentionTracker: _mentionTracker,
                       onChanged: () => setState(() {}),
                     ),
                   ],
@@ -2326,6 +2387,20 @@ class _AzureDevOpsCommentsDialogState
     extends State<_AzureDevOpsCommentsDialog> {
   final _comentarioCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
+  final DevOpsMentionTracker _mentionTracker = DevOpsMentionTracker();
+
+  List<AzureDevOpsIdentity> get _localMentionSuggestions =>
+      buildLocalMentionsFromWorkItem(
+        summary: _detail?.summary,
+        comments: _detail?.comments ?? const [],
+      );
+
+  Future<List<AzureDevOpsIdentity>> _searchMentions(String query) {
+    return AzureDevOpsService.instance.searchIdentities(
+      query: query,
+      project: _detail?.summary.project,
+    );
+  }
 
   bool _loading = true;
   bool _submitting = false;
@@ -2415,7 +2490,8 @@ class _AzureDevOpsCommentsDialogState
     }
     setState(() => _submitting = true);
     try {
-      final htmlComment = markdownToDevOpsHtml(text);
+      final textWithMentions = _mentionTracker.applyToOutgoingText(text);
+      final htmlComment = markdownToDevOpsHtml(textWithMentions);
       final created = await AzureDevOpsService.instance.agregarComentario(
         widget.workItemId,
         comentario: htmlComment,
@@ -2424,6 +2500,7 @@ class _AzureDevOpsCommentsDialogState
       );
       if (!mounted) return;
       _comentarioCtrl.clear();
+      _mentionTracker.clear();
       _didMutate = true;
       _editorExpanded = false;
       widget.onMutated?.call();
@@ -2992,7 +3069,7 @@ class _AzureDevOpsCommentsDialogState
         icon: Icons.add_comment_outlined,
         controller: _comentarioCtrl,
         hintText:
-            'Escribe un comentario en Markdown (Ctrl+Enter para enviar)...',
+            'Escribe un comentario en Markdown (@ para mencionar, Ctrl+Enter para enviar)...',
         minLines: _editorExpanded ? 6 : 2,
         maxLines: _editorExpanded ? 14 : 4,
         fillAvailableHeight: _editorExpanded,
@@ -3008,6 +3085,9 @@ class _AzureDevOpsCommentsDialogState
           bytes: bytes,
           project: _detail?.summary.project,
         ),
+        onSearchMentions: _searchMentions,
+        suggestedMentions: _localMentionSuggestions,
+        mentionTracker: _mentionTracker,
         onChanged: () => setState(() {}),
         footer: footerRow,
       ),

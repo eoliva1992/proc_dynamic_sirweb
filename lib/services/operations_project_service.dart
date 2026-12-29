@@ -348,6 +348,120 @@ class OperationsProjectService {
     return snapshot;
   }
 
+  /// Calcula de forma liviana (solo `stat` / `lastModified`, sin leer el
+  /// contenido de los archivos) la firma de activos de IA en [rootPath].
+  ///
+  /// El formato coincide exactamente con [OperationsProjectSnapshot.assetsSignature],
+  /// permitiendo detectar ediciones, altas o bajas de skills, agentes o
+  /// instrucciones en disco en pocos milisegundos.
+  Future<String> computeAssetsSignature(String rootPath) async {
+    final trimmed = rootPath.trim();
+    if (trimmed.isEmpty) return 'missing';
+    final rootDir = Directory(trimmed);
+    if (!await rootDir.exists()) return 'missing';
+
+    final sep = Platform.pathSeparator;
+    final githubDir = Directory('${rootDir.path}$sep.github');
+    final dotAgentsSkillsDir = Directory(
+      '${rootDir.path}$sep.agents${sep}skills',
+    );
+    final entries = <String>[];
+
+    if (await githubDir.exists()) {
+      final copilotInstrFile = File(
+        '${githubDir.path}${sep}copilot-instructions.md',
+      );
+      if (await copilotInstrFile.exists()) {
+        final stat = await copilotInstrFile.lastModified();
+        entries.add(
+          '.github/copilot-instructions.md:${stat.millisecondsSinceEpoch}',
+        );
+      }
+
+      final instrDir = Directory('${githubDir.path}${sep}instructions');
+      if (await instrDir.exists()) {
+        final files = await _listMarkdownFiles(
+          instrDir,
+          suffix: '.instructions.md',
+        );
+        for (final f in files) {
+          final fileName = _fileName(f.path);
+          final stat = await f.lastModified();
+          entries.add(
+            '.github/instructions/${fileName.toLowerCase()}:${stat.millisecondsSinceEpoch}',
+          );
+        }
+      }
+
+      final agentsDir = Directory('${githubDir.path}${sep}agents');
+      if (await agentsDir.exists()) {
+        final files = await _listMarkdownFiles(agentsDir, suffix: '.agent.md');
+        for (final f in files) {
+          final fileName = _fileName(f.path);
+          final stat = await f.lastModified();
+          entries.add(
+            '.github/agents/${fileName.toLowerCase()}:${stat.millisecondsSinceEpoch}',
+          );
+        }
+      }
+    }
+
+    final seenSkillPaths = <String>{};
+    await _collectSkillSignatureEntries(
+      skillsDir: Directory('${githubDir.path}${sep}skills'),
+      relativePrefix: '.github/skills',
+      seenNormalizedPaths: seenSkillPaths,
+      out: entries,
+    );
+    await _collectSkillSignatureEntries(
+      skillsDir: dotAgentsSkillsDir,
+      relativePrefix: '.agents/skills',
+      seenNormalizedPaths: seenSkillPaths,
+      out: entries,
+    );
+
+    entries.sort();
+    return entries.join('|');
+  }
+
+  static Future<void> _collectSkillSignatureEntries({
+    required Directory skillsDir,
+    required String relativePrefix,
+    required Set<String> seenNormalizedPaths,
+    required List<String> out,
+  }) async {
+    if (!await skillsDir.exists()) return;
+    final rootPrefix = skillsDir.path.replaceAll('\\', '/');
+    await for (final entity in skillsDir.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is! File) continue;
+      final normalized = entity.path.replaceAll('\\', '/');
+      final lower = normalized.toLowerCase();
+      final nameLower = _fileName(normalized).toLowerCase();
+      final relInside = normalized.length > rootPrefix.length
+          ? normalized
+                .substring(rootPrefix.length)
+                .replaceFirst(RegExp(r'^/+'), '')
+          : _fileName(normalized);
+      final isDirectChild = !relInside.contains('/');
+      final isSkillFile =
+          nameLower == 'skill.md' ||
+          lower.endsWith('.skill.md') ||
+          (isDirectChild && lower.endsWith('.md'));
+      if (!isSkillFile) continue;
+
+      final dedupKey = lower;
+      if (!seenNormalizedPaths.add(dedupKey)) continue;
+      final relPath = '$relativePrefix/$relInside'.toLowerCase();
+      try {
+        final stat = await entity.lastModified();
+        out.add('$relPath:${stat.millisecondsSinceEpoch}');
+      } catch (_) {}
+    }
+  }
+
   static Future<void> _scanSkillsDirectory({
     required Directory skillsDir,
     required String relativePrefix,

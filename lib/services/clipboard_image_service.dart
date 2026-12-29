@@ -1,5 +1,6 @@
 import 'dart:io';
-import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
 
 /// Imagen leída desde el portapapeles del sistema operativo.
 class ClipboardImagePayload {
@@ -9,22 +10,40 @@ class ClipboardImagePayload {
   const ClipboardImagePayload({required this.fileName, required this.bytes});
 }
 
-/// Servicio ligero para leer imágenes del portapapeles en Windows (capturas de
-/// pantalla o imágenes copiadas) sin agregar plugins nativos adicionales.
-///
-/// Usa PowerShell con `System.Windows.Forms.Clipboard.GetImage()` exportando a
-/// un archivo PNG temporal en [Directory.systemTemp]. En plataformas no Windows
-/// o cuando el portapapeles no contiene una imagen retorna `null`.
+/// Error controlado al leer una imagen desde el portapapeles (por ejemplo,
+/// cuando la imagen supera el tamaño máximo permitido).
+class ClipboardImageException implements Exception {
+  final String code;
+  final String message;
+
+  const ClipboardImageException({required this.code, required this.message});
+
+  @override
+  String toString() => message;
+}
+
+/// Servicio para detectar y leer imágenes del portapapeles en Windows
+/// (capturas de pantalla, imágenes copiadas de navegadores/Teams o archivos de
+/// imagen copiados desde el Explorador) usando el canal nativo Win32
+/// `sirweb/clipboard_image` sin lanzar PowerShell ni crear archivos temporales.
 class ClipboardImageService {
   ClipboardImageService._();
 
-  static Future<ClipboardImagePayload?> Function()? _testReader;
+  static const MethodChannel _channel = MethodChannel('sirweb/clipboard_image');
 
-  /// Permite inyectar un lector determinístico en pruebas unitarias / widget.
+  static Future<ClipboardImagePayload?> Function()? _testReader;
+  static Future<bool> Function()? _testHasImageReader;
+
+  /// Permite inyectar un lector determinístico de imágenes en pruebas.
   static void setImageReaderForTesting(
     Future<ClipboardImagePayload?> Function()? reader,
   ) {
     _testReader = reader;
+  }
+
+  /// Permite inyectar una detección determinística de `hasImage()` en pruebas.
+  static void setHasImageReaderForTesting(Future<bool> Function()? reader) {
+    _testHasImageReader = reader;
   }
 
   /// Genera un nombre único sugerido para una imagen pegada.
@@ -34,113 +53,105 @@ class ClipboardImageService {
     return 'captura_${dt.year}${p2(dt.month)}${p2(dt.day)}_${p2(dt.hour)}${p2(dt.minute)}${p2(dt.second)}.png';
   }
 
+  /// Verifica de forma instantánea (sin extraer bytes ni codificar PNG) si el
+  /// portapapeles contiene una imagen real (stream PNG/JPEG, DIB/Bitmap o
+  /// archivo de imagen en `CF_HDROP`).
+  ///
+  /// Lanza [ClipboardImageException] con código `CHANNEL_UNAVAILABLE` si el
+  /// canal nativo Win32 no está registrado (p. ej. falta recompilar/reiniciar
+  /// el binario Windows). En plataformas no Windows retorna `false`.
+  static Future<bool> hasImage() async {
+    if (_testHasImageReader != null) {
+      return _testHasImageReader!();
+    }
+    if (_testReader != null) {
+      // Compatibilidad con pruebas existentes que solo inyectan `_testReader`.
+      return true;
+    }
+    if (!Platform.isWindows) return false;
+
+    try {
+      final result = await _channel
+          .invokeMethod<bool>('hasImage')
+          .timeout(const Duration(seconds: 2));
+      return result ?? false;
+    } on MissingPluginException {
+      throw const ClipboardImageException(
+        code: 'CHANNEL_UNAVAILABLE',
+        message:
+            'El módulo nativo de portapapeles no está disponible en esta sesión. Reinicia/recompila la aplicación Windows.',
+      );
+    } on PlatformException catch (e) {
+      if (e.code == 'CLIPBOARD_BUSY') {
+        throw ClipboardImageException(
+          code: e.code,
+          message:
+              e.message ??
+              'El portapapeles está ocupado por otra aplicación. Intenta pegar de nuevo.',
+        );
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Intenta leer una imagen del portapapeles. Retorna `null` si el
-  /// portapapeles no contiene una imagen o si la operación falla.
+  /// portapapeles no contiene una imagen o si la operación falla de forma
+  /// genérica. Lanza [ClipboardImageException] si el canal nativo reporta un
+  /// error controlado (`IMAGE_TOO_LARGE`, `CLIPBOARD_BUSY`,
+  /// `CHANNEL_UNAVAILABLE`).
   ///
   /// Soporta en orden de prioridad:
-  /// 1. Stream `'PNG'` (`Clipboard.ContainsData('PNG')` — usado por Snipping
-  ///    Tool, navegadores y Teams; conserva transparencia y evita fallos de DIB).
-  /// 2. Imagen bitmap/DIB estándar (`Clipboard.ContainsImage()`).
-  /// 3. Archivo de imagen copiado desde el Explorador (`CF_HDROP` /
-  ///    `ContainsFileDropList()`).
-  ///
-  /// Reintenta hasta 3 veces si otra aplicación mantiene momentáneamente
-  /// bloqueado el portapapeles de Windows.
+  /// 1. Stream `'PNG'` / `'image/png'` (usado por Snipping Tool, navegadores y
+  ///    Teams; conserva transparencia y evita pérdidas de conversión).
+  /// 2. Imagen bitmap/DIB estándar (`CF_DIBV5`, `CF_DIB`, `CF_BITMAP`)
+  ///    codificada en memoria a PNG mediante GDI+.
+  /// 3. Stream `'JFIF'` / `'image/jpeg'` como respaldo.
+  /// 4. Archivo de imagen copiado desde el Explorador (`CF_HDROP`).
   static Future<ClipboardImagePayload?> readImage() async {
     if (_testReader != null) {
       return _testReader!();
     }
     if (!Platform.isWindows) return null;
 
-    final stamp = DateTime.now().microsecondsSinceEpoch;
-    final tempFile = File(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}sirweb_clip_$stamp.png',
-    );
-    final escapedPath = tempFile.path.replaceAll("'", "''");
-    final script =
-        "\$ErrorActionPreference = 'Stop'; "
-        "Add-Type -AssemblyName System.Windows.Forms; "
-        "Add-Type -AssemblyName System.Drawing; "
-        "\$saved = \$false; "
-        "\$origName = ''; "
-        "for (\$attempt = 0; \$attempt -lt 3 -and -not \$saved; \$attempt++) { "
-        "  try { "
-        "    if ([System.Windows.Forms.Clipboard]::ContainsData('PNG')) { "
-        "      \$data = [System.Windows.Forms.Clipboard]::GetData('PNG'); "
-        "      if (\$data -is [System.IO.MemoryStream]) { "
-        "        [System.IO.File]::WriteAllBytes('$escapedPath', \$data.ToArray()); "
-        "        \$data.Dispose(); "
-        "        \$saved = \$true; "
-        "      } elseif (\$data -is [byte[]]) { "
-        "        [System.IO.File]::WriteAllBytes('$escapedPath', \$data); "
-        "        \$saved = \$true; "
-        "      } "
-        "    } "
-        "    if (-not \$saved -and [System.Windows.Forms.Clipboard]::ContainsImage()) { "
-        "      \$img = [System.Windows.Forms.Clipboard]::GetImage(); "
-        "      if (\$img -ne \$null) { "
-        "        try { "
-        "          \$img.Save('$escapedPath', [System.Drawing.Imaging.ImageFormat]::Png); "
-        "          \$saved = \$true; "
-        "        } finally { \$img.Dispose(); } "
-        "      } "
-        "    } "
-        "    if (-not \$saved -and [System.Windows.Forms.Clipboard]::ContainsFileDropList()) { "
-        "      \$files = [System.Windows.Forms.Clipboard]::GetFileDropList(); "
-        "      foreach (\$f in \$files) { "
-        "        \$ext = [System.IO.Path]::GetExtension(\$f).ToLowerInvariant(); "
-        "        if (@('.png','.jpg','.jpeg','.gif','.webp','.bmp') -contains \$ext -and [System.IO.File]::Exists(\$f)) { "
-        "          [System.IO.File]::Copy(\$f, '$escapedPath', \$true); "
-        "          \$origName = [System.IO.Path]::GetFileName(\$f); "
-        "          \$saved = \$true; "
-        "          break; "
-        "        } "
-        "      } "
-        "    } "
-        "    if (-not \$saved) { break; } "
-        "  } catch { "
-        "    Start-Sleep -Milliseconds 80; "
-        "  } "
-        "} "
-        "if (\$saved) { Write-Output ('OK:' + \$origName); }";
-
     try {
-      final result = await Process.run('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-STA',
-        '-WindowStyle',
-        'Hidden',
-        '-Command',
-        script,
-      ]).timeout(const Duration(seconds: 10));
+      final raw = await _channel
+          .invokeMethod<Map<Object?, Object?>>('readImage')
+          .timeout(const Duration(seconds: 5));
+      if (raw == null) return null;
 
-      if (result.exitCode != 0) return null;
-      if (!await tempFile.exists()) return null;
-      final bytes = await tempFile.readAsBytes();
-      if (bytes.isEmpty) return null;
+      final bytesObj = raw['bytes'];
+      final Uint8List? bytes = bytesObj is Uint8List
+          ? bytesObj
+          : bytesObj is List<int>
+          ? Uint8List.fromList(bytesObj)
+          : null;
+      if (bytes == null || bytes.isEmpty) return null;
 
-      String fileName = defaultFileName();
-      final stdoutStr = (result.stdout ?? '').toString().trim();
-      for (final line in stdoutStr.split(RegExp(r'[\r\n]+'))) {
-        if (line.startsWith('OK:')) {
-          final parsedName = line.substring(3).trim();
-          if (parsedName.isNotEmpty) {
-            fileName = parsedName;
-          }
-          break;
-        }
-      }
-
+      final rawName = (raw['fileName'] as String?)?.trim() ?? '';
+      final fileName = rawName.isNotEmpty ? rawName : defaultFileName();
       return ClipboardImagePayload(fileName: fileName, bytes: bytes);
+    } on MissingPluginException {
+      throw const ClipboardImageException(
+        code: 'CHANNEL_UNAVAILABLE',
+        message:
+            'El módulo nativo de portapapeles no está disponible en esta sesión. Reinicia/recompila la aplicación Windows.',
+      );
+    } on PlatformException catch (e) {
+      if (e.code == 'IMAGE_TOO_LARGE' || e.code == 'CLIPBOARD_BUSY') {
+        throw ClipboardImageException(
+          code: e.code,
+          message:
+              e.message ??
+              (e.code == 'CLIPBOARD_BUSY'
+                  ? 'El portapapeles está ocupado por otra aplicación. Intenta pegar de nuevo.'
+                  : 'La imagen del portapapeles supera el límite máximo permitido.'),
+        );
+      }
+      return null;
     } catch (_) {
       return null;
-    } finally {
-      try {
-        if (await tempFile.exists()) {
-          await tempFile.delete();
-        }
-      } catch (_) {}
     }
   }
 }

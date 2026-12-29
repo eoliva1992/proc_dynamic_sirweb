@@ -2645,7 +2645,7 @@ dbconfig:
         findsNothing,
       );
 
-      final listFinder = find.byType(ListView).first;
+      final listFinder = find.byType(CustomScrollView).first;
       final listWidthClosed = tester.getSize(listFinder).width;
 
       // 2) Abrir modal izquierdo (Filtros avanzados): no comprime la lista y muestra backdrop
@@ -5077,7 +5077,20 @@ dbconfig:
       // 4) Cambiar a vista Tarjetas (Cuadrícula) y validar el mismo patrón sin overflow
       await tester.tap(find.byTooltip('Vista Tarjetas'));
       await tester.pumpAndSettle();
-      expect(densityToggle, findsNothing);
+      // El botón de densidad permanece montado pero invisible para evitar saltos de layout
+      expect(
+        tester
+            .widget<Visibility>(
+              find
+                  .ancestor(
+                    of: densityToggle,
+                    matching: find.byType(Visibility),
+                  )
+                  .first,
+            )
+            .visible,
+        isFalse,
+      );
       await verifyUnifiedBarAndMenu();
 
       // 5) Chips de filtros activos: aplicar filtro en panel avanzado y removerlo desde el chip

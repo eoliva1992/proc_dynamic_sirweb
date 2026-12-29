@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../models/copilot_models.dart';
 import '../../models/operations_project_models.dart';
 import '../../services/azure_devops_auth_service.dart';
+import '../../services/copilot_acp_session.dart';
 import '../../services/copilot_cli_service.dart';
 import '../../services/copilot_config_service.dart';
 import '../../services/copilot_tts_service.dart';
@@ -317,9 +318,10 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
         }
       });
       if (notifyUser) {
+        await CopilotAcpSession.instance.reset();
         if (projectSnap.exists) {
           AppToast.success(
-            'Proyecto recargado desde disco: '
+            'Proyecto recargado y sesión Copilot reiniciada: '
             '${projectSnap.allAgents.length} agente(s), '
             '${projectSnap.instructions.length} instrucción(es), '
             '${projectSnap.skills.length} skill(s).',

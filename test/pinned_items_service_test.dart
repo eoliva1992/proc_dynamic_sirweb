@@ -203,6 +203,48 @@ void main() {
     );
 
     test(
+      'reordena tickets anclados con reorderPinnedTickets y movePinnedTicket y persiste orden',
+      () async {
+        final t1 = makeTicket(id: 'tk-1', numeroSolicitud: 'SOL-001');
+        final t2 = makeTicket(id: 'tk-2', numeroSolicitud: 'SOL-002');
+        final t3 = makeTicket(id: 'tk-3', numeroSolicitud: 'SOL-003');
+
+        await PinnedItemsService.load();
+        await PinnedItemsService.toggleTicketPin(t1);
+        await PinnedItemsService.toggleTicketPin(t2);
+        await PinnedItemsService.toggleTicketPin(t3);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-1', 'tk-2', 'tk-3']);
+
+        // Convención ReorderableListView: mover índice 0 al final (newIndex = 3 -> target = 2)
+        expect(await PinnedItemsService.reorderPinnedTickets(0, 3), isTrue);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-2', 'tk-3', 'tk-1']);
+
+        // Mover índice 2 al principio (newIndex = 0)
+        expect(await PinnedItemsService.reorderPinnedTickets(2, 0), isTrue);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-1', 'tk-2', 'tk-3']);
+
+        // movePinnedTicket directo (índice 2 -> índice 1)
+        expect(await PinnedItemsService.movePinnedTicket(2, 1), isTrue);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-1', 'tk-3', 'tk-2']);
+
+        // Casos borde: índices inválidos o sin cambio
+        expect(await PinnedItemsService.reorderPinnedTickets(-1, 1), isFalse);
+        expect(await PinnedItemsService.reorderPinnedTickets(0, 99), isFalse);
+        expect(await PinnedItemsService.movePinnedTicket(1, 1), isFalse);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-1', 'tk-3', 'tk-2']);
+
+        // Verificar persistencia tras recarga desde SharedPreferences
+        PinnedItemsService.resetForTesting();
+        await PinnedItemsService.load(force: true);
+        expect(PinnedItemsService.pinnedTicketIds, ['tk-1', 'tk-3', 'tk-2']);
+        expect(
+          PinnedItemsService.getTicketSnapshot('tk-3')?.numeroSolicitud,
+          'SOL-003',
+        );
+      },
+    );
+
+    test(
       'ancla, persiste en SharedPreferences, recarga y desancla work items',
       () async {
         final w1 = makeWorkItem(id: 101, title: 'WI 101');
@@ -222,6 +264,43 @@ void main() {
         expect(PinnedItemsService.pinnedWorkItemIds, [202]);
         expect(PinnedItemsService.isWorkItemPinned(101), isFalse);
         expect(PinnedItemsService.getWorkItemSnapshot(101), isNull);
+      },
+    );
+
+    test(
+      'reordena work items anclados con reorderPinnedWorkItems y movePinnedWorkItem y persiste orden',
+      () async {
+        final w1 = makeWorkItem(id: 101, title: 'WI 101');
+        final w2 = makeWorkItem(id: 202, title: 'WI 202');
+        final w3 = makeWorkItem(id: 303, title: 'WI 303');
+
+        await PinnedItemsService.load();
+        await PinnedItemsService.toggleWorkItemPin(w1);
+        await PinnedItemsService.toggleWorkItemPin(w2);
+        await PinnedItemsService.toggleWorkItemPin(w3);
+        expect(PinnedItemsService.pinnedWorkItemIds, [101, 202, 303]);
+
+        // Convención ReorderableListView: mover índice 0 al final (newIndex = 3 -> target = 2)
+        expect(await PinnedItemsService.reorderPinnedWorkItems(0, 3), isTrue);
+        expect(PinnedItemsService.pinnedWorkItemIds, [202, 303, 101]);
+
+        // movePinnedWorkItem directo (índice 2 -> índice 0)
+        expect(await PinnedItemsService.movePinnedWorkItem(2, 0), isTrue);
+        expect(PinnedItemsService.pinnedWorkItemIds, [101, 202, 303]);
+
+        // Casos borde
+        expect(await PinnedItemsService.reorderPinnedWorkItems(-1, 1), isFalse);
+        expect(await PinnedItemsService.movePinnedWorkItem(0, 99), isFalse);
+        expect(await PinnedItemsService.movePinnedWorkItem(1, 1), isFalse);
+
+        // Mover 2 -> 1 y verificar persistencia
+        expect(await PinnedItemsService.movePinnedWorkItem(2, 1), isTrue);
+        expect(PinnedItemsService.pinnedWorkItemIds, [101, 303, 202]);
+
+        PinnedItemsService.resetForTesting();
+        await PinnedItemsService.load(force: true);
+        expect(PinnedItemsService.pinnedWorkItemIds, [101, 303, 202]);
+        expect(PinnedItemsService.getWorkItemSnapshot(303)?.title, 'WI 303');
       },
     );
   });

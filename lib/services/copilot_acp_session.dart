@@ -186,6 +186,7 @@ class CopilotAcpLaunchSpec {
     this.mcpDiagnostics,
     this.agentName,
     this.extraDisabledMcpServers = const <String>[],
+    this.assetsSignature = '',
   });
 
   final String cliPath;
@@ -195,6 +196,11 @@ class CopilotAcpLaunchSpec {
   final McpDiagnosticsSnapshot? mcpDiagnostics;
   final String? agentName;
   final List<String> extraDisabledMcpServers;
+
+  /// Firma liviana (`mtime`) de skills, agentes e instrucciones del proyecto
+  /// de operaciones. Si cambia respecto al proceso ACP vivo, `processFingerprint`
+  /// cambia y el daemon se reinicia automáticamente para asumir la actualización.
+  final String assetsSignature;
 
   bool get enableProjectMcps => useOperationsContext && config.enableMcpServers;
 
@@ -257,6 +263,8 @@ class CopilotAcpLaunchSpec {
       'mode': config.chatMode.name,
       'deny': denyFlags,
       'mcpCfg': mcpConfigFlags,
+      if (useOperationsContext && assetsSignature.isNotEmpty)
+        'assets': assetsSignature,
     });
   }
 }

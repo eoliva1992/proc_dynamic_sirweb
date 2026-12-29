@@ -123,6 +123,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   static const String _prefKeyCompactMode =
       'azure_devops_candidates_compact_mode_v1';
   static const String _prefKeyGroupBy = 'azure_devops_candidates_group_by_v1';
+  static const String _prefKeyCollapsedGroups =
+      'azure_devops_candidates_collapsed_groups_v1';
   static const double _minInspectorWidth = 320.0;
   static const double _defaultInspectorWidth = 470.0;
   static const double _maxInspectorWidth = 780.0;
@@ -168,6 +170,9 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   Set<int> _filteredWorkItemIds = const {};
   bool _pinnedSectionCollapsed = false;
   int _pinnedResolveEpoch = 0;
+  bool _skipNextPinnedHydration = false;
+  final Map<int, DateTime> _pinnedHydratedAt = {};
+  static const Duration _pinnedHydrationTtl = Duration(seconds: 60);
   List<AzureDevOpsProjectOption> _availableProjects = const [];
   List<AzureDevOpsWorkItemStateOption> _availableStates = const [];
   List<AzureDevOpsWorkItemTypeOption> _availableTypes = const [];
@@ -184,7 +189,13 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   String? _error;
   bool _showAdvancedFilters = false;
   DateTime? _lastUpdatedAt;
-  int? _hoveredWorkItemId;
+  final ValueNotifier<int?> _hoveredWorkItemIdNotifier = ValueNotifier<int?>(
+    null,
+  );
+
+  // Caché de opciones de estados rápidos para evitar recomputar O(n+m*k) en cada build
+  List<AzureDevOpsWorkItemStateOption> _cachedQuickStateOptions = const [];
+  String _cachedQuickStateOptionsSig = '';
 
   int get _activeAdvancedFiltersCount {
     var count = 0;
@@ -196,6 +207,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
   Future<void> _refreshAll() async {
     if (_loading) return;
+    _pinnedHydratedAt.clear();
     if (_inspectorOpen && _selected != null) {
       setState(() {
         _inspectorRefreshTick++;
@@ -205,9 +217,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       _loadAvailableProjects(),
       _loadAvailableTypes(forceRefresh: true),
       _loadAvailableStates(forceRefresh: true),
+      _fetch(),
     ]);
-    if (!mounted) return;
-    await _fetch();
   }
 
   void _refreshInspector() {
@@ -309,6 +320,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   Future<void> _initAsync() async {
     await PinnedItemsService.load();
     if (!mounted) return;
+    // Mostrar inmediatamente anclados desde snapshot local mientras carga la red
+    if (PinnedItemsService.pinnedWorkItemIds.isNotEmpty &&
+        _pinnedItems.isEmpty) {
+      final cached = <AzureDevOpsWorkItemSummary>[];
+      for (final id in PinnedItemsService.pinnedWorkItemIds) {
+        final snap = PinnedItemsService.getWorkItemSnapshot(id);
+        if (snap != null) cached.add(snap);
+      }
+      if (cached.isNotEmpty && mounted) {
+        setState(() => _pinnedItems = cached);
+      }
+    }
     if (AzureDevOpsAuthService.instance.authContext.value == null) {
       final creds = await AzureDevOpsAuthService.instance.loadCredentials();
       if (creds != null && creds.isConfigured) {
@@ -322,6 +345,21 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     if (!mounted) return;
     final hasSavedEstados = await _loadPreferences();
     if (!mounted) return;
+
+    if (hasSavedEstados || !_isSingleDefaultSirWeb) {
+      // Ya tenemos los filtros definidos: lanzar la consulta principal en paralelo
+      // con el catálogo de proyectos/tipos/estados para evitar waterfall secuencial.
+      final metadataFuture =
+          Future.wait([_loadAvailableProjects(), _loadAvailableTypes()]).then((
+            _,
+          ) {
+            if (mounted) return _loadAvailableStates();
+            return Future<void>.value();
+          });
+      await Future.wait([_fetch(), metadataFuture]);
+      return;
+    }
+
     await Future.wait([_loadAvailableProjects(), _loadAvailableTypes()]);
     if (!mounted) return;
     await _loadAvailableStates();
@@ -608,6 +646,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       final savedFiltersRaw = prefs.getString(_prefKeyFilters);
       final savedCompact = prefs.getBool(_prefKeyCompactMode);
       final savedGroupBy = prefs.getString(_prefKeyGroupBy);
+      final savedCollapsed = prefs.getStringList(_prefKeyCollapsedGroups);
       if (!mounted) return false;
       var hasSavedAssignedTo = false;
       setState(() {
@@ -624,6 +663,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
               break;
             }
           }
+        }
+        if (savedCollapsed != null) {
+          _collapsedGroups
+            ..clear()
+            ..addAll(savedCollapsed);
         }
         if (savedFiltersRaw != null && savedFiltersRaw.trim().isNotEmpty) {
           try {
@@ -728,6 +772,23 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefKeyGroupBy, next.name);
+    } catch (_) {}
+  }
+
+  Future<void> _toggleCollapsedGroup(String collapseKey) async {
+    setState(() {
+      if (_collapsedGroups.contains(collapseKey)) {
+        _collapsedGroups.remove(collapseKey);
+      } else {
+        _collapsedGroups.add(collapseKey);
+      }
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _prefKeyCollapsedGroups,
+        _collapsedGroups.toList()..sort(),
+      );
     } catch (_) {}
   }
 
@@ -844,7 +905,21 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  Future<void> _onMovePinnedWorkItem(int fromIndex, int toIndex) async {
+    if (_pinnedItems.length < 2 || fromIndex == toIndex) return;
+    _skipNextPinnedHydration = true;
+    final moved = await PinnedItemsService.movePinnedWorkItem(
+      fromIndex,
+      toIndex,
+    );
+    if (!moved) {
+      _skipNextPinnedHydration = false;
+    }
+  }
+
   Future<void> _resolvePinnedWorkItems() async {
+    final skipHydration = _skipNextPinnedHydration;
+    _skipNextPinnedHydration = false;
     final epoch = ++_pinnedResolveEpoch;
     final pinnedIds = PinnedItemsService.pinnedWorkItemIds;
     if (pinnedIds.isEmpty) {
@@ -864,7 +939,33 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       for (final wi in _pinnedItems) wi.id: wi,
     };
 
+    // Si proviene de un reordenamiento local (drag & drop) con todos los IDs
+    // ya resueltos en memoria, actualizar el orden inmediatamente sin refetch HTTP.
+    final isPureReorder =
+        skipHydration &&
+        _pinnedItems.length == pinnedIds.length &&
+        pinnedIds.every(
+          (id) => currentById.containsKey(id) || prevPinnedById.containsKey(id),
+        );
+    if (isPureReorder) {
+      final reordered = <AzureDevOpsWorkItemSummary>[];
+      for (final id in pinnedIds) {
+        final wi = currentById[id] ?? prevPinnedById[id];
+        if (wi != null) {
+          reordered.add(wi);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _pinnedItems = reordered;
+          _syncSelectedAfterListChange();
+        });
+      }
+      return;
+    }
+
     // 1) Mostrar inmediatamente desde _items, estado previo o snapshot en caché.
+    final now = DateTime.now();
     final immediate = <AzureDevOpsWorkItemSummary>[];
     final missingIds = <int>[];
     for (final id in pinnedIds) {
@@ -873,11 +974,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         immediate.add(fromFiltered);
         unawaited(PinnedItemsService.updateWorkItemSnapshot(fromFiltered));
       } else {
-        missingIds.add(id);
         final fallback =
             prevPinnedById[id] ?? PinnedItemsService.getWorkItemSnapshot(id);
         if (fallback != null) {
           immediate.add(fallback);
+        }
+        final hydratedAt = _pinnedHydratedAt[id];
+        final isFresh =
+            hydratedAt != null &&
+            now.difference(hydratedAt) < _pinnedHydrationTtl &&
+            fallback != null;
+        if (!isFresh) {
+          missingIds.add(id);
         }
       }
     }
@@ -891,7 +999,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
     if (missingIds.isEmpty) return;
 
-    // 2) Hidratar en paralelo por ID los Work Items anclados fuera de filtro.
+    // 2) Hidratar en paralelo por ID solo los Work Items sin hidratación reciente.
     final fetchedById = <int, AzureDevOpsWorkItemSummary>{};
     await Future.wait(
       missingIds.map((id) async {
@@ -901,6 +1009,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
             incluirComentarios: false,
           );
           fetchedById[id] = detail.summary;
+          _pinnedHydratedAt[id] = DateTime.now();
           unawaited(PinnedItemsService.updateWorkItemSnapshot(detail.summary));
         } catch (_) {
           // Conservar snapshot local si la consulta individual falla.
@@ -983,6 +1092,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     PinnedItemsService.workItemIdsListenable.removeListener(
       _onPinnedWorkItemsChanged,
     );
+    _hoveredWorkItemIdNotifier.dispose();
     _searchDebounce?.cancel();
     _listFocusNode.dispose();
     _inspectorAnimCtrl.dispose();
@@ -1314,15 +1424,40 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     }
   }
 
+  String? _resolveWorkItemProject(AzureDevOpsWorkItemSummary wi) {
+    final direct = wi.project?.trim() ?? '';
+    if (direct.isNotEmpty) return direct;
+    final areaRoot = wi.areaPath?.split('\\').first.trim() ?? '';
+    return areaRoot.isNotEmpty ? areaRoot : null;
+  }
+
+  List<String> _knownStatesForProject(String? project) {
+    final cleanProject = (project ?? '').trim().toLowerCase();
+    if (cleanProject.isEmpty) return _knownStateNames;
+    final seen = <String>{};
+    final result = <String>[];
+    for (final item in _items) {
+      final itemProject = (_resolveWorkItemProject(item) ?? '').toLowerCase();
+      if (itemProject != cleanProject) continue;
+      final clean = item.state.trim();
+      if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
+        result.add(clean);
+      }
+    }
+    return result;
+  }
+
   Future<void> _openQuickStateChange(AzureDevOpsWorkItemSummary wi) async {
+    final wiProject = _resolveWorkItemProject(wi);
     await showAzureDevOpsStateChangeDialog(
       context,
       workItemId: wi.id,
+      project: wiProject,
       ticketDespliegueId: wi.ticketsDespliegueIds.firstOrNull,
       initialState: wi.state,
       workItemTitle: wi.title,
       workItemType: wi.workItemType,
-      knownStates: _knownStateNames,
+      knownStates: _knownStatesForProject(wiProject),
       onMutated: () => _handleQuickWorkItemMutated(wi.id),
     );
   }
@@ -2503,9 +2638,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     final pinned = _pinnedItems;
     final unpinned = _unpinnedItems;
     final pinnedAccent = isDark ? Colors.amber.shade400 : Colors.amber.shade700;
+    final canReorderPinned = pinned.length > 1;
 
     if (pinned.isEmpty && _groupBy == AzureDevOpsCandidatesGroupBy.none) {
       return ListView.separated(
+        cacheExtent: 500,
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
         itemCount: unpinned.length,
         separatorBuilder: (_, _) => SizedBox(height: _compactMode ? 5 : 8),
@@ -2518,26 +2655,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       );
     }
 
-    final entries = <Object>[];
-    var focusIndexCounter = 0;
-
-    if (pinned.isNotEmpty) {
-      entries.add(('__pinned__', pinned.length));
-      if (!_pinnedSectionCollapsed) {
-        for (final wi in pinned) {
-          entries.add((focusIndexCounter++, wi));
-        }
-      }
-    }
+    final pinnedOffset = _pinnedSectionCollapsed ? 0 : pinned.length;
+    var focusIndexCounter = pinnedOffset;
+    final unpinnedEntries = <Object>[];
 
     if (unpinned.isEmpty && pinned.isNotEmpty && _items.isEmpty) {
-      entries.add('__empty_filtered__');
+      unpinnedEntries.add('__empty_filtered__');
     } else if (_groupBy == AzureDevOpsCandidatesGroupBy.none) {
       if (pinned.isNotEmpty && unpinned.isNotEmpty) {
-        entries.add('__results_header__');
+        unpinnedEntries.add('__results_header__');
       }
       for (final wi in unpinned) {
-        entries.add((focusIndexCounter++, wi));
+        unpinnedEntries.add((focusIndexCounter++, wi));
       }
     } else {
       final grouped = <String, List<(int, AzureDevOpsWorkItemSummary)>>{};
@@ -2546,12 +2675,22 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         grouped.putIfAbsent(label, () => []).add((focusIndexCounter++, wi));
       }
 
-      for (final entry in grouped.entries) {
+      final sortedEntries = grouped.entries.toList();
+      if (_groupBy == AzureDevOpsCandidatesGroupBy.project) {
+        sortedEntries.sort((a, b) {
+          final aSin = a.key.trim().toLowerCase() == 'sin proyecto';
+          final bSin = b.key.trim().toLowerCase() == 'sin proyecto';
+          if (aSin != bSin) return aSin ? 1 : -1;
+          return a.key.toLowerCase().compareTo(b.key.toLowerCase());
+        });
+      }
+
+      for (final entry in sortedEntries) {
         final collapseKey = '${_groupBy.name}:${entry.key}';
         final isCollapsed = _collapsedGroups.contains(collapseKey);
-        entries.add((entry.key, entry.value.length));
+        unpinnedEntries.add((entry.key, entry.value.length));
         if (!isCollapsed) {
-          entries.addAll(entry.value);
+          unpinnedEntries.addAll(entry.value);
         }
       }
     }
@@ -2560,105 +2699,159 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         ? Icons.folder_rounded
         : Icons.flag_rounded;
 
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-      itemCount: entries.length,
-      itemBuilder: (context, idx) {
-        final item = entries[idx];
-        if (item == '__empty_filtered__') {
-          return _buildPinnedCandidatesEmptyFilterBanner(
-            cs: cs,
-            isDark: isDark,
-          );
-        }
-        if (item == '__results_header__') {
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
-            child: Row(
-              children: [
-                Text(
-                  'Resultados (${unpinned.length})',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.3,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Divider(
-                    height: 1,
-                    thickness: 0.8,
-                    color: cs.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                ),
-              ],
+    return CustomScrollView(
+      cacheExtent: 500,
+      slivers: [
+        if (pinned.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+            sliver: SliverToBoxAdapter(
+              child: DeployTicketGroupHeader(
+                headerKey: const ValueKey('pinned_candidates_section_header'),
+                label: 'Anclados',
+                count: pinned.length,
+                singularUnit: 'work item',
+                pluralUnit: 'work items',
+                accent: pinnedAccent,
+                categoryIcon: Icons.push_pin_rounded,
+                collapsed: _pinnedSectionCollapsed,
+                isFirst: true,
+                bottomSpacing: _pinnedSectionCollapsed
+                    ? 0
+                    : (_compactMode ? 6 : 8),
+                rounded: true,
+                trailingHint: canReorderPinned ? 'Arrastra para ordenar' : null,
+                onToggleCollapsed: () {
+                  setState(() {
+                    _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
+                  });
+                },
+              ),
             ),
-          );
-        }
-        if (item is (String, int)) {
-          final (label, count) = item;
-          if (label == '__pinned__') {
-            return DeployTicketGroupHeader(
-              headerKey: const ValueKey('pinned_candidates_section_header'),
-              label: 'Anclados',
-              count: count,
-              singularUnit: 'work item',
-              pluralUnit: 'work items',
-              accent: pinnedAccent,
-              categoryIcon: Icons.push_pin_rounded,
-              collapsed: _pinnedSectionCollapsed,
-              isFirst: idx == 0,
-              bottomSpacing: _pinnedSectionCollapsed
-                  ? 0
-                  : (_compactMode ? 6 : 8),
-              rounded: true,
-              onToggleCollapsed: () {
-                setState(() {
-                  _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
-                });
-              },
-            );
-          }
-          final accent = _accentColorForGroup(label, cs, isDark);
-          final collapseKey = '${_groupBy.name}:$label';
-          final isCollapsed = _collapsedGroups.contains(collapseKey);
-          return DeployTicketGroupHeader(
-            headerKey: ValueKey('candidates_group_header_$label'),
-            label: label,
-            count: count,
-            singularUnit: 'candidato',
-            pluralUnit: 'candidatos',
-            accent: accent,
-            categoryIcon: categoryIcon,
-            collapsed: isCollapsed,
-            isFirst: idx == 0,
-            bottomSpacing: isCollapsed ? 0 : (_compactMode ? 6 : 8),
-            rounded: true,
-            onToggleCollapsed: () {
-              setState(() {
-                if (isCollapsed) {
-                  _collapsedGroups.remove(collapseKey);
-                } else {
-                  _collapsedGroups.add(collapseKey);
-                }
-              });
-            },
-          );
-        }
-
-        final (originalIndex, wi) = item as (int, AzureDevOpsWorkItemSummary);
-        return Padding(
-          padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
-          child: _buildCandidateCard(
-            wi: wi,
-            index: originalIndex,
-            cs: cs,
-            isDark: isDark,
           ),
-        );
-      },
+        if (pinned.isNotEmpty && !_pinnedSectionCollapsed)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            sliver: SliverReorderableList(
+              itemCount: pinned.length,
+              onReorderItem: _onMovePinnedWorkItem,
+              proxyDecorator: (child, index, animation) {
+                return AnimatedBuilder(
+                  animation: animation,
+                  builder: (context, child) {
+                    final t = Curves.easeOutCubic.transform(animation.value);
+                    return Material(
+                      elevation: 6 * t + 2,
+                      color: Colors.transparent,
+                      shadowColor: Colors.black.withValues(
+                        alpha: isDark ? 0.55 : 0.22,
+                      ),
+                      borderRadius: BorderRadius.circular(
+                        _compactMode ? 10 : 12,
+                      ),
+                      child: child,
+                    );
+                  },
+                  child: child,
+                );
+              },
+              itemBuilder: (context, index) {
+                final wi = pinned[index];
+                return Padding(
+                  key: ValueKey('pinned_candidate_row_${wi.id}'),
+                  padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
+                  child: _buildCandidateCard(
+                    wi: wi,
+                    index: index,
+                    cs: cs,
+                    isDark: isDark,
+                    pinnedIndex: canReorderPinned ? index : null,
+                  ),
+                );
+              },
+            ),
+          ),
+        if (unpinnedEntries.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(14, pinned.isEmpty ? 12 : 4, 14, 14),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate((context, idx) {
+                final item = unpinnedEntries[idx];
+                if (item == '__empty_filtered__') {
+                  return _buildPinnedCandidatesEmptyFilterBanner(
+                    cs: cs,
+                    isDark: isDark,
+                  );
+                }
+                if (item == '__results_header__') {
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.list_alt_rounded,
+                          size: 13,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Resultados (${unpinned.length})',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.35,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Divider(
+                            height: 1,
+                            thickness: 0.8,
+                            color: cs.outlineVariant.withValues(alpha: 0.45),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+                if (item is (String, int)) {
+                  final (label, count) = item;
+                  final accent = _accentColorForGroup(label, cs, isDark);
+                  final collapseKey = '${_groupBy.name}:$label';
+                  final isCollapsed = _collapsedGroups.contains(collapseKey);
+                  return DeployTicketGroupHeader(
+                    headerKey: ValueKey('candidates_group_header_$label'),
+                    label: label,
+                    count: count,
+                    singularUnit: 'candidato',
+                    pluralUnit: 'candidatos',
+                    accent: accent,
+                    categoryIcon: categoryIcon,
+                    collapsed: isCollapsed,
+                    isFirst: pinned.isEmpty && idx == 0,
+                    bottomSpacing: isCollapsed ? 0 : (_compactMode ? 6 : 8),
+                    rounded: true,
+                    onToggleCollapsed: () =>
+                        unawaited(_toggleCollapsedGroup(collapseKey)),
+                  );
+                }
+
+                final (originalIndex, wi) =
+                    item as (int, AzureDevOpsWorkItemSummary);
+                return Padding(
+                  padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
+                  child: _buildCandidateCard(
+                    wi: wi,
+                    index: originalIndex,
+                    cs: cs,
+                    isDark: isDark,
+                  ),
+                );
+              }, childCount: unpinnedEntries.length),
+            ),
+          ),
+      ],
     );
   }
 
@@ -2860,44 +3053,126 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  Widget _buildProjectChip({
+    required AzureDevOpsWorkItemSummary wi,
+    required bool isDark,
+    bool compact = false,
+  }) {
+    final resolvedProject = resolveAzureDevOpsProjectName(
+      project: wi.project,
+      areaPath: wi.areaPath,
+      url: wi.webUrl,
+    );
+    final projectName =
+        (resolvedProject != null && resolvedProject.trim().isNotEmpty)
+        ? resolvedProject.trim()
+        : 'Sin proyecto';
+    final accent = projectGroupAccentColor(projectName, isDark: isDark);
+    return Tooltip(
+      message: 'Proyecto: $projectName',
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: compact ? 130 : 185),
+        child: Container(
+          key: ValueKey('candidate_project_chip_${wi.id}'),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 6 : 7,
+            vertical: compact ? 1.5 : 2.5,
+          ),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: isDark ? 0.16 : 0.10),
+            borderRadius: BorderRadius.circular(compact ? 5 : 6),
+            border: Border.all(
+              color: accent.withValues(alpha: isDark ? 0.42 : 0.34),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.folder_outlined,
+                size: compact ? 10.5 : 11.5,
+                color: accent,
+              ),
+              const SizedBox(width: 3.5),
+              Flexible(
+                child: Text(
+                  projectName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 10 : 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: accent,
+                    height: 1.15,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPinnedDragHandle({
+    required int pinnedIndex,
+    required AzureDevOpsWorkItemSummary wi,
+    required ColorScheme cs,
+    required bool isDark,
+    required bool compact,
+  }) {
+    final handleColor = isDark ? Colors.amber.shade300 : Colors.amber.shade800;
+    return Tooltip(
+      message: 'Arrastrar para reordenar anclado',
+      child: ReorderableDragStartListener(
+        key: ValueKey('candidate_pin_drag_handle_${wi.id}'),
+        index: pinnedIndex,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.grab,
+          child: Container(
+            width: compact ? 22 : 24,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: handleColor.withValues(alpha: isDark ? 0.08 : 0.06),
+              border: Border(
+                right: BorderSide(
+                  color: cs.outlineVariant.withValues(
+                    alpha: isDark ? 0.25 : 0.4,
+                  ),
+                  width: 0.7,
+                ),
+              ),
+            ),
+            child: Icon(
+              Icons.drag_indicator_rounded,
+              size: compact ? 15 : 16,
+              color: handleColor.withValues(alpha: 0.85),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildCandidateCard({
     required AzureDevOpsWorkItemSummary wi,
     required int index,
     required ColorScheme cs,
     required bool isDark,
+    int? pinnedIndex,
   }) {
     final isSelected = _inspectorOpen && _selected?.id == wi.id;
     final isFocused = _focusedIndex == index;
-    final isHovered = _hoveredWorkItemId == wi.id;
     final isPinned = PinnedItemsService.isWorkItemPinned(wi.id);
     final isOutOfFilter = isPinned && _isPinnedOutOfFilter(wi);
     final pinColor = isPinned
         ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
         : cs.onSurfaceVariant;
     final typeColor = _workItemTypeAccent(wi.workItemType, cs);
-    final accentColor = wi.tieneTicketDespliegueLocal
-        ? Colors.green
-        : typeColor;
-
-    final Color bgColor;
-    if (isSelected) {
-      bgColor = cs.primaryContainer.withValues(alpha: isDark ? 0.30 : 0.35);
-    } else if (isHovered || isFocused) {
-      bgColor = isDark
-          ? cs.surfaceContainerHigh
-          : cs.surfaceContainerLow.withValues(alpha: 0.95);
-    } else {
-      bgColor = isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest;
-    }
-
-    final Color borderColor;
-    if (isSelected || isFocused) {
-      borderColor = cs.primary;
-    } else if (isHovered) {
-      borderColor = cs.primary.withValues(alpha: isDark ? 0.45 : 0.4);
-    } else {
-      borderColor = cs.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.55);
-    }
+    final accentColor = isPinned
+        ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
+        : (wi.tieneTicketDespliegueLocal ? Colors.green : typeColor);
 
     final localTicketAction = wi.tieneTicketDespliegueLocal
         ? Tooltip(
@@ -2969,85 +3244,128 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
             ),
           );
 
-    final quickActionsInline = IconButtonTheme(
-      data: IconButtonThemeData(
-        style: IconButton.styleFrom(
-          visualDensity: VisualDensity.compact,
-          padding: const EdgeInsets.all(4),
-          minimumSize: const Size(28, 28),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    Widget buildQuickActionsInline(bool showActionsStrong) {
+      final secondaryOpacity = showActionsStrong ? 1.0 : 0.62;
+      const double actionSlotSize = 28;
+      Widget actionSlot(Widget? child, {double? opacity}) {
+        if (child == null) {
+          return const SizedBox(width: actionSlotSize, height: actionSlotSize);
+        }
+        final effectiveOpacity = opacity ?? secondaryOpacity;
+        return SizedBox(
+          width: actionSlotSize,
+          height: actionSlotSize,
+          child: AnimatedOpacity(
+            duration: const Duration(milliseconds: 140),
+            opacity: effectiveOpacity,
+            child: Center(child: child),
+          ),
+        );
+      }
+
+      return AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+        decoration: BoxDecoration(
+          color: showActionsStrong
+              ? cs.surfaceContainerHighest.withValues(
+                  alpha: isDark ? 0.55 : 0.65,
+                )
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: showActionsStrong
+                ? cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.55)
+                : Colors.transparent,
+            width: 0.7,
+          ),
         ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            key: ValueKey('candidate_card_quick_copilot_btn_${wi.id}'),
-            tooltip: 'Analizar Work Item #${wi.id} con Copilot',
-            icon: Icon(Icons.auto_awesome_rounded, size: 16, color: cs.primary),
-            onPressed: () => _openWorkItemCopilot(wi),
-          ),
-          IconButton(
-            key: ValueKey('candidate_card_quick_state_btn_${wi.id}'),
-            tooltip: 'Cambiar estado Work Item #${wi.id}',
-            icon: const Icon(
-              Icons.published_with_changes_rounded,
-              size: 16,
-              color: Color(0xFF0078D4),
+        child: IconButtonTheme(
+          data: IconButtonThemeData(
+            style: IconButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.all(4),
+              minimumSize: const Size(actionSlotSize, actionSlotSize),
+              fixedSize: const Size(actionSlotSize, actionSlotSize),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
-            onPressed: () => _openQuickStateChange(wi),
           ),
-          if (_hasCertificationCommentBox(wi))
-            IconButton(
-              key: ValueKey('candidate_card_quick_cert_btn_${wi.id}'),
-              tooltip: 'Certificación Work Item #${wi.id}',
-              icon: Icon(
-                Icons.verified_outlined,
-                size: 16,
-                color: Colors.teal.shade400,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              actionSlot(
+                IconButton(
+                  key: ValueKey('candidate_card_quick_copilot_btn_${wi.id}'),
+                  tooltip: 'Analizar Work Item #${wi.id} con Copilot',
+                  icon: Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 16,
+                    color: cs.primary,
+                  ),
+                  onPressed: () => _openWorkItemCopilot(wi),
+                ),
               ),
-              onPressed: () => _openQuickCertification(wi),
-            ),
-          IconButton(
-            key: ValueKey('candidate_card_quick_comments_btn_${wi.id}'),
-            tooltip: 'Comentarios Work Item #${wi.id}',
-            icon: Icon(
-              Icons.forum_outlined,
-              size: 16,
-              color: Colors.amber.shade700,
-            ),
-            onPressed: () => _openQuickComments(wi),
+              actionSlot(
+                IconButton(
+                  key: ValueKey('candidate_card_quick_state_btn_${wi.id}'),
+                  tooltip: 'Cambiar estado Work Item #${wi.id}',
+                  icon: const Icon(
+                    Icons.published_with_changes_rounded,
+                    size: 16,
+                    color: Color(0xFF0078D4),
+                  ),
+                  onPressed: () => _openQuickStateChange(wi),
+                ),
+              ),
+              actionSlot(
+                _hasCertificationCommentBox(wi)
+                    ? IconButton(
+                        key: ValueKey('candidate_card_quick_cert_btn_${wi.id}'),
+                        tooltip: 'Certificación Work Item #${wi.id}',
+                        icon: Icon(
+                          Icons.verified_outlined,
+                          size: 16,
+                          color: Colors.teal.shade400,
+                        ),
+                        onPressed: () => _openQuickCertification(wi),
+                      )
+                    : null,
+              ),
+              actionSlot(
+                IconButton(
+                  key: ValueKey('candidate_card_quick_comments_btn_${wi.id}'),
+                  tooltip: 'Comentarios Work Item #${wi.id}',
+                  icon: Icon(
+                    Icons.forum_outlined,
+                    size: 16,
+                    color: Colors.amber.shade700,
+                  ),
+                  onPressed: () => _openQuickComments(wi),
+                ),
+              ),
+              actionSlot(
+                IconButton(
+                  key: ValueKey('candidate_pin_btn_${wi.id}'),
+                  tooltip: isPinned
+                      ? 'Desanclar Work Item #${wi.id}'
+                      : 'Anclar Work Item #${wi.id}',
+                  icon: Icon(
+                    isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+                    size: 16,
+                    color: pinColor,
+                  ),
+                  onPressed: () => _togglePinWorkItem(wi),
+                ),
+                opacity: isPinned ? 1.0 : secondaryOpacity,
+              ),
+            ],
           ),
-          IconButton(
-            key: ValueKey('candidate_pin_btn_${wi.id}'),
-            tooltip: isPinned
-                ? 'Desanclar Work Item #${wi.id}'
-                : 'Anclar Work Item #${wi.id}',
-            icon: Icon(
-              isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-              size: 16,
-              color: pinColor,
-            ),
-            onPressed: () => _togglePinWorkItem(wi),
-          ),
-        ],
-      ),
-    );
+        ),
+      );
+    }
 
     final quickActionsMenu = MenuAnchor(
       menuChildren: [
-        MenuItemButton(
-          leadingIcon: Icon(
-            isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-            size: 16,
-            color: pinColor,
-          ),
-          onPressed: () => _togglePinWorkItem(wi),
-          child: Text(
-            isPinned ? 'Desanclar Work Item' : 'Anclar Work Item',
-            style: const TextStyle(fontSize: 12),
-          ),
-        ),
         MenuItemButton(
           leadingIcon: Icon(
             Icons.auto_awesome_rounded,
@@ -3056,7 +3374,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
           ),
           onPressed: () => _openWorkItemCopilot(wi),
           child: const Text(
-            'Analizar Work Item con Copilot',
+            'Analizar con Copilot',
             style: TextStyle(fontSize: 12),
           ),
         ),
@@ -3114,144 +3432,239 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       },
     );
 
+    Color resolveBgColor(bool isHovered) {
+      if (isSelected) {
+        return cs.primaryContainer.withValues(alpha: isDark ? 0.30 : 0.35);
+      }
+      if (isHovered || isFocused) {
+        return isDark
+            ? cs.surfaceContainerHigh
+            : cs.surfaceContainerLow.withValues(alpha: 0.95);
+      }
+      if (isPinned) {
+        return isDark
+            ? Color.alphaBlend(
+                Colors.amber.withValues(alpha: 0.05),
+                cs.surfaceContainerLow,
+              )
+            : Color.alphaBlend(
+                Colors.amber.withValues(alpha: 0.045),
+                cs.surfaceContainerLowest,
+              );
+      }
+      return isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest;
+    }
+
+    Color resolveBorderColor(bool isHovered) {
+      if (isSelected || isFocused) {
+        return cs.primary;
+      }
+      if (isHovered) {
+        return isPinned
+            ? pinColor.withValues(alpha: isDark ? 0.55 : 0.50)
+            : cs.primary.withValues(alpha: isDark ? 0.45 : 0.4);
+      }
+      if (isPinned) {
+        return pinColor.withValues(alpha: isDark ? 0.28 : 0.30);
+      }
+      return cs.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.55);
+    }
+
     if (_compactMode) {
-      return MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hoveredWorkItemId = wi.id),
-        onExit: (_) {
-          if (_hoveredWorkItemId == wi.id) {
-            setState(() => _hoveredWorkItemId = null);
-          }
-        },
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          child: InkWell(
+      return RepaintBoundary(
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) {
+            if (_hoveredWorkItemIdNotifier.value != wi.id) {
+              _hoveredWorkItemIdNotifier.value = wi.id;
+            }
+          },
+          onExit: (_) {
+            if (_hoveredWorkItemIdNotifier.value == wi.id) {
+              _hoveredWorkItemIdNotifier.value = null;
+            }
+          },
+          child: Material(
+            color: Colors.transparent,
             borderRadius: BorderRadius.circular(10),
-            onTap: () {
-              setState(() => _focusedIndex = index);
-              _openInspectorFor(wi);
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              decoration: BoxDecoration(
-                color: bgColor,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: borderColor,
-                  width: (isSelected || isFocused) ? 1.4 : 1.0,
-                ),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      width: 3,
-                      color: isSelected
-                          ? cs.primary
-                          : accentColor.withValues(
-                              alpha: isHovered ? 0.95 : 0.72,
-                            ),
-                    ),
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: cs.primary.withValues(
-                                  alpha: isDark ? 0.16 : 0.09,
-                                ),
-                                borderRadius: BorderRadius.circular(5),
-                              ),
-                              child: Text(
-                                '#${wi.id}',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 11.5,
-                                  color: cs.primary,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                wi.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: cs.onSurface,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            DevOpsStateBadge(state: wi.state),
-                            if (isOutOfFilter) ...[
-                              const SizedBox(width: 6),
-                              _buildOutOfFilterBadge(isDark),
-                            ],
-                            if (wi.assignedTo != null) ...[
-                              const SizedBox(width: 8),
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 120,
-                                ),
-                                child: Text(
-                                  wi.assignedTo!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                            ],
-                            const SizedBox(width: 6),
-                            localTicketAction,
-                            const SizedBox(width: 2),
-                            IconButton(
-                              key: ValueKey('candidate_pin_btn_${wi.id}'),
-                              tooltip: isPinned
-                                  ? 'Desanclar Work Item #${wi.id}'
-                                  : 'Anclar Work Item #${wi.id}',
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.all(4),
-                              constraints: const BoxConstraints(
-                                minWidth: 26,
-                                minHeight: 26,
-                              ),
-                              icon: Icon(
-                                isPinned
-                                    ? Icons.push_pin_rounded
-                                    : Icons.push_pin_outlined,
-                                size: 15,
-                                color: pinColor,
-                              ),
-                              onPressed: () => _togglePinWorkItem(wi),
-                            ),
-                            quickActionsMenu,
-                          ],
-                        ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () {
+                setState(() => _focusedIndex = index);
+                _openInspectorFor(wi);
+              },
+              child: ValueListenableBuilder<int?>(
+                valueListenable: _hoveredWorkItemIdNotifier,
+                builder: (context, hoveredId, _) {
+                  final isHovered = hoveredId == wi.id;
+                  final showActionsStrong =
+                      isHovered || isSelected || isFocused;
+                  final secondaryOpacity = showActionsStrong ? 1.0 : 0.62;
+                  final bgColor = resolveBgColor(isHovered);
+                  final borderColor = resolveBorderColor(isHovered);
+                  final stripeColor = isSelected
+                      ? cs.primary
+                      : accentColor.withValues(alpha: isHovered ? 0.95 : 0.72);
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    decoration: BoxDecoration(
+                      color: bgColor,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: borderColor,
+                        width: (isSelected || isFocused) ? 1.4 : 1.0,
                       ),
                     ),
-                  ],
-                ),
+                    clipBehavior: Clip.antiAlias,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(color: stripeColor, width: 3),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          if (pinnedIndex != null)
+                            SizedBox(
+                              height: 36,
+                              child: _buildPinnedDragHandle(
+                                pinnedIndex: pinnedIndex,
+                                wi: wi,
+                                cs: cs,
+                                isDark: isDark,
+                                compact: true,
+                              ),
+                            ),
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: cs.primary.withValues(
+                                        alpha: isDark ? 0.16 : 0.09,
+                                      ),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      '#${wi.id}',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        fontSize: 11.5,
+                                        color: cs.primary,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _buildProjectChip(
+                                    wi: wi,
+                                    isDark: isDark,
+                                    compact: true,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      wi.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  DevOpsStateBadge(state: wi.state),
+                                  if (isOutOfFilter) ...[
+                                    const SizedBox(width: 6),
+                                    _buildOutOfFilterBadge(isDark),
+                                  ],
+                                  if (wi.assignedTo != null) ...[
+                                    const SizedBox(width: 8),
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 120,
+                                      ),
+                                      child: Text(
+                                        wi.assignedTo!,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 6),
+                                  localTicketAction,
+                                  const SizedBox(width: 4),
+                                  SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: AnimatedOpacity(
+                                      duration: const Duration(
+                                        milliseconds: 140,
+                                      ),
+                                      opacity: isPinned
+                                          ? 1.0
+                                          : secondaryOpacity,
+                                      child: IconButton(
+                                        key: ValueKey(
+                                          'candidate_pin_btn_${wi.id}',
+                                        ),
+                                        tooltip: isPinned
+                                            ? 'Desanclar Work Item #${wi.id}'
+                                            : 'Anclar Work Item #${wi.id}',
+                                        visualDensity: VisualDensity.compact,
+                                        padding: const EdgeInsets.all(4),
+                                        constraints: const BoxConstraints(
+                                          minWidth: 28,
+                                          minHeight: 28,
+                                        ),
+                                        icon: Icon(
+                                          isPinned
+                                              ? Icons.push_pin_rounded
+                                              : Icons.push_pin_outlined,
+                                          size: 15,
+                                          color: pinColor,
+                                        ),
+                                        onPressed: () => _togglePinWorkItem(wi),
+                                      ),
+                                    ),
+                                  ),
+                                  SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: AnimatedOpacity(
+                                      duration: const Duration(
+                                        milliseconds: 140,
+                                      ),
+                                      opacity: secondaryOpacity,
+                                      child: quickActionsMenu,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
           ),
@@ -3259,301 +3672,323 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       );
     }
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hoveredWorkItemId = wi.id),
-      onExit: (_) {
-        if (_hoveredWorkItemId == wi.id) {
-          setState(() => _hoveredWorkItemId = null);
-        }
-      },
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
-        child: InkWell(
+    return RepaintBoundary(
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) {
+          if (_hoveredWorkItemIdNotifier.value != wi.id) {
+            _hoveredWorkItemIdNotifier.value = wi.id;
+          }
+        },
+        onExit: (_) {
+          if (_hoveredWorkItemIdNotifier.value == wi.id) {
+            _hoveredWorkItemIdNotifier.value = null;
+          }
+        },
+        child: Material(
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(12),
-          onTap: () {
-            setState(() => _focusedIndex = index);
-            _openInspectorFor(wi);
-          },
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            decoration: BoxDecoration(
-              color: bgColor,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: borderColor,
-                width: (isSelected || isFocused) ? 1.4 : 1.0,
-              ),
-              boxShadow: (isHovered || isSelected)
-                  ? [
-                      BoxShadow(
-                        color: cs.shadow.withValues(
-                          alpha: isDark ? 0.24 : 0.06,
-                        ),
-                        blurRadius: 10,
-                        offset: const Offset(0, 3),
-                      ),
-                    ]
-                  : null,
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Container(
-                    width: 3,
-                    color: isSelected
-                        ? cs.primary
-                        : accentColor.withValues(
-                            alpha: isHovered ? 0.95 : 0.72,
-                          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () {
+              setState(() => _focusedIndex = index);
+              _openInspectorFor(wi);
+            },
+            child: ValueListenableBuilder<int?>(
+              valueListenable: _hoveredWorkItemIdNotifier,
+              builder: (context, hoveredId, _) {
+                final isHovered = hoveredId == wi.id;
+                final showActionsStrong = isHovered || isSelected || isFocused;
+                final bgColor = resolveBgColor(isHovered);
+                final borderColor = resolveBorderColor(isHovered);
+                final stripeColor = isSelected
+                    ? cs.primary
+                    : accentColor.withValues(alpha: isHovered ? 0.95 : 0.72);
+                final quickActionsInline = buildQuickActionsInline(
+                  showActionsStrong,
+                );
+                return AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  decoration: BoxDecoration(
+                    color: bgColor,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: borderColor,
+                      width: (isSelected || isFocused) ? 1.4 : 1.0,
+                    ),
+                    boxShadow: (isHovered || isSelected)
+                        ? [
+                            BoxShadow(
+                              color: cs.shadow.withValues(
+                                alpha: isDark ? 0.24 : 0.06,
+                              ),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ]
+                        : null,
                   ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 13,
-                        vertical: 10,
+                  clipBehavior: Clip.antiAlias,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border(
+                        left: BorderSide(color: stripeColor, width: 3),
                       ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                    ),
+                    child: Row(
+                      children: [
+                        if (pinnedIndex != null)
+                          SizedBox(
+                            height: 68,
+                            child: _buildPinnedDragHandle(
+                              pinnedIndex: pinnedIndex,
+                              wi: wi,
+                              cs: cs,
+                              isDark: isDark,
+                              compact: false,
+                            ),
+                          ),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 13,
+                              vertical: 10,
+                            ),
+                            child: Row(
                               children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 7,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: cs.primary.withValues(
-                                          alpha: isDark ? 0.16 : 0.09,
-                                        ),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        '#${wi.id}',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.w800,
-                                          fontSize: 12.5,
-                                          color: cs.primary,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                    DevOpsStateBadge(state: wi.state),
-                                    if (isOutOfFilter)
-                                      _buildOutOfFilterBadge(isDark),
-                                    if (wi.tieneTicketDespliegueLocal)
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 7,
-                                          vertical: 2.5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.green.withValues(
-                                            alpha: isDark ? 0.18 : 0.12,
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            6,
-                                          ),
-                                          border: Border.all(
-                                            color: Colors.green.withValues(
-                                              alpha: 0.38,
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 4,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 7,
+                                              vertical: 2,
                                             ),
-                                            width: 0.8,
-                                          ),
-                                        ),
-                                        child: const Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              Icons
-                                                  .check_circle_outline_rounded,
-                                              size: 11,
-                                              color: Colors.green,
+                                            decoration: BoxDecoration(
+                                              color: cs.primary.withValues(
+                                                alpha: isDark ? 0.16 : 0.09,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
                                             ),
-                                            SizedBox(width: 4),
-                                            Text(
-                                              'Con ficha local',
+                                            child: Text(
+                                              '#${wi.id}',
                                               style: TextStyle(
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w700,
-                                                color: Colors.green,
+                                                fontWeight: FontWeight.w800,
+                                                fontSize: 12.5,
+                                                color: cs.primary,
+                                                fontFeatures: const [
+                                                  FontFeature.tabularFigures(),
+                                                ],
                                               ),
                                             ),
-                                          ],
-                                        ),
+                                          ),
+                                          _buildProjectChip(
+                                            wi: wi,
+                                            isDark: isDark,
+                                          ),
+                                          DevOpsStateBadge(state: wi.state),
+                                          if (isOutOfFilter)
+                                            _buildOutOfFilterBadge(isDark),
+                                          if (wi.tieneTicketDespliegueLocal)
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 7,
+                                                    vertical: 2.5,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: Colors.green.withValues(
+                                                  alpha: isDark ? 0.18 : 0.12,
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                                border: Border.all(
+                                                  color: Colors.green
+                                                      .withValues(alpha: 0.38),
+                                                  width: 0.8,
+                                                ),
+                                              ),
+                                              child: const Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons
+                                                        .check_circle_outline_rounded,
+                                                    size: 11,
+                                                    color: Colors.green,
+                                                  ),
+                                                  SizedBox(width: 4),
+                                                  Text(
+                                                    'Con ficha local',
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                      color: Colors.green,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                        ],
                                       ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  wi.title,
-                                  style: TextStyle(
-                                    fontSize: 13.2,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.3,
-                                    color: cs.onSurface,
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        wi.title,
+                                        style: TextStyle(
+                                          fontSize: 13.2,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.3,
+                                          color: cs.onSurface,
+                                        ),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Wrap(
+                                        spacing: 10,
+                                        runSpacing: 4,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          if (wi.workItemType.trim().isNotEmpty)
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  _workItemTypeIcon(
+                                                    wi.workItemType,
+                                                  ),
+                                                  size: 12,
+                                                  color: typeColor,
+                                                ),
+                                                const SizedBox(width: 3),
+                                                Text(
+                                                  wi.workItemType,
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          if (wi.assignedTo != null)
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.person_outline_rounded,
+                                                  size: 12.5,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  wi.assignedTo!,
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          if (wi.createdBy != null &&
+                                              wi.createdBy!.trim().isNotEmpty)
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.assignment_ind_outlined,
+                                                  size: 12.5,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  'Asignó: ${wi.createdBy!.trim()}',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          if (wi.createdDate != null &&
+                                              wi.createdDate!.trim().isNotEmpty)
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.schedule_rounded,
+                                                  size: 12.5,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  _formatShortDate(
+                                                    wi.createdDate,
+                                                  ),
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ...wi.tags.map(
+                                            (t) => Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 6.5,
+                                                    vertical: 1.5,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: cs.secondaryContainer
+                                                    .withValues(
+                                                      alpha: isDark
+                                                          ? 0.55
+                                                          : 0.72,
+                                                    ),
+                                                borderRadius:
+                                                    BorderRadius.circular(5),
+                                              ),
+                                              child: Text(
+                                                t,
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w600,
+                                                  color:
+                                                      cs.onSecondaryContainer,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
                                   ),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
                                 ),
-                                const SizedBox(height: 6),
-                                Wrap(
-                                  spacing: 10,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    if (wi.project != null &&
-                                        wi.project!.trim().isNotEmpty)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.folder_outlined,
-                                            size: 12,
-                                            color: cs.tertiary,
-                                          ),
-                                          const SizedBox(width: 3),
-                                          Text(
-                                            wi.project!.trim(),
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: cs.tertiary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    if (wi.workItemType.trim().isNotEmpty)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            _workItemTypeIcon(wi.workItemType),
-                                            size: 12,
-                                            color: typeColor,
-                                          ),
-                                          const SizedBox(width: 3),
-                                          Text(
-                                            wi.workItemType,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: cs.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    if (wi.assignedTo != null)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.person_outline_rounded,
-                                            size: 12.5,
-                                            color: cs.onSurfaceVariant,
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            wi.assignedTo!,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: cs.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    if (wi.createdBy != null &&
-                                        wi.createdBy!.trim().isNotEmpty)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.assignment_ind_outlined,
-                                            size: 12.5,
-                                            color: cs.onSurfaceVariant,
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            'Asignó: ${wi.createdBy!.trim()}',
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: cs.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    if (wi.createdDate != null &&
-                                        wi.createdDate!.trim().isNotEmpty)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.schedule_rounded,
-                                            size: 12.5,
-                                            color: cs.onSurfaceVariant,
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            _formatShortDate(wi.createdDate),
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: cs.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ...wi.tags.map(
-                                      (t) => Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6.5,
-                                          vertical: 1.5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: cs.secondaryContainer
-                                              .withValues(
-                                                alpha: isDark ? 0.55 : 0.72,
-                                              ),
-                                          borderRadius: BorderRadius.circular(
-                                            5,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          t,
-                                          style: TextStyle(
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.w600,
-                                            color: cs.onSecondaryContainer,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                const SizedBox(width: 10),
+                                quickActionsInline,
+                                const SizedBox(width: 6),
+                                localTicketAction,
                               ],
                             ),
                           ),
-                          const SizedBox(width: 10),
-                          quickActionsInline,
-                          const SizedBox(width: 6),
-                          localTicketAction,
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
-                ],
-              ),
+                );
+              },
             ),
           ),
         ),
@@ -3561,16 +3996,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isDefaultSirWeb = _isSingleDefaultSirWeb;
-    final observedStates = _items
-        .map((e) => e.state)
-        .where((s) => s.trim().isNotEmpty)
-        .toSet()
-        .toList();
+  List<AzureDevOpsWorkItemStateOption> _resolveQuickStateOptions() {
+    final sig =
+        '${identityHashCode(_items)}|${_items.length}|${identityHashCode(_availableStates)}|${_availableStates.length}|${identityHashCode(_availableTypes)}|${_availableTypes.length}|${_workItemTypesCtrl.text}|$_loadingStates';
+    if (_cachedQuickStateOptionsSig == sig) {
+      return _cachedQuickStateOptions;
+    }
     final seenStates = <String>{};
     final quickStateOptions = <AzureDevOpsWorkItemStateOption>[];
     for (final opt in _availableStates) {
@@ -3597,13 +4028,24 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       }
     }
     if (!_loadingStates && quickStateOptions.isEmpty) {
-      for (final s in observedStates) {
-        final trimmed = s.trim();
+      for (final item in _items) {
+        final trimmed = item.state.trim();
         if (trimmed.isNotEmpty && seenStates.add(trimmed.toLowerCase())) {
           quickStateOptions.add(AzureDevOpsWorkItemStateOption(name: trimmed));
         }
       }
     }
+    _cachedQuickStateOptionsSig = sig;
+    _cachedQuickStateOptions = quickStateOptions;
+    return quickStateOptions;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isDefaultSirWeb = _isSingleDefaultSirWeb;
+    final quickStateOptions = _resolveQuickStateOptions();
     final observedTypes = _items
         .map((e) => e.workItemType.trim())
         .where((t) => t.isNotEmpty)
@@ -4043,7 +4485,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                               ticketDespliegueId: _selected!
                                                   .ticketsDespliegueIds
                                                   .firstOrNull,
-                                              knownStates: _knownStateNames,
+                                              knownStates:
+                                                  _knownStatesForProject(
+                                                    _resolveWorkItemProject(
+                                                      _selected!,
+                                                    ),
+                                                  ),
                                               onMutated: () =>
                                                   _fetch(silent: true),
                                             ),

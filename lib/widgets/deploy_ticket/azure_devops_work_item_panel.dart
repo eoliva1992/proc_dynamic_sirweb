@@ -20,6 +20,7 @@ import 'azure_devops_auth_dialog.dart';
 import 'azure_devops_work_item_window.dart';
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
+import 'devops_mention_utils.dart';
 import 'mesa_ayuda_closure_dialog.dart';
 
 /// Panel embebible de detalle y acciones de un Work Item de Azure DevOps.
@@ -85,6 +86,29 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   // 'estado' | 'auditoria' | 'descripcion' | 'criterios' | 'resolucion' | 'certificacion' | null
   String? _maximizedDetailEditor;
   bool _attachmentCommentMaximized = false;
+
+  // Rastreadores de menciones `@usuario` para cada compositor de comentarios
+  final DevOpsMentionTracker _commentMentionTracker = DevOpsMentionTracker();
+  final DevOpsMentionTracker _stateCommentMentionTracker =
+      DevOpsMentionTracker();
+  final DevOpsMentionTracker _patchCommentMentionTracker =
+      DevOpsMentionTracker();
+  final DevOpsMentionTracker _attachCommentMentionTracker =
+      DevOpsMentionTracker();
+
+  List<AzureDevOpsIdentity> get _localMentionSuggestions =>
+      buildLocalMentionsFromWorkItem(
+        summary: _detail?.summary,
+        comments: _detail?.comments ?? const [],
+      );
+
+  Future<List<AzureDevOpsIdentity>> _searchMentions(String query) {
+    final project = _detail?.summary.project;
+    return AzureDevOpsService.instance.searchIdentities(
+      query: query,
+      project: project,
+    );
+  }
 
   // Secciones colapsables en la pestaña Detalle
   static const List<String> _kDetailSectionIds = [
@@ -502,14 +526,20 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       var metadata = await metadataFuture;
       final pipeRes = await pipelinesFuture;
 
-      if (metadata == null && detail.summary.workItemType.trim().isNotEmpty) {
+      if ((metadata == null || metadata.states.isEmpty) &&
+          detail.summary.workItemType.trim().isNotEmpty) {
         try {
-          final areaProject = detail.summary.areaPath?.split('\\').first.trim();
+          final resolvedProject =
+              (detail.summary.project?.trim().isNotEmpty == true
+                  ? detail.summary.project!.trim()
+                  : null) ??
+              (detail.summary.areaPath?.split('\\').first.trim().isNotEmpty ==
+                      true
+                  ? detail.summary.areaPath!.split('\\').first.trim()
+                  : null);
           metadata = await AzureDevOpsService.instance.getWorkItemTypeMetadata(
             workItemType: detail.summary.workItemType,
-            project: (areaProject != null && areaProject.isNotEmpty)
-                ? areaProject
-                : null,
+            project: resolvedProject,
           );
         } catch (_) {
           // Silencioso: fallback al comportamiento estándar.
@@ -895,13 +925,16 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         ticketDespliegueId: widget.ticketDespliegueId,
         nuevoEstado: nuevoEstado,
         motivo: _motivoCtrl.text,
-        comentario: _estadoComentarioCtrl.text,
+        comentario: _stateCommentMentionTracker.applyToOutgoingText(
+          _estadoComentarioCtrl.text,
+        ),
         expectedRev: expectedRev,
         notificarInvolucrados: _notificarEstado,
       );
       if (!mounted) return;
       _motivoCtrl.clear();
       _estadoComentarioCtrl.clear();
+      _stateCommentMentionTracker.clear();
       final nextDetail = workingDetail.copyWith(summary: updated);
       setState(() {
         if (_maximizedDetailEditor == 'estado') {
@@ -947,14 +980,19 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
     setState(() => _submitting = true);
     try {
+      final textWithMentions = _commentMentionTracker.applyToOutgoingText(
+        texto,
+      );
+      final outgoingComment = markdownToDevOpsHtml(textWithMentions);
       final added = await AzureDevOpsService.instance.agregarComentario(
         detail.summary.id,
-        comentario: texto,
+        comentario: outgoingComment,
         ticketDespliegueId: widget.ticketDespliegueId,
         notificarInvolucrados: _notificarComentario,
       );
       if (!mounted) return;
       _comentarioCtrl.clear();
+      _commentMentionTracker.clear();
       setState(() {
         _detail = detail.copyWith(comments: [...detail.comments, added]);
       });
@@ -1237,7 +1275,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
     final addTags = _agregarTagsCtrl.text.trim();
     final removeTags = _quitarTagsCtrl.text.trim();
-    final patchComment = _patchComentarioCtrl.text.trim();
+    final patchComment = _patchCommentMentionTracker.applyToOutgoingText(
+      _patchComentarioCtrl.text.trim(),
+    );
 
     if (!_clearAsignado &&
         !asignadoChanged &&
@@ -1273,6 +1313,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       _quitarTagsCtrl.clear();
       _camposAdicionalesCtrl.clear();
       _patchComentarioCtrl.clear();
+      _patchCommentMentionTracker.clear();
       setState(() {
         if (_maximizedDetailEditor != null &&
             _maximizedDetailEditor != 'estado') {
@@ -1320,7 +1361,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     setState(() => _uploadingAttachment = true);
     var uploadedCount = 0;
     var currentRev = detail.summary.rev;
-    final comment = _adjuntoComentarioCtrl.text.trim();
+    final comment = _attachCommentMentionTracker.applyToOutgoingText(
+      _adjuntoComentarioCtrl.text.trim(),
+    );
 
     try {
       for (final file in result.files) {
@@ -1349,6 +1392,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
       if (!mounted) return;
       if (uploadedCount > 0) {
         _adjuntoComentarioCtrl.clear();
+        _attachCommentMentionTracker.clear();
         if (_attachmentCommentMaximized) {
           setState(() => _attachmentCommentMaximized = false);
         }
@@ -2607,7 +2651,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           icon: Icons.chat_bubble_outline_rounded,
           controller: _estadoComentarioCtrl,
           hintText:
-              'Escribe el contexto del cambio de estado en Markdown (Ctrl+V o arrastra imágenes)...',
+              'Escribe el contexto del cambio de estado en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
           emptyPreviewText: 'Sin comentario para este cambio de estado.',
           startInPreviewWhenNotEmpty: false,
           minLines: 3,
@@ -2617,6 +2661,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           isExpanded: true,
           onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
           onUploadImage: _uploadInlineImage,
+          onSearchMentions: _searchMentions,
+          suggestedMentions: _localMentionSuggestions,
+          mentionTracker: _stateCommentMentionTracker,
           onChanged: () => setState(() {}),
           footer: stateActionRow,
         ),
@@ -2634,7 +2681,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           icon: Icons.history_edu_outlined,
           controller: _patchComentarioCtrl,
           hintText:
-              'Motivo de la actualización en Markdown (Ctrl+V o arrastra imágenes)...',
+              'Motivo de la actualización en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
           emptyPreviewText: 'Sin comentario de auditoría.',
           startInPreviewWhenNotEmpty: false,
           minLines: 2,
@@ -2644,6 +2691,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           isExpanded: true,
           onToggleExpand: () => setState(() => _maximizedDetailEditor = null),
           onUploadImage: _uploadInlineImage,
+          onSearchMentions: _searchMentions,
+          suggestedMentions: _localMentionSuggestions,
+          mentionTracker: _patchCommentMentionTracker,
           onChanged: () => setState(() {}),
           footer: patchActionRow,
         ),
@@ -3098,7 +3148,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       icon: Icons.chat_bubble_outline_rounded,
                       controller: _estadoComentarioCtrl,
                       hintText:
-                          'Escribe el contexto del cambio de estado en Markdown (Ctrl+V o arrastra imágenes)...',
+                          'Escribe el contexto del cambio de estado en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
                       emptyPreviewText:
                           'Sin comentario para este cambio de estado.',
                       startInPreviewWhenNotEmpty: false,
@@ -3109,6 +3159,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       onToggleExpand: () =>
                           setState(() => _maximizedDetailEditor = 'estado'),
                       onUploadImage: _uploadInlineImage,
+                      onSearchMentions: _searchMentions,
+                      suggestedMentions: _localMentionSuggestions,
+                      mentionTracker: _stateCommentMentionTracker,
                       onChanged: () => setState(() {}),
                     ),
                     const SizedBox(height: 8),
@@ -3633,7 +3686,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                   icon: Icons.history_edu_outlined,
                   controller: _patchComentarioCtrl,
                   hintText:
-                      'Motivo de la actualización en Markdown (Ctrl+V o arrastra imágenes)...',
+                      'Motivo de la actualización en Markdown (@ para mencionar, Ctrl+V o arrastra imágenes)...',
                   emptyPreviewText: 'Sin comentario de auditoría.',
                   startInPreviewWhenNotEmpty: false,
                   minLines: 2,
@@ -3643,6 +3696,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                   onToggleExpand: () =>
                       setState(() => _maximizedDetailEditor = 'auditoria'),
                   onUploadImage: _uploadInlineImage,
+                  onSearchMentions: _searchMentions,
+                  suggestedMentions: _localMentionSuggestions,
+                  mentionTracker: _patchCommentMentionTracker,
                   onChanged: () => setState(() {}),
                 ),
                 const SizedBox(height: 8),
@@ -3977,7 +4033,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         controller: _comentarioCtrl,
         focusNode: _comentarioFocusNode,
         hintText:
-            'Escribe un comentario en Markdown... (soporta código, listas e imágenes con Ctrl+V o drag & drop)',
+            'Escribe un comentario en Markdown... (usa @ para mencionar, Ctrl+V o arrastra imágenes)',
         emptyPreviewText: 'Nada que previsualizar aún...',
         startInPreviewWhenNotEmpty: false,
         minLines: 6,
@@ -3994,6 +4050,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           }
         },
         onUploadImage: _uploadInlineImage,
+        onSearchMentions: _searchMentions,
+        suggestedMentions: _localMentionSuggestions,
+        mentionTracker: _commentMentionTracker,
         footer: composerFooter,
       ),
     );
@@ -4379,6 +4438,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           () => _attachmentCommentMaximized = !_attachmentCommentMaximized,
         ),
         onUploadImage: _uploadInlineImage,
+        onSearchMentions: _searchMentions,
+        suggestedMentions: _localMentionSuggestions,
+        mentionTracker: _attachCommentMentionTracker,
         onChanged: () => setState(() {}),
         footer: Row(
           children: [

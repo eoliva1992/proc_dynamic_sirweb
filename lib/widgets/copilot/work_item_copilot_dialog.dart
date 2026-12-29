@@ -321,13 +321,15 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     }
 
     // Reutilizar el estado CLI y proyecto/MCPs ya precargados al inicio de la app.
-    // Solo esperar validación si realmente no existe caché válida en memoria.
+    // Verificar también de forma liviana (`mtime`) si cambiaron skills/agentes en disco.
     final pendingChecks = <Future<void>>[];
     if (_status == null) {
       pendingChecks.add(_ensureCliStatus());
     }
     if (!CopilotConfigService.instance.isProjectAndMcpCacheValid(cfg)) {
       pendingChecks.add(_refreshOperationsAndMcps(cfg));
+    } else if (cfg.hasOperationsProject) {
+      pendingChecks.add(_ensureFreshProjectSnapshot(cfg).then<void>((_) {}));
     }
     if (pendingChecks.isNotEmpty) {
       await Future.wait(pendingChecks);
@@ -477,6 +479,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     required String? cliAgentName,
     required List<String> extraDisabledMcps,
     McpDiagnosticsSnapshot? effectiveMcpDiagnostics,
+    OperationsProjectSnapshot? projectSnapshot,
   }) {
     String cwd = Directory.current.path;
     if (!useFastNoMcp && effectiveConfig.hasOperationsProject) {
@@ -485,6 +488,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
         cwd = candidate.path;
       }
     }
+    final effectiveProjectSnap = projectSnapshot ?? _projectSnapshot;
     return CopilotAcpLaunchSpec(
       cliPath: effectiveConfig.effectiveCliPath,
       workingDirectory: cwd,
@@ -496,6 +500,9 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
                 _applySessionTempToolsToDiagnostics(_mcpDiagnostics)),
       agentName: useFastNoMcp ? null : cliAgentName,
       extraDisabledMcpServers: extraDisabledMcps,
+      assetsSignature: useFastNoMcp
+          ? ''
+          : (effectiveProjectSnap?.assetsSignature ?? ''),
     );
   }
 
@@ -722,19 +729,71 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     setState(() => _status = st);
   }
 
+  /// Verifica rápidamente por `mtime` si algún skill, agente o instrucción del
+  /// proyecto cambió en disco respecto a la instantánea actual. Solo re-escanea
+  /// el proyecto (y reinicia el daemon ACP en el siguiente turno vía
+  /// `assetsSignature`) si realmente hubo cambios.
+  Future<OperationsProjectSnapshot?> _ensureFreshProjectSnapshot(
+    CopilotConfig cfg,
+  ) async {
+    var snap =
+        _projectSnapshot ??
+        CopilotConfigService.instance.operationsProject.value;
+    if (!cfg.hasOperationsProject) return snap;
+
+    var needsReload = snap == null;
+    if (!needsReload) {
+      try {
+        final diskSig = await OperationsProjectService.instance
+            .computeAssetsSignature(cfg.operationsProjectPath);
+        if (diskSig != snap.assetsSignature) {
+          needsReload = true;
+        }
+      } catch (_) {}
+    }
+
+    if (needsReload) {
+      snap = await OperationsProjectService.instance.loadProject(
+        cfg.operationsProjectPath,
+        updateSharedState: true,
+      );
+      if (mounted) {
+        setState(() {
+          _projectSnapshot = snap;
+          if (_selectedAgentId.isNotEmpty &&
+              !snap!.allAgents.any((a) => a.id == _selectedAgentId)) {
+            _selectedAgentId = '';
+          }
+        });
+      }
+    }
+    return snap;
+  }
+
   Future<void> _refreshOperationsAndMcps(
     CopilotConfig cfg, {
     bool force = false,
+    bool resetAcpOnForce = false,
   }) async {
     if (!force &&
         CopilotConfigService.instance.isProjectAndMcpCacheValid(cfg)) {
-      if (!mounted) return;
-      setState(() {
-        _projectSnapshot =
-            CopilotConfigService.instance.operationsProject.value;
-        _mcpDiagnostics = CopilotConfigService.instance.mcpDiagnostics.value;
-      });
-      return;
+      final cachedSnap = CopilotConfigService.instance.operationsProject.value;
+      var diskChanged = false;
+      if (cfg.hasOperationsProject && cachedSnap != null) {
+        try {
+          final diskSig = await OperationsProjectService.instance
+              .computeAssetsSignature(cfg.operationsProjectPath);
+          diskChanged = diskSig != cachedSnap.assetsSignature;
+        } catch (_) {}
+      }
+      if (!diskChanged) {
+        if (!mounted) return;
+        setState(() {
+          _projectSnapshot = cachedSnap;
+          _mcpDiagnostics = CopilotConfigService.instance.mcpDiagnostics.value;
+        });
+        return;
+      }
     }
     if (mounted) setState(() => _loadingMcp = true);
     try {
@@ -753,6 +812,10 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
         projectSnapshot: projectSnap,
         updateSharedState: true,
       );
+      if (force && resetAcpOnForce) {
+        await CopilotAcpSession.instance.reset();
+        _cliSessionId = null;
+      }
       if (!mounted) return;
       setState(() {
         _projectSnapshot = projectSnap;
@@ -1710,31 +1773,10 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     await _persistConversation();
 
     try {
-      // Releer agentes/instrucciones/skills desde disco antes de construir el
-      // prompt para garantizar que cualquier edición reciente en un `.agent.md`
-      // Reutilizar la caché de sesión del proyecto de operaciones (skills,
-      // agentes e instrucciones cargados al iniciar la app). Solo se lee de
-      // disco si todavía no existe una instantánea cargada para esta sesión.
-      var freshSnapshot =
-          _projectSnapshot ??
-          CopilotConfigService.instance.operationsProject.value;
-      if (freshSnapshot == null && _config.hasOperationsProject) {
-        freshSnapshot = await OperationsProjectService.instance.loadProject(
-          _config.operationsProjectPath,
-          updateSharedState: true,
-        );
-        if (mounted) {
-          setState(() {
-            _projectSnapshot = freshSnapshot;
-            if (_selectedAgentId.isNotEmpty &&
-                !freshSnapshot!.allAgents.any(
-                  (a) => a.id == _selectedAgentId,
-                )) {
-              _selectedAgentId = '';
-            }
-          });
-        }
-      }
+      // Comprobar por `mtime` si algún skill, agente o instrucción cambió en
+      // disco. Si cambió, recarga la instantánea y su nueva `assetsSignature`
+      // provocará el reinicio automático del daemon ACP para asumir los cambios.
+      final freshSnapshot = await _ensureFreshProjectSnapshot(_config);
 
       final activeAgent = freshSnapshot?.findAgentById(_selectedAgentId);
       final cliAgentName = _resolveCliAgentName(activeAgent);
@@ -1849,6 +1891,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
           cliAgentName: cliAgentName,
           extraDisabledMcps: extraDisabledMcps,
           effectiveMcpDiagnostics: effectiveMcpDiagnostics,
+          projectSnapshot: freshSnapshot,
         );
         // Si la conversación ACP de este Work Item ya completó al menos un
         // turno en el daemon global con la misma huella y es una pregunta de
@@ -3373,13 +3416,15 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
                                 await _refreshOperationsAndMcps(
                                   _config,
                                   force: true,
+                                  resetAcpOnForce: true,
                                 );
                                 if (mounted) {
+                                  unawaited(_warmUpAcpSessionInBackground());
                                   final snap = _projectSnapshot;
                                   AppToast.info(
                                     snap != null && snap.exists
-                                        ? 'Proyecto recargado (${snap.allAgents.length} agente(s), ${snap.skills.length} skill(s)).'
-                                        : 'Contexto de proyecto y MCPs actualizado.',
+                                        ? 'Proyecto recargado y sesión Copilot reiniciada (${snap.allAgents.length} agente(s), ${snap.skills.length} skill(s)).'
+                                        : 'Contexto de proyecto, MCPs y sesión Copilot actualizados.',
                                   );
                                 }
                               },
