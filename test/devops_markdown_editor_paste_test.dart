@@ -26,7 +26,8 @@ void main() {
           }
           if (call.method == 'Clipboard.hasStrings') {
             return <String, dynamic>{
-              'value': mockClipboardText != null && mockClipboardText!.isNotEmpty,
+              'value':
+                  mockClipboardText != null && mockClipboardText!.isNotEmpty,
             };
           }
           return null;
