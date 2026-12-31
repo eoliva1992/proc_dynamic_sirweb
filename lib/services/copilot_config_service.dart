@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import '../models/copilot_models.dart';
 import '../models/operations_project_models.dart';
 import 'azure_devops_auth_service.dart';
 import 'copilot_acp_session.dart';
+import 'copilot_checkpoint_service.dart';
 import 'copilot_cli_service.dart';
 import 'mcp_diagnostics_service.dart';
 import 'operations_project_service.dart';
@@ -126,6 +128,20 @@ class CopilotConfigService {
     isWarmingUp.value = true;
     try {
       final cfg = await loadConfig(forceReload: force);
+      unawaited(
+        CopilotCliService.instance
+            .cleanupOrphanedTempPromptFiles(
+              extraWorkingDirectory: cfg.hasOperationsProject
+                  ? cfg.operationsProjectPath
+                  : null,
+            )
+            .catchError((_) => 0),
+      );
+      unawaited(
+        CopilotCheckpointService.instance
+            .cleanupOrphanedTempIndexFiles()
+            .catchError((_) => 0),
+      );
       await Future.wait(<Future<void>>[
         CopilotCliService.instance
             .detectAndVerifyStatus(

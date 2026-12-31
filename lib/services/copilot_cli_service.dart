@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 
 import '../models/copilot_models.dart';
 import '../models/operations_project_models.dart';
+import 'copilot_acp_session.dart';
+import 'copilot_attachment_store.dart';
 import 'copilot_config_service.dart';
 
 /// Resultado crudo de ejecutar un proceso externo.
@@ -1179,6 +1181,7 @@ class CopilotCliService {
     String? resumeSessionId,
     String? agentName,
     List<String> extraDisabledMcpServers = const <String>[],
+    List<CopilotImageAttachment> attachments = const <CopilotImageAttachment>[],
     void Function(CopilotStreamEvent event)? onEvent,
   }) async {
     final effectiveConfig =
@@ -1186,10 +1189,50 @@ class CopilotCliService {
     final cliPath = resolveExecutablePath(effectiveConfig.effectiveCliPath);
     final modelArg = effectiveConfig.effectiveModelArg;
     final timeout = Duration(seconds: effectiveConfig.effectiveTimeoutSeconds);
-    final trimmedPrompt = prompt.trim();
+    final validAttachments = attachments
+        .where((a) => a.isValid)
+        .toList(growable: false);
+    var trimmedPrompt = prompt.trim();
 
-    if (trimmedPrompt.isEmpty) {
+    if (trimmedPrompt.isEmpty && validAttachments.isEmpty) {
       throw const CopilotCliException('El prompt no puede estar vacío.');
+    }
+    if (trimmedPrompt.isEmpty && validAttachments.isNotEmpty) {
+      final allImages = validAttachments.every((a) => a.isImage);
+      if (allImages) {
+        trimmedPrompt = validAttachments.length == 1
+            ? 'Analiza la imagen adjunta.'
+            : 'Analiza las imágenes adjuntas.';
+      } else {
+        trimmedPrompt = validAttachments.length == 1
+            ? 'Analiza el archivo adjunto.'
+            : 'Analiza los archivos adjuntos.';
+      }
+    }
+    if (validAttachments.isNotEmpty) {
+      final buf = StringBuffer(trimmedPrompt);
+      buf.writeln();
+      buf.writeln();
+      buf.writeln(
+        'Archivos/imágenes adjuntos por el usuario (inspecciona estos archivos locales para analizar su contenido):',
+      );
+      for (final att in validAttachments) {
+        final sizeLabel = CopilotAttachmentStore.formatBytes(att.sizeBytes);
+        buf.writeln(
+          '- ${att.fileName} (${att.mimeType}, $sizeLabel): ${att.localPath}',
+        );
+        final inlineText = await CopilotAttachmentStore.instance.readInlineText(
+          att,
+        );
+        if (inlineText != null && inlineText.trim().isNotEmpty) {
+          final lang = att.extension;
+          buf.writeln();
+          buf.writeln('```$lang');
+          buf.writeln(inlineText.trimRight());
+          buf.writeln('```');
+        }
+      }
+      trimmedPrompt = buf.toString().trimRight();
     }
 
     if (cancelToken?.isCancelled == true) {
@@ -1294,6 +1337,12 @@ class CopilotCliService {
       }
     }
 
+    final attachmentDirs = <String>{
+      for (final att in validAttachments)
+        if (File(att.localPath).parent.path.trim().isNotEmpty)
+          File(att.localPath).parent.path.trim(),
+    };
+
     final trimmedResumeId = resumeSessionId?.trim();
     final args = <String>[
       if (trimmedResumeId != null && trimmedResumeId.isNotEmpty) ...<String>[
@@ -1303,6 +1352,7 @@ class CopilotCliService {
       if (useOperationsContext &&
           trimmedAgentName != null &&
           trimmedAgentName.isNotEmpty) ...<String>['--agent', trimmedAgentName],
+      for (final dir in attachmentDirs) ...<String>['--add-dir', dir],
       '-p',
       pArg,
       if (useStreaming)
@@ -1416,6 +1466,43 @@ class CopilotCliService {
     );
   }
 
+  /// Limpia de forma best-effort archivos temporales `.copilot_prompt_*.md`
+  /// antiguos que hayan quedado huérfanos tras cierres abruptos o bloqueos.
+  Future<int> cleanupOrphanedTempPromptFiles({
+    Duration maxAge = const Duration(hours: 1),
+    String? extraWorkingDirectory,
+  }) async {
+    final dirsToScan = <Directory>[Directory.systemTemp];
+    final trimmedExtra = extraWorkingDirectory?.trim();
+    if (trimmedExtra != null && trimmedExtra.isNotEmpty) {
+      final d = Directory(trimmedExtra);
+      if (d.existsSync() && d.path != Directory.systemTemp.path) {
+        dirsToScan.add(d);
+      }
+    }
+    final cutoff = DateTime.now().subtract(maxAge);
+    var removed = 0;
+    for (final dir in dirsToScan) {
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = entity.path.split(Platform.pathSeparator).last;
+          if (!name.startsWith('.copilot_prompt_') || !name.endsWith('.md')) {
+            continue;
+          }
+          try {
+            final stat = await entity.stat();
+            if (stat.modified.isBefore(cutoff)) {
+              await entity.delete();
+              removed++;
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    return removed;
+  }
+
   /// Firma inyectable para consultar modelos disponibles en pruebas.
   static Future<List<CopilotModelInfo>> Function({
     String? overrideCliPath,
@@ -1519,6 +1606,13 @@ class CopilotCliService {
       final cached = CopilotConfigService.instance.availableModels.value;
       if (cached.isNotEmpty) {
         return cached;
+      }
+      final fromAcp = CopilotAcpSession.instance.lastDiscoveredModels;
+      if (fromAcp.isNotEmpty) {
+        if (updateSharedState) {
+          CopilotConfigService.instance.setAvailableModels(fromAcp);
+        }
+        return fromAcp;
       }
       final existing = _inFlightModelsFetch;
       if (existing != null && _inFlightModelsCliPath == cliPath) {

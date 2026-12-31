@@ -870,4 +870,34 @@ class CopilotCheckpointService {
       });
     return List<CopilotWorkedFile>.unmodifiable(result);
   }
+
+  /// Elimina de forma best-effort archivos temporales de índice Git
+  /// (`copilot_chk_*.idx` y `copilot_diff_*.idx`) antiguos en `systemTemp`.
+  Future<int> cleanupOrphanedTempIndexFiles({
+    Duration maxAge = const Duration(hours: 1),
+  }) async {
+    final cutoff = DateTime.now().subtract(maxAge);
+    var removed = 0;
+    try {
+      await for (final entity in Directory.systemTemp.list(
+        followLinks: false,
+      )) {
+        if (entity is! File) continue;
+        final name = entity.path.split(Platform.pathSeparator).last;
+        final isCheckpointIdx =
+            (name.startsWith('copilot_chk_') ||
+                name.startsWith('copilot_diff_')) &&
+            name.endsWith('.idx');
+        if (!isCheckpointIdx) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoff)) {
+            await entity.delete();
+            removed++;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return removed;
+  }
 }

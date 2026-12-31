@@ -665,6 +665,65 @@ class CopilotTurnCheckpoint {
   }
 }
 
+/// Archivo o imagen adjuntado por el usuario a un mensaje del chat de GitHub Copilot.
+///
+/// Los bytes se persisten en disco local (`CopilotAttachmentStore`); en
+/// `SharedPreferences` solo se guardan estos metadatos ligeros.
+class CopilotImageAttachment {
+  final String id;
+  final String fileName;
+  final String mimeType;
+  final String localPath;
+  final int sizeBytes;
+
+  const CopilotImageAttachment({
+    required this.id,
+    required this.fileName,
+    required this.mimeType,
+    required this.localPath,
+    required this.sizeBytes,
+  });
+
+  bool get isValid =>
+      fileName.trim().isNotEmpty &&
+      mimeType.trim().isNotEmpty &&
+      localPath.trim().isNotEmpty;
+
+  /// Indica si el adjunto es una imagen (según MIME type o extensión).
+  bool get isImage => mimeType.toLowerCase().startsWith('image/');
+
+  /// Extensión del archivo en minúsculas sin punto (o cadena vacía si no tiene).
+  String get extension {
+    final trimmed = fileName.trim();
+    final dot = trimmed.lastIndexOf('.');
+    if (dot < 0 || dot == trimmed.length - 1) return '';
+    return trimmed.substring(dot + 1).toLowerCase();
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'fileName': fileName,
+    'mimeType': mimeType,
+    'localPath': localPath,
+    'sizeBytes': sizeBytes,
+  };
+
+  factory CopilotImageAttachment.fromJson(Map<String, dynamic> json) {
+    final sizeRaw = json['sizeBytes'];
+    final size = sizeRaw is int
+        ? sizeRaw
+        : (sizeRaw is num ? sizeRaw.toInt() : 0);
+    return CopilotImageAttachment(
+      id: (json['id']?.toString() ?? '').trim(),
+      fileName: (json['fileName']?.toString() ?? '').trim(),
+      mimeType: (json['mimeType']?.toString() ?? 'application/octet-stream')
+          .trim(),
+      localPath: (json['localPath']?.toString() ?? '').trim(),
+      sizeBytes: size < 0 ? 0 : size,
+    );
+  }
+}
+
 /// Mensaje dentro del chat interactivo de análisis sobre un Work Item.
 class CopilotChatMessage {
   final String id;
@@ -674,10 +733,12 @@ class CopilotChatMessage {
   final WorkItemAnalysisPreset? preset;
   final int? durationMs;
   final bool isError;
+  final bool isPinned;
   final List<CopilotActivityStep> activitySteps;
   final CopilotAskQuestionBundle? askQuestion;
   final CopilotToolEnableRequest? toolEnableRequest;
   final CopilotTurnCheckpoint? checkpoint;
+  final List<CopilotImageAttachment> attachments;
 
   const CopilotChatMessage({
     required this.id,
@@ -687,10 +748,12 @@ class CopilotChatMessage {
     this.preset,
     this.durationMs,
     this.isError = false,
+    this.isPinned = false,
     this.activitySteps = const <CopilotActivityStep>[],
     this.askQuestion,
     this.toolEnableRequest,
     this.checkpoint,
+    this.attachments = const <CopilotImageAttachment>[],
   });
 
   CopilotChatMessage copyWith({
@@ -699,10 +762,12 @@ class CopilotChatMessage {
     WorkItemAnalysisPreset? preset,
     int? durationMs,
     bool? isError,
+    bool? isPinned,
     List<CopilotActivityStep>? activitySteps,
     CopilotAskQuestionBundle? askQuestion,
     CopilotToolEnableRequest? toolEnableRequest,
     CopilotTurnCheckpoint? checkpoint,
+    List<CopilotImageAttachment>? attachments,
   }) {
     return CopilotChatMessage(
       id: id,
@@ -712,10 +777,12 @@ class CopilotChatMessage {
       preset: preset ?? this.preset,
       durationMs: durationMs ?? this.durationMs,
       isError: isError ?? this.isError,
+      isPinned: isPinned ?? this.isPinned,
       activitySteps: activitySteps ?? this.activitySteps,
       askQuestion: askQuestion ?? this.askQuestion,
       toolEnableRequest: toolEnableRequest ?? this.toolEnableRequest,
       checkpoint: checkpoint ?? this.checkpoint,
+      attachments: attachments ?? this.attachments,
     );
   }
 
@@ -727,6 +794,7 @@ class CopilotChatMessage {
     if (preset != null) 'preset': preset!.name,
     if (durationMs != null) 'durationMs': durationMs,
     if (isError) 'isError': true,
+    if (isPinned) 'isPinned': true,
     if (activitySteps.isNotEmpty)
       'activitySteps': activitySteps
           .map((s) => s.toJson())
@@ -737,6 +805,11 @@ class CopilotChatMessage {
       'toolEnableRequest': toolEnableRequest!.toJson(),
     if (checkpoint != null && checkpoint!.isValid)
       'checkpoint': checkpoint!.toJson(),
+    if (attachments.isNotEmpty)
+      'attachments': attachments
+          .where((a) => a.isValid)
+          .map((a) => a.toJson())
+          .toList(growable: false),
   };
 
   factory CopilotChatMessage.fromJson(Map<String, dynamic> json) {
@@ -785,6 +858,20 @@ class CopilotChatMessage {
         checkpoint = parsed;
       }
     }
+    final rawAttachments = json['attachments'];
+    final parsedAttachments = <CopilotImageAttachment>[];
+    if (rawAttachments is List) {
+      for (final item in rawAttachments) {
+        if (item is Map) {
+          final parsed = CopilotImageAttachment.fromJson(
+            Map<String, dynamic>.from(item),
+          );
+          if (parsed.isValid) {
+            parsedAttachments.add(parsed);
+          }
+        }
+      }
+    }
     return CopilotChatMessage(
       id: (json['id']?.toString() ?? '').trim().isNotEmpty
           ? json['id'].toString()
@@ -797,10 +884,12 @@ class CopilotChatMessage {
           ? durRaw
           : (durRaw is num ? durRaw.toInt() : null),
       isError: json['isError'] == true,
+      isPinned: json['isPinned'] == true,
       activitySteps: List<CopilotActivityStep>.unmodifiable(steps),
       askQuestion: askQuestion,
       toolEnableRequest: toolEnableRequest,
       checkpoint: checkpoint,
+      attachments: List<CopilotImageAttachment>.unmodifiable(parsedAttachments),
     );
   }
 }

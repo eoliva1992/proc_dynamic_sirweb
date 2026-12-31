@@ -67,21 +67,20 @@ class PlSqlSymbol {
 // ── Limpieza previa ──────────────────────────────────────────────────────────
 
 /// Reemplaza comentarios y literales de texto por espacios, preservando los
-/// saltos de línea para que los números de línea sigan siendo válidos.
+/// saltos de línea y la longitud exacta 1:1 respecto a [code] (incluso con
+/// saltos CRLF `\r\n`) para que tanto los números de línea como los offsets de
+/// caracteres sigan siendo válidos sobre el texto original.
 String stripPlSqlNoise(String code) {
-  final normalized = code.contains('\r')
-      ? code.replaceAll('\r\n', '\n').replaceAll('\r', '\n')
-      : code;
   final out = StringBuffer();
   var i = 0;
-  final n = normalized.length;
+  final n = code.length;
   while (i < n) {
-    final c = normalized[i];
-    final next = i + 1 < n ? normalized[i + 1] : '';
+    final c = code[i];
+    final next = i + 1 < n ? code[i + 1] : '';
 
     // Comentario de línea
     if (c == '-' && next == '-') {
-      while (i < n && normalized[i] != '\n') {
+      while (i < n && code[i] != '\n' && code[i] != '\r') {
         out.write(' ');
         i++;
       }
@@ -89,9 +88,14 @@ String stripPlSqlNoise(String code) {
     }
     // Comentario de bloque
     if (c == '/' && next == '*') {
-      while (i < n &&
-          !(normalized[i] == '*' && i + 1 < n && normalized[i + 1] == '/')) {
-        out.write(normalized[i] == '\n' ? '\n' : ' ');
+      while (i < n && !(code[i] == '*' && i + 1 < n && code[i + 1] == '/')) {
+        if (code[i] == '\n') {
+          out.write('\n');
+        } else if (code[i] == '\r') {
+          out.write(i + 1 < n && code[i + 1] == '\n' ? ' ' : '\n');
+        } else {
+          out.write(' ');
+        }
         i++;
       }
       if (i < n) {
@@ -105,9 +109,9 @@ String stripPlSqlNoise(String code) {
       out.write(' ');
       i++;
       while (i < n) {
-        if (normalized[i] == "'") {
+        if (code[i] == "'") {
           // '' escapado dentro del literal
-          if (i + 1 < n && normalized[i + 1] == "'") {
+          if (i + 1 < n && code[i + 1] == "'") {
             out.write('  ');
             i += 2;
             continue;
@@ -116,9 +120,20 @@ String stripPlSqlNoise(String code) {
           i++;
           break;
         }
-        out.write(normalized[i] == '\n' ? '\n' : ' ');
+        if (code[i] == '\n') {
+          out.write('\n');
+        } else if (code[i] == '\r') {
+          out.write(i + 1 < n && code[i + 1] == '\n' ? ' ' : '\n');
+        } else {
+          out.write(' ');
+        }
         i++;
       }
+      continue;
+    }
+    if (c == '\r') {
+      out.write(next == '\n' ? ' ' : '\n');
+      i++;
       continue;
     }
     out.write(c);

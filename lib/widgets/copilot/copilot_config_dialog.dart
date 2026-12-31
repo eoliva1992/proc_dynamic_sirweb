@@ -100,6 +100,7 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
   bool _generatingInstallGuide = false;
   String? _mcpInstallGuideMarkdown;
   String? _mcpInstallGuideError;
+  String? _timeoutError;
   CopilotCancelToken? _guideCancelToken;
 
   CopilotCliStatus? _status;
@@ -113,7 +114,32 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
       vsync: this,
       initialIndex: widget.initialTabIndex.clamp(0, 1),
     );
+    _tabController.addListener(_onTabChanged);
+    _timeoutCtrl.addListener(_validateTimeout);
     _init();
+  }
+
+  void _onTabChanged() {
+    if (!mounted) return;
+    if (_mcpInstallGuideError != null) {
+      setState(() => _mcpInstallGuideError = null);
+    }
+  }
+
+  void _validateTimeout() {
+    final raw = _timeoutCtrl.text.trim();
+    String? nextError;
+    if (raw.isEmpty) {
+      nextError = 'Requerido (15–600)';
+    } else {
+      final parsed = int.tryParse(raw);
+      if (parsed == null || parsed < 15 || parsed > 600) {
+        nextError = 'Entre 15 y 600 seg';
+      }
+    }
+    if (nextError != _timeoutError && mounted) {
+      setState(() => _timeoutError = nextError);
+    }
   }
 
   Future<void> _init() async {
@@ -221,6 +247,8 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
   @override
   void dispose() {
     CopilotTtsService.instance.stop();
+    _tabController.removeListener(_onTabChanged);
+    _timeoutCtrl.removeListener(_validateTimeout);
     _tabController.dispose();
     _activeCheckToken?.cancel();
     _guideCancelToken?.cancel();
@@ -849,18 +877,22 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
                               ),
                               const SizedBox(width: 10),
                               SizedBox(
-                                width: 132,
+                                width: 150,
                                 child: TextField(
+                                  key: const ValueKey(
+                                    'copilot_config_timeout_field',
+                                  ),
                                   controller: _timeoutCtrl,
                                   keyboardType: TextInputType.number,
                                   inputFormatters: [
                                     FilteringTextInputFormatter.digitsOnly,
                                   ],
-                                  decoration: const InputDecoration(
+                                  decoration: InputDecoration(
                                     labelText: 'Timeout (seg)',
                                     hintText: '120',
+                                    errorText: _timeoutError,
                                     isDense: true,
-                                    border: OutlineInputBorder(),
+                                    border: const OutlineInputBorder(),
                                   ),
                                 ),
                               ),
@@ -942,11 +974,12 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
                             'Contexto de Work Items enviado a Copilot',
                           ),
                           const SizedBox(height: 6),
-                          Container(
-                            decoration: BoxDecoration(
-                              color: cs.surfaceContainerLow,
+                          Material(
+                            color: cs.surfaceContainerLow,
+                            clipBehavior: Clip.antiAlias,
+                            shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
+                              side: BorderSide(
                                 color: cs.outlineVariant.withValues(alpha: 0.5),
                               ),
                             ),
@@ -1068,42 +1101,52 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
                   ),
                 ),
               ),
-              child: Row(
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   TextButton.icon(
                     onPressed: _saving || _checking ? null : _resetDefaults,
                     icon: const Icon(Icons.restart_alt_rounded, size: 17),
                     label: const Text('Restablecer'),
                   ),
-                  const Spacer(),
-                  OutlinedButton(
-                    onPressed: _saving ? null : () => _close(false),
-                    child: const Text('Cancelar'),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton.tonalIcon(
-                    onPressed: _saving || _checking
-                        ? null
-                        : () => _save(verify: false),
-                    icon: const Icon(Icons.save_outlined, size: 17),
-                    label: const Text('Guardar'),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton.icon(
-                    onPressed: _saving || _checking
-                        ? null
-                        : () => _save(verify: true),
-                    icon: _saving
-                        ? const SizedBox(
-                            width: 15,
-                            height: 15,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.verified_rounded, size: 17),
-                    label: const Text('Guardar y verificar'),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      OutlinedButton(
+                        onPressed: _saving ? null : () => _close(false),
+                        child: const Text('Cancelar'),
+                      ),
+                      FilledButton.tonalIcon(
+                        key: const ValueKey('copilot_config_save_btn'),
+                        onPressed: _saving || _checking || _timeoutError != null
+                            ? null
+                            : () => _save(verify: false),
+                        icon: const Icon(Icons.save_outlined, size: 17),
+                        label: const Text('Guardar'),
+                      ),
+                      FilledButton.icon(
+                        key: const ValueKey('copilot_config_save_verify_btn'),
+                        onPressed: _saving || _checking || _timeoutError != null
+                            ? null
+                            : () => _save(verify: true),
+                        icon: _saving
+                            ? const SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.verified_rounded, size: 17),
+                        label: const Text('Guardar y verificar'),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -1132,11 +1175,12 @@ class _CopilotConfigDialogState extends State<CopilotConfigDialog>
           ),
         ),
         const SizedBox(height: 6),
-        Container(
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
+        Material(
+          color: cs.surfaceContainerLow,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.5)),
+            side: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.5)),
           ),
           child: Column(
             children: [

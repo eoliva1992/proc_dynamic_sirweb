@@ -126,6 +126,114 @@ class AzureDevOpsService {
     )];
   }
 
+  /// Busca de forma síncrona la metadata cacheada ([AzureDevOpsWorkItemStateOption])
+  /// de un estado [state] (priorizando entradas con color hexadecimal definido).
+  ///
+  /// Recorre en orden de especificidad:
+  /// 1. `_metadataByProjectAndTypeCache` para `(project, workItemType)`
+  /// 2. `_workItemTypesByProjectCache` para el proyecto / tipo indicados
+  /// 3. `_statesByTypesCache` para el proyecto indicado
+  /// 4. `_metadataByTypeCache` para `workItemType`
+  /// 5. Cualquier entrada cacheada restante como último recurso.
+  AzureDevOpsWorkItemStateOption? resolveCachedStateOption(
+    String state, {
+    String? project,
+    String? workItemType,
+  }) {
+    final target = state.trim().toLowerCase();
+    if (target.isEmpty) return null;
+
+    final cleanProject = (project ?? '').trim().toLowerCase();
+    final cleanType = _normalizeWorkItemTypeKey(workItemType);
+
+    AzureDevOpsWorkItemStateOption? fallbackWithoutColor;
+
+    AzureDevOpsWorkItemStateOption? scanList(
+      Iterable<AzureDevOpsWorkItemStateOption> list,
+    ) {
+      for (final opt in list) {
+        if (opt.name.trim().toLowerCase() != target) continue;
+        if ((opt.color ?? '').trim().isNotEmpty) {
+          return opt;
+        }
+        fallbackWithoutColor ??= opt;
+      }
+      return null;
+    }
+
+    // 1. Metadata exacta por (project, workItemType)
+    if (cleanProject.isNotEmpty && cleanType.isNotEmpty) {
+      final exact =
+          _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
+            cleanProject,
+            cleanType,
+          )];
+      if (exact != null) {
+        final hit = scanList(exact.states);
+        if (hit != null) return hit;
+      }
+    }
+
+    // 2. Tipos de Work Item cacheados por proyecto (incluyen states embebidos)
+    if (cleanProject.isNotEmpty) {
+      for (final entry in _workItemTypesByProjectCache.entries) {
+        if (!entry.key.startsWith('$cleanProject::')) continue;
+        if (cleanType.isNotEmpty) {
+          for (final t in entry.value) {
+            if (_normalizeWorkItemTypeKey(t.name) == cleanType) {
+              final hit = scanList(t.states);
+              if (hit != null) return hit;
+            }
+          }
+        }
+        for (final t in entry.value) {
+          final hit = scanList(t.states);
+          if (hit != null) return hit;
+        }
+      }
+    }
+
+    // 3. Listado de estados cacheado por proyecto
+    if (cleanProject.isNotEmpty) {
+      for (final entry in _statesByTypesCache.entries) {
+        if (!entry.key.startsWith('$cleanProject::')) continue;
+        final hit = scanList(entry.value);
+        if (hit != null) return hit;
+      }
+    }
+
+    // 4. Metadata cacheada por tipo de Work Item
+    if (cleanType.isNotEmpty) {
+      final byType = _metadataByTypeCache[cleanType];
+      if (byType != null) {
+        final hit = scanList(byType.states);
+        if (hit != null) return hit;
+      }
+    }
+
+    // 5. Fallback general sobre las cachés disponibles
+    for (final meta in _metadataByProjectAndTypeCache.values) {
+      final hit = scanList(meta.states);
+      if (hit != null) return hit;
+    }
+    for (final states in _statesByTypesCache.values) {
+      final hit = scanList(states);
+      if (hit != null) return hit;
+    }
+    for (final types in _workItemTypesByProjectCache.values) {
+      for (final t in types) {
+        final hit = scanList(t.states);
+        if (hit != null) return hit;
+      }
+    }
+    for (final meta in _metadataByTypeCache.values) {
+      final hit = scanList(meta.states);
+      if (hit != null) return hit;
+    }
+
+    return fallbackWithoutColor;
+  }
+
   /// Precarga en paralelo los metadatos de cada `workItemType` distinto que
   /// aún no esté cacheado, realizando como máximo una solicitud por tipo.
   ///

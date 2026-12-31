@@ -6353,7 +6353,12 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                           ],
                           if (wi != null) ...[
                             const SizedBox(width: 6),
-                            DevOpsStateBadge(state: wi.state),
+                            DevOpsStateBadge(
+                              state: wi.state,
+                              stateOptions: _availableDevOpsStates,
+                              project: wi.project,
+                              workItemType: wi.workItemType,
+                            ),
                           ],
                           const SizedBox(width: 6),
                           _buildEnvFlowPill(
@@ -6429,7 +6434,13 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                             estadoVinculo: 'Vinculado',
                             workItemId: wiId,
                           ),
-                        if (wi != null) DevOpsStateBadge(state: wi.state),
+                        if (wi != null)
+                          DevOpsStateBadge(
+                            state: wi.state,
+                            stateOptions: _availableDevOpsStates,
+                            project: wi.project,
+                            workItemType: wi.workItemType,
+                          ),
                         _buildEnvFlowPill(
                           ticket.database ?? 'DESA',
                           ticket.databaseDestino ?? 'PROD',
@@ -7303,7 +7314,12 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                                     isDark,
                                   ),
                                 if (wi != null)
-                                  DevOpsStateBadge(state: wi.state),
+                                  DevOpsStateBadge(
+                                    state: wi.state,
+                                    stateOptions: _availableDevOpsStates,
+                                    project: wi.project,
+                                    workItemType: wi.workItemType,
+                                  ),
                               ],
                             ),
                           ],
@@ -8040,7 +8056,12 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    DevOpsStateBadge(state: wi.state),
+                    DevOpsStateBadge(
+                      state: wi.state,
+                      stateOptions: _availableDevOpsStates,
+                      project: wi.project,
+                      workItemType: wi.workItemType,
+                    ),
                     if (wi.workItemType.trim().isNotEmpty)
                       Text(
                         wi.workItemType,

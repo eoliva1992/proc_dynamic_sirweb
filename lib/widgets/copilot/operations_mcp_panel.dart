@@ -228,6 +228,8 @@ class _OperationsProjectAndMcpPanelState
   final Map<String, String> _toolFilterByServer = <String, String>{};
   final Map<String, TextEditingController> _toolFilterCtrls =
       <String, TextEditingController>{};
+  final Map<String, ScrollController> _toolScrollCtrls =
+      <String, ScrollController>{};
   final Map<String, _McpToolViewFilter> _toolViewFilterByServer =
       <String, _McpToolViewFilter>{};
 
@@ -236,11 +238,18 @@ class _OperationsProjectAndMcpPanelState
     for (final ctrl in _toolFilterCtrls.values) {
       ctrl.dispose();
     }
+    for (final ctrl in _toolScrollCtrls.values) {
+      ctrl.dispose();
+    }
     super.dispose();
   }
 
   TextEditingController _filterCtrlFor(String serverKey) {
     return _toolFilterCtrls.putIfAbsent(serverKey, TextEditingController.new);
+  }
+
+  ScrollController _toolScrollCtrlFor(String serverKey) {
+    return _toolScrollCtrls.putIfAbsent(serverKey, ScrollController.new);
   }
 
   @override
@@ -1286,6 +1295,48 @@ class _OperationsProjectAndMcpPanelState
                           },
                         ),
                       ],
+                      if (filterText.isNotEmpty ||
+                          viewFilter != _McpToolViewFilter.all) ...[
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Text(
+                              'Mostrando ${visibleTools.length} de ${srv.availableTools.length} herramientas',
+                              style: TextStyle(
+                                fontSize: 10.6,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                            const Spacer(),
+                            InkWell(
+                              onTap: () {
+                                filterCtrl.clear();
+                                setState(() {
+                                  _toolFilterByServer.remove(srv.serverKey);
+                                  _toolViewFilterByServer[srv.serverKey] =
+                                      _McpToolViewFilter.all;
+                                });
+                              },
+                              borderRadius: BorderRadius.circular(5),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  'Limpiar filtros',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.primary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       if (visibleTools.isEmpty)
                         Container(
@@ -1325,20 +1376,26 @@ class _OperationsProjectAndMcpPanelState
                           ),
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxHeight: 240),
-                            child: SingleChildScrollView(
-                              child: Wrap(
-                                spacing: 6,
-                                runSpacing: 6,
-                                children: [
-                                  for (final tool in visibleTools)
-                                    _buildToolChip(
-                                      cs: cs,
-                                      isDark: isDark,
-                                      srv: srv,
-                                      tool: tool,
-                                      controlsEnabled: controlsEnabled,
-                                    ),
-                                ],
+                            child: Scrollbar(
+                              controller: _toolScrollCtrlFor(srv.serverKey),
+                              thumbVisibility: visibleTools.length > 12,
+                              child: SingleChildScrollView(
+                                controller: _toolScrollCtrlFor(srv.serverKey),
+                                padding: const EdgeInsets.only(right: 6),
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final tool in visibleTools)
+                                      _buildToolChip(
+                                        cs: cs,
+                                        isDark: isDark,
+                                        srv: srv,
+                                        tool: tool,
+                                        controlsEnabled: controlsEnabled,
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),

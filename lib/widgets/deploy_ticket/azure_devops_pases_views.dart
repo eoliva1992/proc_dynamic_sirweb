@@ -13,6 +13,7 @@ import '../../services/azure_devops_service.dart';
 import '../../services/devops_user_mention_service.dart';
 import '../../services/notification_service.dart';
 import '../../services/pinned_items_service.dart';
+import '../../utils/devops_state_style.dart';
 import '../app_toast.dart';
 import '../copilot/work_item_copilot_dialog.dart';
 import '../guided_tour/tour_catalog.dart';
@@ -4087,7 +4088,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                               ),
                             ),
                             const SizedBox(width: 8),
-                            DevOpsStateBadge(state: wi.state),
+                            DevOpsStateBadge(
+                              state: wi.state,
+                              stateOptions: _availableStates,
+                              project: _resolveProjectForCandidate(wi),
+                              workItemType: wi.workItemType,
+                            ),
                             if (isOutOfFilter) ...[
                               const SizedBox(width: 6),
                               _buildOutOfFilterBadge(isDark),
@@ -4238,7 +4244,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                       projectName,
                                       isDark,
                                     ),
-                                    DevOpsStateBadge(state: wi.state),
+                                    DevOpsStateBadge(
+                                      state: wi.state,
+                                      stateOptions: _availableStates,
+                                      project: projectName,
+                                      workItemType: wi.workItemType,
+                                    ),
                                     if (isOutOfFilter)
                                       _buildOutOfFilterBadge(isDark),
                                     if (wi.tieneTicketDespliegueLocal)
@@ -4815,6 +4826,15 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                                         DevOpsStateBadge(
                                                           state:
                                                               _selected!.state,
+                                                          stateOptions:
+                                                              _availableStates,
+                                                          project:
+                                                              _resolveProjectForCandidate(
+                                                                _selected!,
+                                                              ),
+                                                          workItemType:
+                                                              _selected!
+                                                                  .workItemType,
                                                         ),
                                                       ],
                                                     ],
@@ -5095,36 +5115,33 @@ class DevOpsLinkStatusBadge extends StatelessWidget {
 
 class DevOpsStateBadge extends StatelessWidget {
   final String state;
-  const DevOpsStateBadge({super.key, required this.state});
+  final List<AzureDevOpsWorkItemStateOption>? stateOptions;
+  final String? project;
+  final String? workItemType;
+  final Color? colorOverride;
+
+  const DevOpsStateBadge({
+    super.key,
+    required this.state,
+    this.stateOptions,
+    this.project,
+    this.workItemType,
+    this.colorOverride,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final lower = state.toLowerCase();
-    final Color color;
-    final IconData icon;
-    if (lower.contains('hecho') ||
-        lower.contains('cerrad') ||
-        lower.contains('complet') ||
-        lower.contains('done') ||
-        lower.contains('closed')) {
-      color = Colors.green;
-      icon = Icons.check_circle_rounded;
-    } else if (lower.contains('curso') ||
-        lower.contains('progreso') ||
-        lower.contains('activo') ||
-        lower.contains('active') ||
-        lower.contains('doing')) {
-      color = const Color(0xFF0078D4);
-      icon = Icons.play_circle_filled_rounded;
-    } else if (lower.contains('bloque') ||
-        lower.contains('rechaz') ||
-        lower.contains('removed')) {
-      color = Colors.redAccent;
-      icon = Icons.block_rounded;
-    } else {
-      color = Colors.amber.shade700;
-      icon = Icons.radio_button_checked_rounded;
-    }
+    final brightness = Theme.of(context).brightness;
+    final style = resolveDevOpsStateStyle(
+      state,
+      stateOptions: stateOptions,
+      project: project,
+      workItemType: workItemType,
+      brightness: brightness,
+      colorOverride: colorOverride,
+    );
+    final color = style.color;
+    final icon = style.icon;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
       decoration: BoxDecoration(

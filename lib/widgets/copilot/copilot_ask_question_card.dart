@@ -399,6 +399,7 @@ class _CopilotAskQuestionCardState extends State<CopilotAskQuestionCard> {
             enabled: !widget.disabled,
             minLines: 1,
             maxLines: 3,
+            textInputAction: TextInputAction.send,
             style: const TextStyle(fontSize: 12),
             onSubmitted: (_) {
               if (_canSubmit) _handleSubmit();
@@ -406,8 +407,8 @@ class _CopilotAskQuestionCardState extends State<CopilotAskQuestionCard> {
             decoration: InputDecoration(
               isDense: true,
               hintText: q.options.isEmpty
-                  ? 'Escribe tu respuesta…'
-                  : 'Otra respuesta o comentario adicional (opcional)…',
+                  ? 'Escribe tu respuesta… (Enter para enviar)'
+                  : 'Otra respuesta o comentario adicional (opcional · Enter para enviar)…',
               hintStyle: TextStyle(
                 fontSize: 11.5,
                 color: cs.onSurfaceVariant.withValues(alpha: 0.72),

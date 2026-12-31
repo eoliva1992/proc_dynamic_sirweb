@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
@@ -9,6 +10,7 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/azure_devops_models.dart';
+import '../../models/code_highlight.dart';
 import '../../services/azure_devops_auth_service.dart';
 import '../../services/devops_user_mention_service.dart';
 import '../app_toast.dart';
@@ -1117,79 +1119,113 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
 
     if (headerRows.isEmpty && bodyRows.isEmpty) return const SizedBox.shrink();
 
+    final rawHeaders = headerRows.isNotEmpty
+        ? headerRows.first
+              .map((c) => _extractPlainText(c.children ?? const []).trim())
+              .toList(growable: false)
+        : const <String>[];
+    final rawBody = bodyRows
+        .map(
+          (r) => r
+              .map((c) => _extractPlainText(c.children ?? const []).trim())
+              .toList(growable: false),
+        )
+        .toList(growable: false);
+
     final borderColor = cs.outlineVariant.withValues(alpha: 0.55);
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Container(
-        decoration: BoxDecoration(
-          border: Border.all(color: borderColor),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Table(
-          defaultColumnWidth: const IntrinsicColumnWidth(),
-          border: TableBorder.symmetric(
-            inside: BorderSide(color: borderColor, width: 0.8),
-          ),
-          children: [
-            for (final row in headerRows)
-              TableRow(
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerHighest.withValues(
-                    alpha: isDark ? 0.55 : 0.7,
+    final tableWidget = Table(
+      defaultColumnWidth: const IntrinsicColumnWidth(),
+      border: TableBorder.symmetric(
+        inside: BorderSide(color: borderColor, width: 0.8),
+      ),
+      children: [
+        for (final row in headerRows)
+          TableRow(
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(
+                alpha: isDark ? 0.55 : 0.72,
+              ),
+            ),
+            children: [
+              for (final cell in row)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Text.rich(
+                    TextSpan(
+                      children: _buildInlineSpans(
+                        cell.children ?? const [],
+                        style: baseStyle.copyWith(
+                          fontWeight: FontWeight.w700,
+                          fontSize: widget.fontSize - 0.5,
+                        ),
+                        cs: cs,
+                        isDark: isDark,
+                      ),
+                    ),
                   ),
                 ),
-                children: [
-                  for (final cell in row)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      child: Text.rich(
-                        TextSpan(
-                          children: _buildInlineSpans(
-                            cell.children ?? const [],
-                            style: baseStyle.copyWith(
-                              fontWeight: FontWeight.w700,
-                              fontSize: widget.fontSize - 0.5,
-                            ),
-                            cs: cs,
-                            isDark: isDark,
-                          ),
+            ],
+          ),
+        for (var i = 0; i < bodyRows.length; i++)
+          TableRow(
+            decoration: i.isOdd
+                ? BoxDecoration(
+                    color: cs.surfaceContainerHighest.withValues(
+                      alpha: isDark ? 0.20 : 0.32,
+                    ),
+                  )
+                : null,
+            children: [
+              for (final cell in bodyRows[i])
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Text.rich(
+                    TextSpan(
+                      children: _buildInlineSpans(
+                        cell.children ?? const [],
+                        style: baseStyle.copyWith(
+                          fontSize: widget.fontSize - 0.5,
                         ),
+                        cs: cs,
+                        isDark: isDark,
                       ),
                     ),
-                ],
-              ),
-            for (final row in bodyRows)
-              TableRow(
-                children: [
-                  for (final cell in row)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      child: Text.rich(
-                        TextSpan(
-                          children: _buildInlineSpans(
-                            cell.children ?? const [],
-                            style: baseStyle.copyWith(
-                              fontSize: widget.fontSize - 0.5,
-                            ),
-                            cs: cs,
-                            isDark: isDark,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-          ],
-        ),
-      ),
+                  ),
+                ),
+            ],
+          ),
+      ],
     );
+
+    return _MarkdownTableCard(
+      headers: rawHeaders,
+      rows: rawBody,
+      isDark: isDark,
+      cs: cs,
+      tableChild: tableWidget,
+    );
+  }
+
+  static String _extractPlainText(List<md.Node> nodes) {
+    final buf = StringBuffer();
+    for (final node in nodes) {
+      if (node is md.Text) {
+        buf.write(node.text);
+      } else if (node is md.Element) {
+        if (node.tag == 'br') {
+          buf.write(' ');
+        } else {
+          buf.write(_extractPlainText(node.children ?? const []));
+        }
+      }
+    }
+    return buf.toString();
   }
 
   List<InlineSpan> _buildTextWithMentions(
@@ -1427,7 +1463,210 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
   }
 }
 
-class _CodeBlockCard extends StatelessWidget {
+class _MarkdownTableCard extends StatefulWidget {
+  final List<String> headers;
+  final List<List<String>> rows;
+  final bool isDark;
+  final ColorScheme cs;
+  final Widget tableChild;
+
+  const _MarkdownTableCard({
+    required this.headers,
+    required this.rows,
+    required this.isDark,
+    required this.cs,
+    required this.tableChild,
+  });
+
+  @override
+  State<_MarkdownTableCard> createState() => _MarkdownTableCardState();
+}
+
+class _MarkdownTableCardState extends State<_MarkdownTableCard> {
+  String? _copiedFormat;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  String _toTsv() {
+    String cleanCell(String v) => v.replaceAll(RegExp(r'[\t\r\n]+'), ' ');
+    final lines = <String>[];
+    if (widget.headers.isNotEmpty) {
+      lines.add(widget.headers.map(cleanCell).join('\t'));
+    }
+    for (final row in widget.rows) {
+      lines.add(row.map(cleanCell).join('\t'));
+    }
+    return lines.join('\n');
+  }
+
+  String _toMarkdown() {
+    String esc(String v) =>
+        v.replaceAll('|', r'\|').replaceAll(RegExp(r'[\r\n]+'), ' ');
+    final colCount = widget.headers.isNotEmpty
+        ? widget.headers.length
+        : (widget.rows.isNotEmpty ? widget.rows.first.length : 0);
+    if (colCount == 0) return '';
+    final lines = <String>[];
+    final headerCells = widget.headers.isNotEmpty
+        ? widget.headers
+        : List<String>.filled(colCount, '');
+    lines.add('| ${headerCells.map(esc).join(' | ')} |');
+    lines.add('| ${List<String>.filled(colCount, '---').join(' | ')} |');
+    for (final row in widget.rows) {
+      final padded = List<String>.generate(
+        colCount,
+        (i) => i < row.length ? esc(row[i]) : '',
+      );
+      lines.add('| ${padded.join(' | ')} |');
+    }
+    return lines.join('\n');
+  }
+
+  void _copy(String format) {
+    final text = format == 'tsv' ? _toTsv() : _toMarkdown();
+    Clipboard.setData(ClipboardData(text: text));
+    AppToast.info(
+      format == 'tsv'
+          ? 'Tabla copiada (formato Excel/TSV).'
+          : 'Tabla copiada en Markdown.',
+    );
+    _copiedTimer?.cancel();
+    setState(() => _copiedFormat = format);
+    _copiedTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() => _copiedFormat = null);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = widget.cs;
+    final isDark = widget.isDark;
+    final borderColor = cs.outlineVariant.withValues(alpha: 0.55);
+    final rowCount = widget.rows.length;
+
+    return Container(
+      key: const ValueKey('devops_markdown_table_card'),
+      decoration: BoxDecoration(
+        border: Border.all(color: borderColor),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.035)
+                  : Colors.black.withValues(alpha: 0.035),
+              border: Border(
+                bottom: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.35),
+                ),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.table_chart_outlined,
+                  size: 13,
+                  color: cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  rowCount == 1 ? 'TABLA · 1 fila' : 'TABLA · $rowCount filas',
+                  style: TextStyle(
+                    fontSize: 9.8,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.4,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                _buildCopyAction(
+                  key: const ValueKey('devops_table_copy_tsv_btn'),
+                  label: _copiedFormat == 'tsv' ? 'Copiado' : 'Excel',
+                  icon: _copiedFormat == 'tsv'
+                      ? Icons.check_rounded
+                      : Icons.grid_on_rounded,
+                  copied: _copiedFormat == 'tsv',
+                  tooltip: 'Copiar tabla para pegar en Excel (TSV)',
+                  onTap: () => _copy('tsv'),
+                  cs: cs,
+                ),
+                const SizedBox(width: 6),
+                _buildCopyAction(
+                  key: const ValueKey('devops_table_copy_md_btn'),
+                  label: _copiedFormat == 'md' ? 'Copiado' : 'Markdown',
+                  icon: _copiedFormat == 'md'
+                      ? Icons.check_rounded
+                      : Icons.copy_rounded,
+                  copied: _copiedFormat == 'md',
+                  tooltip: 'Copiar tabla en formato Markdown',
+                  onTap: () => _copy('md'),
+                  cs: cs,
+                ),
+              ],
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: widget.tableChild,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCopyAction({
+    required Key key,
+    required String label,
+    required IconData icon,
+    required bool copied,
+    required String tooltip,
+    required VoidCallback onTap,
+    required ColorScheme cs,
+  }) {
+    final color = copied ? const Color(0xFF16A34A) : cs.onSurfaceVariant;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(4),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 12, color: color),
+              const SizedBox(width: 3),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 10.2,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CodeBlockCard extends StatefulWidget {
   final String code;
   final String language;
   final bool isDark;
@@ -1441,10 +1680,127 @@ class _CodeBlockCard extends StatelessWidget {
   });
 
   @override
+  State<_CodeBlockCard> createState() => _CodeBlockCardState();
+}
+
+class _CodeBlockCardState extends State<_CodeBlockCard> {
+  static const int _collapseLineThreshold = 22;
+  static const double _collapsedMaxHeight = 340;
+
+  bool _expanded = false;
+  bool _copied = false;
+  Timer? _copiedTimer;
+  List<TextSpan>? _cachedSpans;
+
+  @override
+  void initState() {
+    super.initState();
+    _rebuildSpans();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CodeBlockCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.code != widget.code ||
+        oldWidget.language != widget.language ||
+        oldWidget.isDark != widget.isDark) {
+      _rebuildSpans();
+    }
+  }
+
+  void _rebuildSpans() {
+    _cachedSpans = highlightCode(
+      widget.code,
+      widget.language,
+      isDark: widget.isDark,
+    );
+  }
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleCopy() {
+    Clipboard.setData(ClipboardData(text: widget.code));
+    AppToast.info('Código copiado al portapapeles.');
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() => _copied = false);
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final isDark = widget.isDark;
+    final cs = widget.cs;
     final bg = isDark
         ? const Color(0xFF141519)
         : cs.surfaceContainerHighest.withValues(alpha: 0.6);
+
+    final lineCount = '\n'.allMatches(widget.code).length + 1;
+    final isLong = lineCount > _collapseLineThreshold;
+    final isCollapsed = isLong && !_expanded;
+    final showLineNumbers = lineCount > 1;
+
+    final codeTextStyle = TextStyle(
+      fontFamily: 'Consolas',
+      fontSize: 11.5,
+      height: 1.45,
+      color: isDark ? const Color(0xFFD4D4D4) : cs.onSurface,
+    );
+
+    final scrollableCode = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.all(10),
+      child: Text.rich(TextSpan(style: codeTextStyle, children: _cachedSpans)),
+    );
+
+    final Widget codeWidget;
+    if (showLineNumbers) {
+      final lineNumbersText = List<String>.generate(
+        lineCount,
+        (i) => '${i + 1}',
+      ).join('\n');
+      codeWidget = Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SelectionContainer.disabled(
+            child: Container(
+              key: const ValueKey('devops_code_block_line_numbers'),
+              padding: const EdgeInsets.fromLTRB(9, 10, 8, 10),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.025)
+                    : Colors.black.withValues(alpha: 0.025),
+                border: Border(
+                  right: BorderSide(
+                    color: cs.outlineVariant.withValues(alpha: 0.28),
+                  ),
+                ),
+              ),
+              child: Text(
+                lineNumbersText,
+                textAlign: TextAlign.right,
+                style: codeTextStyle.copyWith(
+                  color: cs.onSurfaceVariant.withValues(
+                    alpha: isDark ? 0.52 : 0.62,
+                  ),
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ),
+          Expanded(child: scrollableCode),
+        ],
+      );
+    } else {
+      codeWidget = scrollableCode;
+    }
 
     return Container(
       decoration: BoxDecoration(
@@ -1459,7 +1815,7 @@ class _CodeBlockCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: isDark
                   ? Colors.white.withValues(alpha: 0.04)
@@ -1475,7 +1831,9 @@ class _CodeBlockCard extends StatelessWidget {
                 Icon(Icons.code_rounded, size: 13, color: cs.onSurfaceVariant),
                 const SizedBox(width: 6),
                 Text(
-                  language.isNotEmpty ? language.toUpperCase() : 'CÓDIGO',
+                  widget.language.isNotEmpty
+                      ? widget.language.toUpperCase()
+                      : 'CÓDIGO',
                   style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
@@ -1483,13 +1841,68 @@ class _CodeBlockCard extends StatelessWidget {
                     color: cs.onSurfaceVariant,
                   ),
                 ),
+                if (isLong) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(
+                        alpha: isDark ? 0.55 : 0.85,
+                      ),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      '$lineCount líneas',
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
                 const Spacer(),
+                if (isLong) ...[
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: () => setState(() => _expanded = !_expanded),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _expanded
+                                ? Icons.unfold_less_rounded
+                                : Icons.unfold_more_rounded,
+                            size: 13,
+                            color: cs.primary,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            _expanded ? 'Contraer' : 'Expandir',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: cs.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 InkWell(
                   borderRadius: BorderRadius.circular(4),
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: code));
-                    AppToast.info('Código copiado al portapapeles.');
-                  },
+                  onTap: _handleCopy,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 6,
@@ -1499,16 +1912,20 @@ class _CodeBlockCard extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          Icons.copy_rounded,
+                          _copied ? Icons.check_rounded : Icons.copy_rounded,
                           size: 12,
-                          color: cs.onSurfaceVariant,
+                          color: _copied
+                              ? const Color(0xFF16A34A)
+                              : cs.onSurfaceVariant,
                         ),
                         const SizedBox(width: 4),
                         Text(
-                          'Copiar',
+                          _copied ? 'Copiado' : 'Copiar',
                           style: TextStyle(
                             fontSize: 10.5,
-                            color: cs.onSurfaceVariant,
+                            color: _copied
+                                ? const Color(0xFF16A34A)
+                                : cs.onSurfaceVariant,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
@@ -1519,19 +1936,90 @@ class _CodeBlockCard extends StatelessWidget {
               ],
             ),
           ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.all(10),
-            child: Text(
-              code,
-              style: TextStyle(
-                fontFamily: 'Consolas',
-                fontSize: 11.5,
-                height: 1.45,
-                color: isDark ? const Color(0xFFD4D4D4) : cs.onSurface,
-              ),
-            ),
-          ),
+          if (isCollapsed)
+            Stack(
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxHeight: _collapsedMaxHeight,
+                  ),
+                  child: ClipRect(
+                    child: SingleChildScrollView(
+                      physics: const NeverScrollableScrollPhysics(),
+                      child: codeWidget,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 54,
+                  child: IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [bg.withValues(alpha: 0.0), bg],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 6,
+                  child: Center(
+                    child: Material(
+                      color: cs.surfaceContainerHigh.withValues(
+                        alpha: isDark ? 0.92 : 0.96,
+                      ),
+                      borderRadius: BorderRadius.circular(999),
+                      elevation: 1,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () => setState(() => _expanded = true),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: cs.primary.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.expand_more_rounded,
+                                size: 14,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Mostrar todo ($lineCount líneas)',
+                                style: TextStyle(
+                                  fontSize: 10.6,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          else
+            codeWidget,
         ],
       ),
     );

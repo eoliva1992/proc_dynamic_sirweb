@@ -182,6 +182,10 @@ bool _localSubprogramHasBody(String stripped, int afterKwOffset) {
 /// - Comentarios y literales de texto (incluso `q'[...]'`) no cuentan `;`.
 List<SqlStatement> splitStatements(String script) {
   final stripped = stripPlSqlNoise(script);
+  assert(
+    stripped.length == script.length,
+    'stripPlSqlNoise debe preservar la longitud 1:1 del script original',
+  );
   final statements = <SqlStatement>[];
   var start = 0;
   var depth = 0;
@@ -191,11 +195,11 @@ List<SqlStatement> splitStatements(String script) {
   var objectHasSeenBlock = false;
 
   // Precalculamos las posiciones de fin de línea en una única pasada O(N).
-  // Esto evita la complejidad cuadrática O(N^2) que provocaba `substring(0, offset)`
-  // repetido en scripts con miles de líneas.
+  // Se calcula sobre `stripped` (misma longitud 1:1 que `script`) para cubrir
+  // tanto LF (`\n`), CRLF (`\r\n` → ` \n`) como CR aislado (`\r` → `\n`).
   final lineBreakOffsets = <int>[];
-  for (var k = 0; k < script.length; k++) {
-    if (script.codeUnitAt(k) == 0x0A) {
+  for (var k = 0; k < stripped.length; k++) {
+    if (stripped.codeUnitAt(k) == 0x0A) {
       lineBreakOffsets.add(k);
     }
   }

@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:proc_dynamic_sirweb/models/copilot_models.dart';
 import 'package:proc_dynamic_sirweb/models/operations_project_models.dart';
 import 'package:proc_dynamic_sirweb/services/copilot_acp_session.dart';
+import 'package:proc_dynamic_sirweb/services/copilot_attachment_store.dart';
 import 'package:proc_dynamic_sirweb/services/copilot_config_service.dart';
 
 class _FakeAcpTransport implements CopilotAcpTransport {
@@ -713,6 +716,502 @@ void main() {
 
         await session.dispose();
         await session2.dispose();
+      },
+    );
+
+    test(
+      'envía bloques type=image en base64 cuando initialize anuncia promptCapabilities.image=true',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'copilot_acp_img_test_',
+        );
+        final prevOverride =
+            CopilotAttachmentStore.instance.rootDirectoryOverride;
+        CopilotAttachmentStore.instance.rootDirectoryOverride = tempDir;
+
+        try {
+          final sampleBytes = Uint8List.fromList(<int>[
+            137,
+            80,
+            78,
+            71,
+            1,
+            2,
+            3,
+          ]);
+          final att = await CopilotAttachmentStore.instance.saveImage(
+            workItemId: 777,
+            fileName: 'error_pantalla.png',
+            bytes: sampleBytes,
+          );
+
+          List<dynamic>? capturedPromptBlocks;
+          final session = CopilotAcpSession(
+            transportFactory:
+                ({
+                  required String executable,
+                  required List<String> arguments,
+                  String? workingDirectory,
+                }) async {
+                  return _FakeAcpTransport(
+                    onClientMessage: (msg, transport) {
+                      final id = msg['id'];
+                      final method = msg['method'] as String?;
+                      if (method == 'initialize') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{
+                            'protocolVersion': 1,
+                            'agentCapabilities': <String, Object?>{
+                              'promptCapabilities': <String, Object?>{
+                                'image': true,
+                              },
+                            },
+                          },
+                        });
+                      } else if (method == 'session/new') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'sessionId': 'acp-img-1'},
+                        });
+                      } else if (method == 'session/prompt') {
+                        capturedPromptBlocks =
+                            (msg['params'] as Map)['prompt'] as List<dynamic>;
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'method': 'session/update',
+                          'params': <String, Object?>{
+                            'sessionId': 'acp-img-1',
+                            'update': <String, Object?>{
+                              'sessionUpdate': 'agent_message_chunk',
+                              'messageId': 'm-$id',
+                              'content': <String, Object?>{
+                                'type': 'text',
+                                'text': 'Imagen analizada correctamente.',
+                              },
+                            },
+                          },
+                        });
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'stopReason': 'end_turn'},
+                        });
+                      }
+                    },
+                  );
+                },
+          );
+
+          final result = await session.sendPrompt(
+            prompt: '',
+            spec: _makeSpec(),
+            attachments: <CopilotImageAttachment>[att],
+          );
+
+          expect(session.supportsImagePrompts, isTrue);
+          expect(result.text, 'Imagen analizada correctamente.');
+          expect(capturedPromptBlocks, isNotNull);
+          expect(capturedPromptBlocks!.length, 2);
+
+          final textBlock = capturedPromptBlocks![0] as Map<String, dynamic>;
+          expect(textBlock['type'], 'text');
+          expect(textBlock['text'], 'Analiza la imagen adjunta.');
+
+          final imgBlock = capturedPromptBlocks![1] as Map<String, dynamic>;
+          expect(imgBlock['type'], 'image');
+          expect(imgBlock['mimeType'], 'image/png');
+          expect(imgBlock['data'], base64Encode(sampleBytes));
+
+          await session.dispose();
+        } finally {
+          CopilotAttachmentStore.instance.rootDirectoryOverride = prevOverride;
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'usa respaldo por ruta local en texto cuando initialize no anuncia promptCapabilities.image',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'copilot_acp_img_fb_',
+        );
+        final prevOverride =
+            CopilotAttachmentStore.instance.rootDirectoryOverride;
+        CopilotAttachmentStore.instance.rootDirectoryOverride = tempDir;
+
+        try {
+          final att = await CopilotAttachmentStore.instance.saveImage(
+            workItemId: 778,
+            fileName: 'captura.jpg',
+            bytes: Uint8List.fromList(<int>[255, 216, 255, 224]),
+          );
+
+          List<dynamic>? capturedPromptBlocks;
+          final session = CopilotAcpSession(
+            transportFactory:
+                ({
+                  required String executable,
+                  required List<String> arguments,
+                  String? workingDirectory,
+                }) async {
+                  return _FakeAcpTransport(
+                    onClientMessage: (msg, transport) {
+                      final id = msg['id'];
+                      final method = msg['method'] as String?;
+                      if (method == 'initialize') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'protocolVersion': 1},
+                        });
+                      } else if (method == 'session/new') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'sessionId': 'acp-fb-1'},
+                        });
+                      } else if (method == 'session/prompt') {
+                        capturedPromptBlocks =
+                            (msg['params'] as Map)['prompt'] as List<dynamic>;
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'method': 'session/update',
+                          'params': <String, Object?>{
+                            'sessionId': 'acp-fb-1',
+                            'update': <String, Object?>{
+                              'sessionUpdate': 'agent_message_chunk',
+                              'messageId': 'm-$id',
+                              'content': <String, Object?>{
+                                'type': 'text',
+                                'text': 'Revisada por ruta.',
+                              },
+                            },
+                          },
+                        });
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'stopReason': 'end_turn'},
+                        });
+                      }
+                    },
+                  );
+                },
+          );
+
+          await session.sendPrompt(
+            prompt: 'Revisa este error',
+            spec: _makeSpec(),
+            attachments: <CopilotImageAttachment>[att],
+          );
+
+          expect(session.supportsImagePrompts, isFalse);
+          expect(capturedPromptBlocks, isNotNull);
+          expect(capturedPromptBlocks!.length, 1);
+
+          final textBlock = capturedPromptBlocks![0] as Map<String, dynamic>;
+          expect(textBlock['type'], 'text');
+          expect(textBlock['text'], contains('Revisa este error'));
+          expect(textBlock['text'], contains(att.localPath));
+
+          await session.dispose();
+        } finally {
+          CopilotAttachmentStore.instance.rootDirectoryOverride = prevOverride;
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'adjunta archivos no imagen (SQL + PDF) con ruta local y contenido inline para texto pequeño',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'copilot_acp_file_att_',
+        );
+        final prevOverride =
+            CopilotAttachmentStore.instance.rootDirectoryOverride;
+        CopilotAttachmentStore.instance.rootDirectoryOverride = tempDir;
+
+        try {
+          final sqlAtt = await CopilotAttachmentStore.instance.saveFile(
+            workItemId: 779,
+            fileName: 'regla.sql',
+            bytes: Uint8List.fromList('SELECT 1 FROM DUAL;'.codeUnits),
+          );
+          final pdfAtt = await CopilotAttachmentStore.instance.saveFile(
+            workItemId: 779,
+            fileName: 'manual.pdf',
+            bytes: Uint8List.fromList(<int>[0x25, 0x50, 0x44, 0x46]),
+          );
+
+          List<dynamic>? capturedPromptBlocks;
+          final session = CopilotAcpSession(
+            transportFactory:
+                ({
+                  required String executable,
+                  required List<String> arguments,
+                  String? workingDirectory,
+                }) async {
+                  return _FakeAcpTransport(
+                    onClientMessage: (msg, transport) {
+                      final id = msg['id'];
+                      final method = msg['method'] as String?;
+                      if (method == 'initialize') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{
+                            'protocolVersion': 1,
+                            'agentCapabilities': <String, Object?>{
+                              'promptCapabilities': <String, Object?>{
+                                'image': true,
+                              },
+                            },
+                          },
+                        });
+                      } else if (method == 'session/new') {
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'sessionId': 'acp-f-1'},
+                        });
+                      } else if (method == 'session/prompt') {
+                        capturedPromptBlocks =
+                            (msg['params'] as Map)['prompt'] as List<dynamic>;
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'method': 'session/update',
+                          'params': <String, Object?>{
+                            'sessionId': 'acp-f-1',
+                            'update': <String, Object?>{
+                              'sessionUpdate': 'agent_message_chunk',
+                              'messageId': 'm-$id',
+                              'content': <String, Object?>{
+                                'type': 'text',
+                                'text': 'Archivos analizados.',
+                              },
+                            },
+                          },
+                        });
+                        transport.emitServerJson(<String, Object?>{
+                          'jsonrpc': '2.0',
+                          'id': id,
+                          'result': <String, Object?>{'stopReason': 'end_turn'},
+                        });
+                      }
+                    },
+                  );
+                },
+          );
+
+          final result = await session.sendPrompt(
+            prompt: '',
+            spec: _makeSpec(),
+            attachments: <CopilotImageAttachment>[sqlAtt, pdfAtt],
+          );
+
+          expect(result.text, 'Archivos analizados.');
+          expect(capturedPromptBlocks, isNotNull);
+          expect(capturedPromptBlocks!.length, 1);
+
+          final text = (capturedPromptBlocks![0] as Map)['text'] as String;
+          expect(text, contains('Analiza los archivos adjuntos.'));
+          expect(text, contains(sqlAtt.localPath));
+          expect(text, contains('SELECT 1 FROM DUAL;'));
+          expect(text, contains(pdfAtt.localPath));
+
+          await session.dispose();
+        } finally {
+          CopilotAttachmentStore.instance.rootDirectoryOverride = prevOverride;
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'closeConversation conserva supportsImagePrompts y evicta sesiones LRU al superar maxActiveConversations',
+      () async {
+        var sessionCounter = 0;
+        final closedSessionIds = <String>[];
+
+        final session = CopilotAcpSession(
+          maxActiveConversations: 2,
+          transportFactory:
+              ({
+                required String executable,
+                required List<String> arguments,
+                String? workingDirectory,
+              }) async {
+                return _FakeAcpTransport(
+                  onClientMessage: (msg, transport) {
+                    final id = msg['id'];
+                    final method = msg['method'] as String?;
+                    if (method == 'initialize') {
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{
+                          'protocolVersion': 1,
+                          'agentCapabilities': <String, Object?>{
+                            'promptCapabilities': <String, Object?>{
+                              'image': true,
+                            },
+                          },
+                        },
+                      });
+                    } else if (method == 'session/new') {
+                      sessionCounter++;
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{
+                          'sessionId': 'sess-$sessionCounter',
+                        },
+                      });
+                    } else if (method == 'session/close') {
+                      final sid = (msg['params'] as Map)['sessionId'] as String;
+                      closedSessionIds.add(sid);
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{},
+                      });
+                    } else if (method == 'session/prompt') {
+                      final sid = (msg['params'] as Map)['sessionId'] as String;
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'method': 'session/update',
+                        'params': <String, Object?>{
+                          'sessionId': sid,
+                          'update': <String, Object?>{
+                            'sessionUpdate': 'agent_message_chunk',
+                            'messageId': 'm-$id',
+                            'content': <String, Object?>{
+                              'type': 'text',
+                              'text': 'ok-$sid',
+                            },
+                          },
+                        },
+                      });
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{'stopReason': 'end_turn'},
+                      });
+                    }
+                  },
+                );
+              },
+        );
+
+        final spec = _makeSpec();
+        await session.sendPrompt(
+          prompt: 't1',
+          spec: spec,
+          conversationKey: 'wi_1',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        await session.sendPrompt(
+          prompt: 't2',
+          spec: spec,
+          conversationKey: 'wi_2',
+        );
+        expect(session.supportsImagePrompts, isTrue);
+
+        // Abrir una 3ra conversación con maxActiveConversations=2 debe evictar wi_1 (LRU).
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        await session.sendPrompt(
+          prompt: 't3',
+          spec: spec,
+          conversationKey: 'wi_3',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(closedSessionIds, contains('sess-1'));
+        expect(session.sessionIdFor('wi_1'), isNull);
+        expect(session.sessionIdFor('wi_2'), 'sess-2');
+        expect(session.sessionIdFor('wi_3'), 'sess-3');
+        // El daemon compartido sigue soportando imágenes después de cerrar una conversación.
+        expect(session.supportsImagePrompts, isTrue);
+
+        await session.dispose();
+      },
+    );
+
+    test(
+      'session/new extrae lastDiscoveredModels automáticamente del daemon ACP',
+      () async {
+        final session = CopilotAcpSession(
+          transportFactory:
+              ({
+                required String executable,
+                required List<String> arguments,
+                String? workingDirectory,
+              }) async {
+                return _FakeAcpTransport(
+                  onClientMessage: (msg, transport) {
+                    final id = msg['id'];
+                    final method = msg['method'] as String?;
+                    if (method == 'initialize') {
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{'protocolVersion': 1},
+                      });
+                    } else if (method == 'session/new') {
+                      transport.emitServerJson(<String, Object?>{
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': <String, Object?>{
+                          'sessionId': 'sess-models-1',
+                          'models': <String, Object?>{
+                            'currentModelId': 'gpt-5',
+                            'availableModels': <Object?>[
+                              <String, Object?>{
+                                'modelId': 'gpt-5',
+                                'name': 'GPT-5',
+                                'description': 'Modelo principal',
+                                '_meta': <String, Object?>{
+                                  'copilotEnablement': 'enabled',
+                                  'copilotUsage': '1x',
+                                },
+                              },
+                              <String, Object?>{
+                                'modelId': 'claude-sonnet-4.5',
+                                'name': 'Claude Sonnet 4.5',
+                                'description': 'Modelo rápido',
+                                '_meta': <String, Object?>{
+                                  'copilotEnablement': 'enabled',
+                                  'copilotUsage': '1x',
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      });
+                    }
+                  },
+                );
+              },
+        );
+
+        await session.ensureReady(_makeSpec(), conversationKey: 'wi_models');
+        expect(session.lastDiscoveredModels, hasLength(2));
+        expect(session.lastDiscoveredModels.first.id, 'gpt-5');
+        expect(session.lastDiscoveredModels.first.isCurrentDefault, isTrue);
+
+        await session.dispose();
+        expect(session.lastDiscoveredModels, isEmpty);
       },
     );
   });

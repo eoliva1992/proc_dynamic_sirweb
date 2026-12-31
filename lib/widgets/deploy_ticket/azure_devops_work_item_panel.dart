@@ -13,6 +13,7 @@ import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
 import '../../services/devops_user_mention_service.dart';
 import '../../services/notification_service.dart';
+import '../../utils/devops_state_style.dart';
 import '../app_toast.dart';
 import '../copilot/work_item_copilot_dialog.dart';
 import '../floating_window.dart' show showFloatingDialog;
@@ -1953,7 +1954,12 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                     ),
                   ),
                   const SizedBox(width: 6),
-                  _StateChip(state: s.state),
+                  _StateChip(
+                    state: s.state,
+                    stateOptions: _metadata?.states,
+                    project: s.project,
+                    workItemType: s.workItemType,
+                  ),
                   const SizedBox(width: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -2210,19 +2216,6 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     );
   }
 
-  Color? _parseHexColor(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return null;
-    final clean = raw.trim().replaceFirst('#', '');
-    if (clean.length == 6) {
-      final value = int.tryParse('FF$clean', radix: 16);
-      if (value != null) return Color(value);
-    } else if (clean.length == 8) {
-      final value = int.tryParse(clean, radix: 16);
-      if (value != null) return Color(value);
-    }
-    return null;
-  }
-
   static const Set<String> _hiddenExtraFieldKeys = {
     'system.id',
     'system.rev',
@@ -2371,31 +2364,6 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     setState(() {});
   }
 
-  Color _stateAccentColor(String state, ColorScheme cs) {
-    final lower = state.toLowerCase();
-    if (lower.contains('hecho') ||
-        lower.contains('cerrad') ||
-        lower.contains('complet') ||
-        lower.contains('certificad') ||
-        lower.contains('done') ||
-        lower.contains('closed')) {
-      return Colors.green;
-    }
-    if (lower.contains('curso') ||
-        lower.contains('progreso') ||
-        lower.contains('activo') ||
-        lower.contains('active') ||
-        lower.contains('doing')) {
-      return const Color(0xFF0078D4);
-    }
-    if (lower.contains('bloque') ||
-        lower.contains('rechaz') ||
-        lower.contains('removed')) {
-      return Colors.redAccent;
-    }
-    return Colors.amber.shade700;
-  }
-
   /// Selector profesional de estado basado en `MenuAnchor` + `InputDecorator`,
   /// seguro dentro de ventanas flotantes y overlays (sin `DropdownButton`).
   Widget _buildStateDropdown(
@@ -2408,16 +2376,13 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final selectedText = _estadoCtrl.text.trim();
-    final selectedOption = suggestedStates.firstWhere(
-      (st) => st.name.trim().toLowerCase() == selectedText.toLowerCase(),
-      orElse: () => AzureDevOpsWorkItemStateOption(name: selectedText),
-    );
-    final selectedColor =
-        _parseHexColor(selectedOption.color) ??
-        _stateAccentColor(
-          selectedText.isEmpty ? currentState : selectedText,
-          cs,
-        );
+    final selectedColor = resolveDevOpsStateStyle(
+      selectedText.isEmpty ? currentState : selectedText,
+      stateOptions: suggestedStates,
+      project: _detail?.summary.project,
+      workItemType: _detail?.summary.workItemType,
+      brightness: theme.brightness,
+    ).color;
 
     return MenuAnchor(
       style: MenuStyle(
@@ -2443,8 +2408,13 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
             selectedText.toLowerCase() == st.name.trim().toLowerCase();
         final isCurrent =
             currentState.trim().toLowerCase() == st.name.trim().toLowerCase();
-        final dotColor =
-            _parseHexColor(st.color) ?? _stateAccentColor(st.name, cs);
+        final dotColor = resolveDevOpsStateStyle(
+          st.name,
+          stateOptions: [st, ...suggestedStates],
+          project: _detail?.summary.project,
+          workItemType: _detail?.summary.workItemType,
+          brightness: theme.brightness,
+        ).color;
         return MenuItemButton(
           onPressed: () => unawaited(_onStateSelected(st.name)),
           style: ButtonStyle(
@@ -5775,14 +5745,25 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         ),
         if (isState) ...[
           if (oldVal != null) ...[
-            _StateChip(state: oldVal),
+            _StateChip(
+              state: oldVal,
+              stateOptions: _metadata?.states,
+              project: _detail?.summary.project,
+              workItemType: _detail?.summary.workItemType,
+            ),
             Icon(
               Icons.arrow_forward_rounded,
               size: 13,
               color: cs.onSurfaceVariant,
             ),
           ],
-          if (newVal != null) _StateChip(state: newVal),
+          if (newVal != null)
+            _StateChip(
+              state: newVal,
+              stateOptions: _metadata?.states,
+              project: _detail?.summary.project,
+              workItemType: _detail?.summary.workItemType,
+            ),
         ] else ...[
           if (oldVal != null) ...[
             Text(
@@ -5889,36 +5870,28 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
 class _StateChip extends StatelessWidget {
   final String state;
-  const _StateChip({required this.state});
+  final List<AzureDevOpsWorkItemStateOption>? stateOptions;
+  final String? project;
+  final String? workItemType;
+
+  const _StateChip({
+    required this.state,
+    this.stateOptions,
+    this.project,
+    this.workItemType,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final lower = state.toLowerCase();
-    final Color color;
-    final IconData icon;
-    if (lower.contains('hecho') ||
-        lower.contains('cerrad') ||
-        lower.contains('complet') ||
-        lower.contains('done') ||
-        lower.contains('closed')) {
-      color = Colors.green;
-      icon = Icons.check_circle_rounded;
-    } else if (lower.contains('curso') ||
-        lower.contains('progreso') ||
-        lower.contains('activo') ||
-        lower.contains('active') ||
-        lower.contains('doing')) {
-      color = const Color(0xFF0078D4);
-      icon = Icons.play_circle_filled_rounded;
-    } else if (lower.contains('bloque') ||
-        lower.contains('rechaz') ||
-        lower.contains('removed')) {
-      color = Colors.redAccent;
-      icon = Icons.block_rounded;
-    } else {
-      color = Colors.amber.shade700;
-      icon = Icons.radio_button_checked_rounded;
-    }
+    final style = resolveDevOpsStateStyle(
+      state,
+      stateOptions: stateOptions,
+      project: project,
+      workItemType: workItemType,
+      brightness: Theme.of(context).brightness,
+    );
+    final color = style.color;
+    final icon = style.icon;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),

@@ -6,7 +6,9 @@ import 'package:flutter/foundation.dart';
 
 import '../models/copilot_models.dart';
 import '../models/operations_project_models.dart';
+import 'copilot_attachment_store.dart';
 import 'copilot_cli_service.dart';
+import 'copilot_config_service.dart';
 
 /// Abstracción mínima de un transporte bidireccional de líneas JSON-RPC
 /// (por defecto un proceso `copilot --acp` vía `stdin`/`stdout`).
@@ -222,6 +224,16 @@ class CopilotAcpLaunchSpec {
     final trimmedAgent = agentName?.trim();
     final modelArg = config.effectiveModelArg;
 
+    String? attachmentsDirPath;
+    try {
+      final rootPath = CopilotAttachmentStore.instance
+          .resolveRootDirectory()
+          .path;
+      if (rootPath.isNotEmpty) {
+        attachmentsDirPath = rootPath;
+      }
+    } catch (_) {}
+
     return <String>[
       '--acp',
       '--no-auto-update',
@@ -230,6 +242,11 @@ class CopilotAcpLaunchSpec {
       if (useOperationsContext &&
           trimmedAgent != null &&
           trimmedAgent.isNotEmpty) ...<String>['--agent', trimmedAgent],
+      if (attachmentsDirPath != null &&
+          attachmentsDirPath.isNotEmpty) ...<String>[
+        '--add-dir',
+        attachmentsDirPath,
+      ],
       ...execFlags,
       ...mcpConfigFlags,
       ...denyFlags,
@@ -276,12 +293,14 @@ class _AcpConversationState {
     required this.sessionId,
     this.appliedModel,
     this.appliedReasoning,
-  });
+    DateTime? lastUsedAt,
+  }) : lastUsedAt = lastUsedAt ?? DateTime.now();
 
   final String sessionId;
   String? appliedModel;
   String? appliedReasoning;
   int completedTurns = 0;
+  DateTime lastUsedAt;
 }
 
 /// Daemon persistente de GitHub Copilot CLI mediante Agent Client Protocol
@@ -301,10 +320,24 @@ class _AcpConversationState {
 /// - Cambios de modelo o nivel de razonamiento se aplican en caliente por
 ///   sesión con `session/set_config_option` sin reiniciar el proceso.
 class CopilotAcpSession {
-  CopilotAcpSession({CopilotAcpTransportFactory? transportFactory})
-    : _transportFactory = transportFactory ?? ProcessCopilotAcpTransport.start;
+  CopilotAcpSession({
+    CopilotAcpTransportFactory? transportFactory,
+    this.maxActiveConversations = defaultMaxActiveConversations,
+    this.idleConversationTtl = defaultIdleConversationTtl,
+  }) : _transportFactory = transportFactory ?? ProcessCopilotAcpTransport.start;
 
   static const String defaultConversationKey = 'default';
+
+  /// Máximo de conversaciones simultáneas mantenidas en el daemon compartido
+  /// antes de cerrar las menos usadas recientemente (LRU).
+  static const int defaultMaxActiveConversations = 8;
+
+  /// Tiempo máximo de inactividad de una conversación antes de cerrarla en
+  /// segundo plano al crear nuevas sesiones.
+  static const Duration defaultIdleConversationTtl = Duration(minutes: 30);
+
+  final int maxActiveConversations;
+  final Duration idleConversationTtl;
 
   static CopilotAcpSession _instance = CopilotAcpSession();
 
@@ -326,6 +359,8 @@ class CopilotAcpSession {
   String? _processFingerprint;
   String? _processCwd;
   bool _processInitialized = false;
+  bool _supportsImagePrompts = false;
+  List<CopilotModelInfo> _lastDiscoveredModels = const <CopilotModelInfo>[];
   int _nextRpcId = 1;
   bool _disposed = false;
   Future<void>? _startingProcessFuture;
@@ -353,6 +388,12 @@ class CopilotAcpSession {
   /// Indica si el proceso `copilot --acp` compartido está vivo e inicializado.
   bool get isProcessReady =>
       !_disposed && _transport != null && _processInitialized;
+
+  /// Indica si el agente ACP anunció `promptCapabilities.image == true` en `initialize`.
+  bool get supportsImagePrompts => _supportsImagePrompts;
+
+  /// Modelos habilitados descubiertos en la respuesta más reciente de `session/new`.
+  List<CopilotModelInfo> get lastDiscoveredModels => _lastDiscoveredModels;
 
   /// Identificador de sesión ACP para [conversationKey] (o `'default'`).
   String? sessionIdFor([String conversationKey = defaultConversationKey]) =>
@@ -462,12 +503,28 @@ class CopilotAcpSession {
     required String prompt,
     required CopilotAcpLaunchSpec spec,
     String conversationKey = defaultConversationKey,
+    List<CopilotImageAttachment> attachments = const <CopilotImageAttachment>[],
     CopilotCancelToken? cancelToken,
     void Function(CopilotStreamEvent event)? onEvent,
   }) async {
-    final trimmedPrompt = prompt.trim();
-    if (trimmedPrompt.isEmpty) {
+    final validAttachments = attachments
+        .where((a) => a.isValid)
+        .toList(growable: false);
+    var trimmedPrompt = prompt.trim();
+    if (trimmedPrompt.isEmpty && validAttachments.isEmpty) {
       throw const CopilotCliException('El prompt no puede estar vacío.');
+    }
+    if (trimmedPrompt.isEmpty && validAttachments.isNotEmpty) {
+      final allImages = validAttachments.every((a) => a.isImage);
+      if (allImages) {
+        trimmedPrompt = validAttachments.length == 1
+            ? 'Analiza la imagen adjunta.'
+            : 'Analiza las imágenes adjuntas.';
+      } else {
+        trimmedPrompt = validAttachments.length == 1
+            ? 'Analiza el archivo adjunto.'
+            : 'Analiza los archivos adjuntos.';
+      }
     }
     if (cancelToken?.isCancelled == true) {
       throw const CopilotCliException(
@@ -543,14 +600,13 @@ class CopilotAcpSession {
     cancelToken?.addListener(onCancel);
 
     try {
+      final promptBlocks = await _buildPromptBlocks(
+        trimmedPrompt,
+        validAttachments,
+      );
       final response = await _sendRequest(
         'session/prompt',
-        <String, Object?>{
-          'sessionId': sid,
-          'prompt': <Map<String, Object?>>[
-            <String, Object?>{'type': 'text', 'text': trimmedPrompt},
-          ],
-        },
+        <String, Object?>{'sessionId': sid, 'prompt': promptBlocks},
         timeout: timeout,
         cancelToken: cancelToken,
       );
@@ -631,6 +687,8 @@ class CopilotAcpSession {
   /// puede volver a usarse después.
   Future<void> reset() async {
     _processInitialized = false;
+    _supportsImagePrompts = false;
+    _lastDiscoveredModels = const <CopilotModelInfo>[];
     processReadyNotifier.value = false;
     _processFingerprint = null;
     _processCwd = null;
@@ -680,6 +738,15 @@ class CopilotAcpSession {
     CopilotAcpLaunchSpec spec, {
     required Duration initTimeout,
   }) async {
+    // Asegurar de forma asíncrona que el directorio de adjuntos exista antes
+    // de pasarlo vía `--add-dir` al daemon ACP.
+    try {
+      final attRoot = CopilotAttachmentStore.instance.resolveRootDirectory();
+      if (!await attRoot.exists()) {
+        await attRoot.create(recursive: true);
+      }
+    } catch (_) {}
+
     final args = spec.buildCliArguments();
     final absCwd = Directory(spec.workingDirectory).absolute.path;
 
@@ -703,7 +770,7 @@ class CopilotAcpSession {
     }, onError: (_) {});
 
     // 1) initialize (se ejecuta UNA sola vez para todo el ciclo de vida del daemon)
-    await _sendRequest('initialize', <String, Object?>{
+    final initResult = await _sendRequest('initialize', <String, Object?>{
       'protocolVersion': 1,
       'clientCapabilities': <String, Object?>{
         '_meta': <String, Object?>{
@@ -719,8 +786,94 @@ class CopilotAcpSession {
       },
     }, timeout: initTimeout);
 
+    _supportsImagePrompts = _parseSupportsImagePrompts(initResult);
     _processInitialized = true;
     processReadyNotifier.value = true;
+  }
+
+  static bool _parseSupportsImagePrompts(Map<String, dynamic> initResult) {
+    final agentCaps = initResult['agentCapabilities'];
+    if (agentCaps is! Map) return false;
+    final promptCaps = agentCaps['promptCapabilities'];
+    if (promptCaps is! Map) return false;
+    return promptCaps['image'] == true;
+  }
+
+  Future<List<Map<String, Object?>>> _buildPromptBlocks(
+    String promptText,
+    List<CopilotImageAttachment> attachments,
+  ) async {
+    if (attachments.isEmpty) {
+      return <Map<String, Object?>>[
+        <String, Object?>{'type': 'text', 'text': promptText},
+      ];
+    }
+
+    final imageBlocks = <Map<String, Object?>>[];
+    final fallbackImages = <CopilotImageAttachment>[];
+    final fileAttachments = <CopilotImageAttachment>[];
+
+    for (final att in attachments) {
+      if (att.isImage) {
+        if (_supportsImagePrompts) {
+          final bytes = await CopilotAttachmentStore.instance.readBytes(att);
+          if (bytes != null && bytes.isNotEmpty) {
+            imageBlocks.add(<String, Object?>{
+              'type': 'image',
+              'data': base64Encode(bytes),
+              'mimeType': att.mimeType,
+            });
+          } else {
+            fallbackImages.add(att);
+          }
+        } else {
+          fallbackImages.add(att);
+        }
+      } else {
+        fileAttachments.add(att);
+      }
+    }
+
+    final buffer = StringBuffer(promptText);
+    if (fallbackImages.isNotEmpty) {
+      buffer.writeln();
+      buffer.writeln();
+      buffer.writeln(
+        'Imágenes adjuntas por el usuario (inspecciona estos archivos locales para analizar su contenido visual):',
+      );
+      for (final att in fallbackImages) {
+        buffer.writeln('- ${att.fileName}: ${att.localPath}');
+      }
+    }
+
+    if (fileAttachments.isNotEmpty) {
+      buffer.writeln();
+      buffer.writeln();
+      buffer.writeln(
+        'Archivos adjuntos por el usuario (puedes leerlos desde disco si necesitas inspeccionar su contenido completo):',
+      );
+      for (final att in fileAttachments) {
+        final sizeLabel = CopilotAttachmentStore.formatBytes(att.sizeBytes);
+        buffer.writeln(
+          '- ${att.fileName} (${att.mimeType}, $sizeLabel): ${att.localPath}',
+        );
+        final inlineText = await CopilotAttachmentStore.instance.readInlineText(
+          att,
+        );
+        if (inlineText != null && inlineText.trim().isNotEmpty) {
+          final lang = att.extension;
+          buffer.writeln();
+          buffer.writeln('```$lang');
+          buffer.writeln(inlineText.trimRight());
+          buffer.writeln('```');
+        }
+      }
+    }
+
+    return <Map<String, Object?>>[
+      <String, Object?>{'type': 'text', 'text': buffer.toString().trimRight()},
+      ...imageBlocks,
+    ];
   }
 
   Future<_AcpConversationState> _ensureConversation(
@@ -730,7 +883,10 @@ class CopilotAcpSession {
     CopilotCancelToken? cancelToken,
   }) async {
     final existing = _conversations[conversationKey];
-    if (existing != null) return existing;
+    if (existing != null) {
+      existing.lastUsedAt = DateTime.now();
+      return existing;
+    }
 
     final inFlight = _pendingSessionCreates[conversationKey];
     if (inFlight != null) return inFlight;
@@ -773,13 +929,66 @@ class CopilotAcpSession {
       );
     }
 
+    final discoveredModels = CopilotCliService.parseAcpSessionModels(
+      <String, dynamic>{'result': newResult},
+    );
+    if (discoveredModels.isNotEmpty) {
+      _lastDiscoveredModels = List<CopilotModelInfo>.unmodifiable(
+        discoveredModels,
+      );
+      if (identical(this, _instance)) {
+        CopilotConfigService.instance.setAvailableModels(_lastDiscoveredModels);
+      }
+    }
+
     final state = _AcpConversationState(
       sessionId: sid,
       appliedModel: spec.config.effectiveModelArg,
       appliedReasoning: _reasoningConfigValue(spec.config.reasoningEffort),
     );
     _conversations[conversationKey] = state;
+    unawaited(_evictIdleConversations(protectKey: conversationKey));
     return state;
+  }
+
+  /// Cierra de forma best-effort las conversaciones sin turno activo que hayan
+  /// superado [idleConversationTtl] o el límite [maxActiveConversations] (LRU).
+  Future<void> _evictIdleConversations({String? protectKey}) async {
+    if (_conversations.length <= 1) return;
+    final now = DateTime.now();
+    final keysToClose = <String>[];
+
+    // 1) Conversaciones vencidas por TTL de inactividad.
+    for (final entry in _conversations.entries) {
+      if (entry.key == protectKey) continue;
+      if (_activeTurnsBySessionId.containsKey(entry.value.sessionId)) continue;
+      if (now.difference(entry.value.lastUsedAt) >= idleConversationTtl) {
+        keysToClose.add(entry.key);
+      }
+    }
+
+    // 2) Si aún superamos `maxActiveConversations`, evictar por LRU.
+    final remainingCount = _conversations.length - keysToClose.length;
+    if (maxActiveConversations > 0 && remainingCount > maxActiveConversations) {
+      final candidates =
+          _conversations.entries
+              .where(
+                (e) =>
+                    e.key != protectKey &&
+                    !keysToClose.contains(e.key) &&
+                    !_activeTurnsBySessionId.containsKey(e.value.sessionId),
+              )
+              .toList()
+            ..sort((a, b) => a.value.lastUsedAt.compareTo(b.value.lastUsedAt));
+      final excess = remainingCount - maxActiveConversations;
+      for (var i = 0; i < excess && i < candidates.length; i++) {
+        keysToClose.add(candidates[i].key);
+      }
+    }
+
+    for (final key in keysToClose) {
+      await closeConversation(key);
+    }
   }
 
   Future<void> _syncDynamicConfig(

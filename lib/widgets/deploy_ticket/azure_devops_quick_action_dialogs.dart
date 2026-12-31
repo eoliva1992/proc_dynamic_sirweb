@@ -5,6 +5,7 @@ import '../../models/azure_devops_models.dart';
 import '../../models/mesa_ayuda_closure_info.dart';
 import '../../services/azure_devops_service.dart';
 import '../../services/devops_user_mention_service.dart';
+import '../../utils/devops_state_style.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart'
@@ -15,6 +16,7 @@ import '../floating_window.dart'
         showFloatingDialog,
         showFloatingWindowResult;
 import 'azure_devops_auth_dialog.dart';
+import 'azure_devops_pases_views.dart' show DevOpsStateBadge;
 import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
 import 'devops_mention_utils.dart';
@@ -633,44 +635,6 @@ class _HeaderWindowControlButtonState
   }
 }
 
-Color? _parseQuickHexColor(String? hex) {
-  if (hex == null || hex.trim().isEmpty) return null;
-  var clean = hex.trim().replaceFirst('#', '');
-  if (clean.length == 6) clean = 'FF$clean';
-  if (clean.length != 8) return null;
-  final value = int.tryParse(clean, radix: 16);
-  if (value == null) return null;
-  return Color(value);
-}
-
-Color _quickStateAccentColor(String state, ColorScheme cs) {
-  final s = state.trim().toLowerCase();
-  if (s.contains('cerrad') ||
-      s.contains('closed') ||
-      s.contains('hecho') ||
-      s.contains('done') ||
-      s.contains('resuelt') ||
-      s.contains('certific') ||
-      s.contains('aprobad')) {
-    return Colors.green;
-  }
-  if (s.contains('curso') ||
-      s.contains('activ') ||
-      s.contains('progres') ||
-      s.contains('prueba') ||
-      s.contains('qa') ||
-      s.contains('testing')) {
-    return Colors.blue;
-  }
-  if (s.contains('bloq') || s.contains('reject') || s.contains('cancel')) {
-    return Colors.red;
-  }
-  if (s.contains('pend') || s.contains('nuevo') || s.contains('new')) {
-    return Colors.orange;
-  }
-  return cs.primary;
-}
-
 Future<String?> _uploadQuickInlineImage({
   required BuildContext context,
   required int workItemId,
@@ -1160,16 +1124,15 @@ class _AzureDevOpsStateChangeDialogState
     final cs = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final selectedText = _estadoCtrl.text.trim();
-    final selectedOption = options.firstWhere(
-      (st) => st.name.trim().toLowerCase() == selectedText.toLowerCase(),
-      orElse: () => AzureDevOpsWorkItemStateOption(name: selectedText),
-    );
-    final selectedColor =
-        _parseQuickHexColor(selectedOption.color) ??
-        _quickStateAccentColor(
-          selectedText.isEmpty ? currentState : selectedText,
-          cs,
-        );
+    final project = _detail?.summary.project ?? widget.project;
+    final workItemType = _detail?.summary.workItemType ?? widget.workItemType;
+    final selectedColor = resolveDevOpsStateStyle(
+      selectedText.isEmpty ? currentState : selectedText,
+      stateOptions: options,
+      project: project,
+      workItemType: workItemType,
+      brightness: theme.brightness,
+    ).color;
 
     return MenuAnchor(
       style: MenuStyle(
@@ -1195,9 +1158,13 @@ class _AzureDevOpsStateChangeDialogState
             selectedText.toLowerCase() == st.name.trim().toLowerCase();
         final isCurrent =
             currentState.trim().toLowerCase() == st.name.trim().toLowerCase();
-        final dotColor =
-            _parseQuickHexColor(st.color) ??
-            _quickStateAccentColor(st.name, cs);
+        final dotColor = resolveDevOpsStateStyle(
+          st.name,
+          stateOptions: [st, ...options],
+          project: project,
+          workItemType: workItemType,
+          brightness: theme.brightness,
+        ).color;
         return MenuItemButton(
           onPressed: () {
             _onStateSelected(st.name);
@@ -1756,12 +1723,12 @@ class _AzureDevOpsStateChangeDialogState
                               color: cs.primary,
                             ),
                             const SizedBox(width: 8),
-                            Text(
-                              currentState,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: cs.onSurfaceVariant,
+                            Flexible(
+                              child: DevOpsStateBadge(
+                                state: currentState,
+                                stateOptions: options,
+                                project: summary?.project ?? widget.project,
+                                workItemType: workItemType,
                               ),
                             ),
                             Padding(
@@ -1774,12 +1741,12 @@ class _AzureDevOpsStateChangeDialogState
                                 color: cs.primary,
                               ),
                             ),
-                            Text(
-                              selectedState,
-                              style: TextStyle(
-                                fontSize: 12.2,
-                                fontWeight: FontWeight.w700,
-                                color: cs.primary,
+                            Flexible(
+                              child: DevOpsStateBadge(
+                                state: selectedState,
+                                stateOptions: options,
+                                project: summary?.project ?? widget.project,
+                                workItemType: workItemType,
                               ),
                             ),
                           ],

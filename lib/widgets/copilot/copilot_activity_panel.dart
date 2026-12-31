@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/copilot_models.dart';
+import '../app_toast.dart';
 
 /// Panel compacto y expandible que muestra los pasos ejecutados por GitHub
 /// Copilot CLI (fases, llamadas al modelo, herramientas y servidores MCP).
@@ -35,6 +39,8 @@ class CopilotActivityPanel extends StatefulWidget {
 
 class _CopilotActivityPanelState extends State<CopilotActivityPanel> {
   late bool _expanded;
+  String? _copiedStepId;
+  Timer? _copiedStepTimer;
 
   static const Color _runningColor = Color(0xFF388BFD);
   static const Color _successColor = Color(0xFF2EA043);
@@ -45,6 +51,26 @@ class _CopilotActivityPanelState extends State<CopilotActivityPanel> {
   void initState() {
     super.initState();
     _expanded = widget.initiallyExpanded;
+  }
+
+  @override
+  void dispose() {
+    _copiedStepTimer?.cancel();
+    super.dispose();
+  }
+
+  void _copyStepDetail(CopilotActivityStep step) {
+    final detail = step.detail?.trim() ?? '';
+    if (detail.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: detail));
+    AppToast.info('Detalle del paso copiado al portapapeles.');
+    _copiedStepTimer?.cancel();
+    setState(() => _copiedStepId = step.id);
+    _copiedStepTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() => _copiedStepId = null);
+      }
+    });
   }
 
   @override
@@ -544,6 +570,32 @@ class _CopilotActivityPanelState extends State<CopilotActivityPanel> {
                       ],
                     ),
                   ),
+                  if (step.detail != null &&
+                      step.detail!.trim().isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: _copiedStepId == step.id
+                          ? 'Copiado'
+                          : 'Copiar detalle del paso',
+                      child: InkWell(
+                        key: ValueKey('copilot_activity_copy_step_${step.id}'),
+                        borderRadius: BorderRadius.circular(4),
+                        onTap: () => _copyStepDetail(step),
+                        child: Padding(
+                          padding: const EdgeInsets.all(2.5),
+                          child: Icon(
+                            _copiedStepId == step.id
+                                ? Icons.check_rounded
+                                : Icons.copy_rounded,
+                            size: 12,
+                            color: _copiedStepId == step.id
+                                ? _successColor
+                                : cs.onSurfaceVariant.withValues(alpha: 0.78),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                   if (step.durationMs != null && step.durationMs! > 0) ...[
                     const SizedBox(width: 8),
                     Text(

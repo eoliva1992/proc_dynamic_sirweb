@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/models/sql_execution.dart';
 import 'package:proc_dynamic_sirweb/services/sql_statement_analyzer.dart';
+import 'package:proc_dynamic_sirweb/widgets/plsql_symbols.dart';
 
 void main() {
   group('detectStatementKind', () {
@@ -626,6 +627,156 @@ SELECT 1 FROM dual;
         final midStmt = statementAtCursor(script, stmts[4500].startOffset + 5);
         expect(midStmt, isNotNull);
         expect(midStmt!.startOffset, equals(stmts[4500].startOffset));
+      },
+    );
+
+    test(
+      'splitStatements no trunca INSERTs multilínea con saltos CRLF (\\r\\n)',
+      () {
+        const scriptLf = '''
+-- Eliezer Oliva 31-12-2026, #361402 - SR-62677: Incluir NU_CERTIFICADO
+INSERT INTO SIR.CARGAMASIVAFORMATTPREGISTRODET (
+    VERSION,
+    CD_FORMATO,
+    TP_REGISTRO_CARGA,
+    CD_TABLA_CARGA,
+    CD_COLUMNA_CARGA,
+    NU_POSICION,
+    TP_DATO_CARGA,
+    NU_LONGITUD_CARGA,
+    VA_FORMATO_FECHA,
+    NU_BIEN_ASEGURADO,
+    CD_DATO,
+    VA_DEFECTO_DATO,
+    TP_VALOR_DATO,
+    CD_PROCEDIMIENTO,
+    NU_LONGITUD_FIJO,
+    DE_TITULO,
+    IN_DATO_DIFERENCIADOR
+) VALUES (
+    0,
+    'CarMasAccPerCol',
+    1,
+    'TEMPCOTIZACIONITEM',
+    'NU_CERTIFICADO',
+    114,
+    'V',
+    10,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    'No. Certificado',
+    NULL
+);
+
+INSERT INTO SIR.CARGAMASIVAFORMATTPREGISTRODET (
+    VERSION,
+    CD_FORMATO,
+    TP_REGISTRO_CARGA,
+    CD_TABLA_CARGA,
+    CD_COLUMNA_CARGA,
+    NU_POSICION,
+    TP_DATO_CARGA,
+    NU_LONGITUD_CARGA,
+    VA_FORMATO_FECHA,
+    NU_BIEN_ASEGURADO,
+    CD_DATO,
+    VA_DEFECTO_DATO,
+    TP_VALOR_DATO,
+    CD_PROCEDIMIENTO,
+    NU_LONGITUD_FIJO,
+    DE_TITULO,
+    IN_DATO_DIFERENCIADOR
+) VALUES (
+    0,
+    'CarMasAccPerCol',
+    2,
+    'TEMPCOTIZACIONITEM',
+    'NU_CERTIFICADO',
+    114,
+    'V',
+    10,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    'No. Certificado',
+    NULL
+);
+
+COMMIT;
+''';
+        final scriptCrlf = scriptLf.replaceAll('\n', '\r\n');
+        final stmts = splitStatements(scriptCrlf);
+
+        expect(stmts, hasLength(3));
+
+        expect(stmts[0].kind, SqlStatementKind.dml);
+        expect(stmts[0].startLine, 1);
+        expect(
+          stmts[0].text,
+          startsWith('INSERT INTO SIR.CARGAMASIVAFORMATTPREGISTRODET ('),
+        );
+        expect(stmts[0].text, contains("'No. Certificado'"));
+        expect(stmts[0].text, endsWith('NULL\r\n);'));
+        expect(stripTrailingSemicolon(stmts[0].text), endsWith('NULL\r\n)'));
+        expect(
+          scriptCrlf.substring(stmts[0].startOffset, stmts[0].endOffset),
+          equals(stmts[0].text),
+        );
+
+        expect(stmts[1].kind, SqlStatementKind.dml);
+        expect(
+          stmts[1].text,
+          startsWith('INSERT INTO SIR.CARGAMASIVAFORMATTPREGISTRODET ('),
+        );
+        expect(stmts[1].text, contains("'No. Certificado'"));
+        expect(stmts[1].text, endsWith('NULL\r\n);'));
+        expect(
+          scriptCrlf.substring(stmts[1].startOffset, stmts[1].endOffset),
+          equals(stmts[1].text),
+        );
+
+        expect(stmts[2].text, equals('COMMIT;'));
+
+        // statementAtCursor debe resolver la sentencia correcta con offsets CRLF
+        final atFirst = statementAtCursor(
+          scriptCrlf,
+          stmts[0].startOffset + 20,
+        );
+        expect(atFirst?.startOffset, equals(stmts[0].startOffset));
+        final atSecond = statementAtCursor(
+          scriptCrlf,
+          stmts[1].startOffset + 20,
+        );
+        expect(atSecond?.startOffset, equals(stmts[1].startOffset));
+      },
+    );
+
+    test(
+      'stripPlSqlNoise preserva longitud 1:1 con CRLF y CR en comentarios y literales',
+      () {
+        const input =
+            '-- linea comentario\r\n'
+            '/* bloque\r\n'
+            '   multilinea */\r\n'
+            "SELECT 'texto\r\ncon ''salto''' FROM dual;\r"
+            'SELECT 2 FROM dual;\r\n';
+        final stripped = stripPlSqlNoise(input);
+
+        expect(stripped.length, equals(input.length));
+        expect(stripped, contains('SELECT'));
+        expect(stripped, isNot(contains('comentario')));
+        expect(stripped, isNot(contains('multilinea')));
+        expect(stripped, isNot(contains('texto')));
+        expect(stripped.split('\n').length, equals(input.split('\r').length));
       },
     );
   });
