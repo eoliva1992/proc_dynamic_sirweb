@@ -11,6 +11,7 @@ import '../../models/azure_devops_models.dart';
 import '../../models/mesa_ayuda_closure_info.dart';
 import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
+import '../../services/devops_user_mention_service.dart';
 import '../../services/notification_service.dart';
 import '../app_toast.dart';
 import '../copilot/work_item_copilot_dialog.dart';
@@ -63,6 +64,9 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   AzureDevOpsWorkItemTypeMetadata? _metadata;
   AzureDevOpsPipelinesPaseResult? _pipelines;
   String? _pipelinesWarning;
+  AzureDevOpsWorkItemHistoryResult? _history;
+  String? _historyPersonFilter;
+  bool _historyImportantOnly = true;
 
   bool _loading = true;
   bool _submitting = false;
@@ -146,8 +150,8 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
   void initState() {
     super.initState();
     _tabController = TabController(
-      length: 4,
-      initialIndex: widget.initialTabIndex.clamp(0, 3),
+      length: 5,
+      initialIndex: widget.initialTabIndex.clamp(0, 4),
       vsync: this,
     );
     _comentarioCtrl.addListener(_onComposerTextChanged);
@@ -168,6 +172,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.workItemId != widget.workItemId) {
       _pendingMesaAyudaClosure = null;
+      _historyPersonFilter = null;
       _loadAll();
     }
   }
@@ -497,19 +502,40 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
               warn: e.toString().replaceFirst('Exception: ', ''),
             ),
           );
+      final historyFuture = AzureDevOpsService.instance
+          .getWorkItemHistory(widget.workItemId)
+          .then<({AzureDevOpsWorkItemHistoryResult? data, String? warn})>(
+            (res) => (data: res, warn: null),
+          )
+          .catchError(
+            (Object e) => (
+              data: null,
+              warn: e.toString().replaceFirst('Exception: ', ''),
+            ),
+          );
 
       final detail = await detailFuture;
       var metadata = await metadataFuture;
       final pipeRes = await pipelinesFuture;
+      final histRes = await historyFuture;
+      final resolvedHistory = histRes.data != null
+          ? histRes.data!.mergeWithDetail(detail)
+          : AzureDevOpsWorkItemHistoryResult.fallbackFromDetail(detail);
+      DevOpsUserMentionService.instance.registerFromWorkItemDetail(
+        detail,
+        participants: resolvedHistory.participants,
+      );
 
       if (metadata == null && detail.summary.workItemType.trim().isNotEmpty) {
         try {
-          final areaProject = detail.summary.areaPath?.split('\\').first.trim();
+          final resolvedProject = resolveAzureDevOpsProjectName(
+            project: detail.summary.project,
+            areaPath: detail.summary.areaPath,
+            url: detail.summary.webUrl,
+          );
           metadata = await AzureDevOpsService.instance.getWorkItemTypeMetadata(
             workItemType: detail.summary.workItemType,
-            project: (areaProject != null && areaProject.isNotEmpty)
-                ? areaProject
-                : null,
+            project: resolvedProject,
           );
         } catch (_) {
           // Silencioso: fallback al comportamiento estándar.
@@ -524,6 +550,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         }
         _pipelines = pipeRes.data;
         _pipelinesWarning = pipeRes.warn;
+        _history = resolvedHistory;
         _loading = false;
         _error = null;
         _syncFormDefaults(detail.summary, detail: detail);
@@ -890,12 +917,28 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         _pendingMesaAyudaClosure = null;
       }
 
+      final rawStateComment = _estadoComentarioCtrl.text.trim();
+      final htmlStateComment = rawStateComment.isEmpty
+          ? null
+          : await formatDevOpsCommentToHtml(
+              rawStateComment,
+              project: resolveAzureDevOpsProjectName(
+                project: detail.summary.project,
+                areaPath: detail.summary.areaPath,
+                url: detail.summary.webUrl,
+              ),
+              mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+                detail,
+                participants: _history?.participants,
+              ),
+            );
+
       final updated = await AzureDevOpsService.instance.cambiarEstado(
         workItemId: detail.summary.id,
         ticketDespliegueId: widget.ticketDespliegueId,
         nuevoEstado: nuevoEstado,
         motivo: _motivoCtrl.text,
-        comentario: _estadoComentarioCtrl.text,
+        comentario: htmlStateComment,
         expectedRev: expectedRev,
         notificarInvolucrados: _notificarEstado,
       );
@@ -947,9 +990,21 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
     setState(() => _submitting = true);
     try {
+      final htmlComment = await formatDevOpsCommentToHtml(
+        texto,
+        project: resolveAzureDevOpsProjectName(
+          project: detail.summary.project,
+          areaPath: detail.summary.areaPath,
+          url: detail.summary.webUrl,
+        ),
+        mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+          detail,
+          participants: _history?.participants,
+        ),
+      );
       final added = await AzureDevOpsService.instance.agregarComentario(
         detail.summary.id,
-        comentario: texto,
+        comentario: htmlComment,
         ticketDespliegueId: widget.ticketDespliegueId,
         notificarInvolucrados: _notificarComentario,
       );
@@ -1253,6 +1308,20 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
 
     setState(() => _submitting = true);
     try {
+      final htmlPatchComment = patchComment.isEmpty
+          ? null
+          : await formatDevOpsCommentToHtml(
+              patchComment,
+              project: resolveAzureDevOpsProjectName(
+                project: summary.project,
+                areaPath: summary.areaPath,
+                url: summary.webUrl,
+              ),
+              mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+                detail,
+                participants: _history?.participants,
+              ),
+            );
       final updated = await AzureDevOpsService.instance.actualizarWorkItem(
         summary.id,
         ticketDespliegueId: widget.ticketDespliegueId,
@@ -1264,7 +1333,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
         areaPath: areaChanged ? newArea : null,
         prioridad: newPrioridad,
         camposAdicionalesJson: extraJson,
-        comentario: patchComment.isNotEmpty ? patchComment : null,
+        comentario: htmlPatchComment,
         expectedRev: summary.rev,
         notificarInvolucrados: _notificarPatch,
       );
@@ -2075,6 +2144,18 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                   ],
                 ),
               ),
+              Tab(
+                key: const ValueKey('wi_panel_history_tab'),
+                height: 36,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.history_rounded, size: 14),
+                    const SizedBox(width: 5),
+                    Text('Historial (${_history?.entries.length ?? 0})'),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
@@ -2087,6 +2168,7 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
               RepaintBoundary(child: _buildCommentsTab(detail)),
               RepaintBoundary(child: _buildAttachmentsTab(detail)),
               RepaintBoundary(child: _buildRelationsAndPipelinesTab(detail)),
+              RepaintBoundary(child: _buildHistoryTab(detail)),
             ],
           ),
         ),
@@ -2455,12 +2537,26 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
     final isDark = theme.brightness == Brightness.dark;
     final s = detail.summary;
     final metadataStates = _metadata?.states ?? const [];
-    final suggestedStates = metadataStates.isNotEmpty
-        ? metadataStates
-        : <String>{
-            if (s.state.isNotEmpty) s.state,
-            ...widget.knownStates.where((e) => e.trim().isNotEmpty),
-          }.map((name) => AzureDevOpsWorkItemStateOption(name: name)).toList();
+    final List<AzureDevOpsWorkItemStateOption> suggestedStates;
+    if (metadataStates.isNotEmpty) {
+      final hasCurrent =
+          s.state.trim().isEmpty ||
+          metadataStates.any(
+            (st) =>
+                st.name.trim().toLowerCase() == s.state.trim().toLowerCase(),
+          );
+      suggestedStates = hasCurrent
+          ? metadataStates
+          : [
+              ...metadataStates,
+              AzureDevOpsWorkItemStateOption(name: s.state.trim()),
+            ];
+    } else {
+      suggestedStates = <String>{
+        if (s.state.isNotEmpty) s.state,
+        ...widget.knownStates.where((e) => e.trim().isNotEmpty),
+      }.map((name) => AzureDevOpsWorkItemStateOption(name: name)).toList();
+    }
 
     final acField = _effectiveAcceptanceCriteriaField;
     final showDescription = _shouldShowDescriptionField;
@@ -2955,6 +3051,21 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                         ],
                       ),
                     ],
+                    if (_history != null &&
+                        _history!.participants.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Divider(
+                          height: 1,
+                          color: cs.outlineVariant.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      _buildDetailParticipantsStrip(
+                        cs,
+                        isDark,
+                        _history!.participants,
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -3109,6 +3220,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                       onToggleExpand: () =>
                           setState(() => _maximizedDetailEditor = 'estado'),
                       onUploadImage: _uploadInlineImage,
+                      mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+                        detail,
+                        participants: _history?.participants,
+                      ),
                       onChanged: () => setState(() {}),
                     ),
                     const SizedBox(height: 8),
@@ -3643,6 +3758,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
                   onToggleExpand: () =>
                       setState(() => _maximizedDetailEditor = 'auditoria'),
                   onUploadImage: _uploadInlineImage,
+                  mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+                    detail,
+                    participants: _history?.participants,
+                  ),
                   onChanged: () => setState(() {}),
                 ),
                 const SizedBox(height: 8),
@@ -3994,6 +4113,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           }
         },
         onUploadImage: _uploadInlineImage,
+        mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+          detail,
+          participants: _history?.participants,
+        ),
         footer: composerFooter,
       ),
     );
@@ -4379,6 +4502,10 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           () => _attachmentCommentMaximized = !_attachmentCommentMaximized,
         ),
         onUploadImage: _uploadInlineImage,
+        mentionUsers: DevOpsUserMentionService.mentionsFromDetail(
+          detail,
+          participants: _history?.participants,
+        ),
         onChanged: () => setState(() {}),
         footer: Row(
           children: [
@@ -4953,6 +5080,718 @@ class _AzureDevOpsWorkItemPanelState extends State<AzureDevOpsWorkItemPanel>
           ),
       ],
     );
+  }
+
+  // ── Participantes e Historial ─────────────────────────────────────────────
+
+  void _openHistoryFilteredByParticipant(
+    AzureDevOpsWorkItemParticipant person,
+  ) {
+    setState(() {
+      _historyPersonFilter = person.identityKey;
+    });
+    _tabController.animateTo(4);
+  }
+
+  Widget _buildDetailParticipantsStrip(
+    ColorScheme cs,
+    bool isDark,
+    List<AzureDevOpsWorkItemParticipant> participants,
+  ) {
+    const maxVisible = 6;
+    final visible = participants.take(maxVisible).toList();
+    final extraCount = participants.length - visible.length;
+
+    return Column(
+      key: const ValueKey('wi_detail_participants_strip'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.groups_2_outlined, size: 13, color: cs.onSurfaceVariant),
+            const SizedBox(width: 5),
+            Text(
+              'PARTICIPANTES (${participants.length})',
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.6,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const Spacer(),
+            InkWell(
+              onTap: () => _tabController.animateTo(4),
+              borderRadius: BorderRadius.circular(4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Text(
+                  'Ver historial',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.primary,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            for (final p in visible)
+              Tooltip(
+                message: [
+                  p.displayName,
+                  if (p.email != null && p.email!.isNotEmpty) p.email!,
+                  if (p.roles.isNotEmpty) 'Roles: ${p.roles.join(', ')}',
+                  'Clic para filtrar el historial por esta persona',
+                ].join('\n'),
+                child: InkWell(
+                  key: ValueKey('wi_detail_participant_${p.identityKey}'),
+                  onTap: () => _openHistoryFilteredByParticipant(p),
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(4, 3, 8, 3),
+                    decoration: BoxDecoration(
+                      color: isDark
+                          ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
+                          : cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _AuthorAvatar(name: p.displayName, radius: 10),
+                        const SizedBox(width: 5),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 130),
+                          child: Text(
+                            p.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (extraCount > 0)
+              InkWell(
+                onTap: () => _tabController.animateTo(4),
+                borderRadius: BorderRadius.circular(999),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '+$extraCount más',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: cs.primary,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  bool _entryMatchesPersonFilter(
+    AzureDevOpsWorkItemHistoryEntry entry,
+    String? filterKey,
+  ) {
+    if (filterKey == null || filterKey.trim().isEmpty) return true;
+    final target = filterKey.trim().toLowerCase();
+    final email = entry.revisedByEmail?.trim().toLowerCase() ?? '';
+    final name = entry.revisedBy?.trim().toLowerCase() ?? '';
+    return (email.isNotEmpty && email == target) ||
+        (name.isNotEmpty && name == target);
+  }
+
+  Widget _buildHistoryTab(AzureDevOpsWorkItemDetail detail) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final history =
+        _history ?? AzureDevOpsWorkItemHistoryResult.fallbackFromDetail(detail);
+    final participants = history.participants;
+
+    final selectedParticipant = _historyPersonFilter == null
+        ? null
+        : participants
+              .where((p) => p.identityKey == _historyPersonFilter)
+              .firstOrNull;
+
+    final filteredEntries = history.entries.where((entry) {
+      if (!_entryMatchesPersonFilter(entry, _historyPersonFilter)) {
+        return false;
+      }
+      if (_historyImportantOnly && !entry.hasImportantChanges) {
+        return false;
+      }
+      return true;
+    }).toList();
+
+    return ListView(
+      key: const ValueKey('wi_history_tab_listview'),
+      padding: const EdgeInsets.all(14),
+      children: [
+        if (history.fromFallback)
+          Container(
+            key: const ValueKey('wi_history_fallback_banner'),
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: Colors.amber.withValues(alpha: isDark ? 0.14 : 0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.amber.withValues(alpha: 0.45)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 16,
+                  color: isDark ? Colors.amber.shade300 : Colors.amber.shade900,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'El servidor aún no expone el historial completo de revisiones (/historial). '
+                    'Mostrando participantes y actividad derivados de creación, asignación y comentarios.',
+                    style: TextStyle(fontSize: 11.5, color: cs.onSurface),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        // 1. Tarjeta de Participantes
+        Container(
+          key: const ValueKey('wi_history_participants_card'),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: 0.45),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.groups_2_outlined, size: 15, color: cs.primary),
+                  const SizedBox(width: 6),
+                  Text(
+                    'PARTICIPANTES DEL WORK ITEM (${participants.length})',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.5,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (_historyPersonFilter != null)
+                    TextButton.icon(
+                      key: const ValueKey('wi_history_clear_person_filter_btn'),
+                      onPressed: () =>
+                          setState(() => _historyPersonFilter = null),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.close_rounded, size: 13),
+                      label: const Text(
+                        'Ver todos',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (participants.isEmpty)
+                Text(
+                  'No se encontraron participantes registrados en este Work Item.',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                )
+              else
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final p in participants)
+                      _buildParticipantCard(
+                        cs: cs,
+                        isDark: isDark,
+                        participant: p,
+                        selected: _historyPersonFilter == p.identityKey,
+                        onTap: () {
+                          setState(() {
+                            _historyPersonFilter =
+                                _historyPersonFilter == p.identityKey
+                                ? null
+                                : p.identityKey;
+                          });
+                        },
+                      ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 12),
+
+        // 2. Barra de filtros de la línea de tiempo
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.timeline_rounded, size: 15, color: cs.primary),
+                const SizedBox(width: 5),
+                Text(
+                  'HISTORIAL DE CAMBIOS (${filteredEntries.length}/${history.entries.length})',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.5,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            if (selectedParticipant != null)
+              InputChip(
+                key: const ValueKey('wi_history_active_person_chip'),
+                avatar: _AuthorAvatar(
+                  name: selectedParticipant.displayName,
+                  radius: 9,
+                ),
+                label: Text(
+                  selectedParticipant.displayName,
+                  style: const TextStyle(fontSize: 11),
+                ),
+                deleteIcon: const Icon(Icons.close_rounded, size: 13),
+                onDeleted: () => setState(() => _historyPersonFilter = null),
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            FilterChip(
+              key: const ValueKey('wi_history_important_only_chip'),
+              label: Text(
+                _historyImportantOnly
+                    ? 'Solo cambios clave'
+                    : 'Todos los campos',
+                style: const TextStyle(fontSize: 11),
+              ),
+              selected: _historyImportantOnly,
+              onSelected: (v) => setState(() => _historyImportantOnly = v),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 10),
+
+        // 3. Línea de tiempo de revisiones
+        if (filteredEntries.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(20),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isDark
+                  ? cs.surfaceContainerLow
+                  : cs.surfaceContainerLowest,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: cs.outlineVariant.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Text(
+              _historyPersonFilter != null
+                  ? 'No hay cambios registrados para esta persona con el filtro actual.'
+                  : 'No hay eventos en el historial con el filtro actual.',
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          )
+        else
+          for (final entry in filteredEntries)
+            _buildHistoryEntryCard(cs: cs, isDark: isDark, entry: entry),
+      ],
+    );
+  }
+
+  Widget _buildParticipantCard({
+    required ColorScheme cs,
+    required bool isDark,
+    required AzureDevOpsWorkItemParticipant participant,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      key: ValueKey('wi_history_participant_${participant.identityKey}'),
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected
+              ? cs.primary.withValues(alpha: isDark ? 0.22 : 0.12)
+              : (isDark
+                    ? cs.surfaceContainerHighest.withValues(alpha: 0.38)
+                    : cs.surface),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected
+                ? cs.primary
+                : cs.outlineVariant.withValues(alpha: 0.45),
+            width: selected ? 1.3 : 0.9,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _AuthorAvatar(name: participant.displayName, radius: 14),
+            const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 220),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          participant.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '${participant.eventCount}',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: cs.primary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (participant.email != null &&
+                      participant.email!.isNotEmpty &&
+                      participant.email != participant.displayName)
+                    Text(
+                      participant.email!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  if (participant.roles.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      children: [
+                        for (final role in participant.roles)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cs.secondaryContainer.withValues(
+                                alpha: isDark ? 0.45 : 0.7,
+                              ),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              role,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSecondaryContainer,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHistoryEntryCard({
+    required ColorScheme cs,
+    required bool isDark,
+    required AzureDevOpsWorkItemHistoryEntry entry,
+  }) {
+    final visibleChanges = _historyImportantOnly
+        ? entry.changes.where((c) => c.isImportant).toList()
+        : entry.changes;
+    final cleanChanges = visibleChanges
+        .where((c) => c.fieldReferenceName.toLowerCase() != 'system.history')
+        .toList();
+
+    return Container(
+      key: ValueKey('wi_history_entry_rev_${entry.rev}'),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(
+        color: isDark ? cs.surfaceContainerLow : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              _AuthorAvatar(name: entry.actorLabel, radius: 12),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.actorLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    if (entry.revisedDate != null)
+                      Tooltip(
+                        message: _formatFullDate(entry.revisedDate),
+                        child: Text(
+                          _formatDateLabel(entry.revisedDate),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.10),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  entry.rev == 1 ? 'Rev #1 · Creación' : 'Rev #${entry.rev}',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: cs.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (cleanChanges.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            for (final change in cleanChanges)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: _buildFieldChangeRow(cs, isDark, change),
+              ),
+          ],
+          if (entry.relationsAdded.isNotEmpty ||
+              entry.relationsRemoved.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final rel in entry.relationsAdded)
+                  _buildRelationChangeChip(
+                    label: '+ $rel',
+                    color: Colors.green,
+                    isDark: isDark,
+                  ),
+                for (final rel in entry.relationsRemoved)
+                  _buildRelationChangeChip(
+                    label: '- $rel',
+                    color: Colors.redAccent,
+                    isDark: isDark,
+                  ),
+              ],
+            ),
+          ],
+          if (entry.comment != null && entry.comment!.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? cs.surfaceContainerHighest.withValues(alpha: 0.35)
+                    : cs.surfaceContainerHighest.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: DevOpsMarkdownView(data: entry.comment!, fontSize: 11.5),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFieldChangeRow(
+    ColorScheme cs,
+    bool isDark,
+    AzureDevOpsWorkItemFieldChange change,
+  ) {
+    final isState =
+        change.fieldReferenceName.trim().toLowerCase() == 'system.state';
+    final oldVal = _summarizeHistoryValue(change.oldValue);
+    final newVal = _summarizeHistoryValue(change.newValue);
+
+    return Wrap(
+      spacing: 6,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(
+          '${change.displayName}:',
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        if (isState) ...[
+          if (oldVal != null) ...[
+            _StateChip(state: oldVal),
+            Icon(
+              Icons.arrow_forward_rounded,
+              size: 13,
+              color: cs.onSurfaceVariant,
+            ),
+          ],
+          if (newVal != null) _StateChip(state: newVal),
+        ] else ...[
+          if (oldVal != null) ...[
+            Text(
+              oldVal,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: cs.onSurfaceVariant,
+                decoration: TextDecoration.lineThrough,
+              ),
+            ),
+            Icon(
+              Icons.arrow_forward_rounded,
+              size: 13,
+              color: cs.onSurfaceVariant,
+            ),
+          ],
+          Text(
+            newVal ?? '(vacío)',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurface,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildRelationChangeChip({
+    required String label,
+    required Color color,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: isDark ? 0.18 : 0.10),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.8),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  String? _summarizeHistoryValue(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final stripped = raw
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (stripped.isEmpty) return null;
+    if (stripped.length <= 140) return stripped;
+    return '${stripped.substring(0, 137)}…';
   }
 }
 

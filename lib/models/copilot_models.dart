@@ -265,8 +265,9 @@ class CopilotConfig {
 
   static const List<String> databaseEnvOptions = <String>[
     '',
-    'QA',
     'Desa',
+    'Demo',
+    'QA',
     'Replica',
     'Prod',
   ];

@@ -69,16 +69,19 @@ class PlSqlSymbol {
 /// Reemplaza comentarios y literales de texto por espacios, preservando los
 /// saltos de línea para que los números de línea sigan siendo válidos.
 String stripPlSqlNoise(String code) {
+  final normalized = code.contains('\r')
+      ? code.replaceAll('\r\n', '\n').replaceAll('\r', '\n')
+      : code;
   final out = StringBuffer();
   var i = 0;
-  final n = code.length;
+  final n = normalized.length;
   while (i < n) {
-    final c = code[i];
-    final next = i + 1 < n ? code[i + 1] : '';
+    final c = normalized[i];
+    final next = i + 1 < n ? normalized[i + 1] : '';
 
     // Comentario de línea
     if (c == '-' && next == '-') {
-      while (i < n && code[i] != '\n') {
+      while (i < n && normalized[i] != '\n') {
         out.write(' ');
         i++;
       }
@@ -86,8 +89,9 @@ String stripPlSqlNoise(String code) {
     }
     // Comentario de bloque
     if (c == '/' && next == '*') {
-      while (i < n && !(code[i] == '*' && i + 1 < n && code[i + 1] == '/')) {
-        out.write(code[i] == '\n' ? '\n' : ' ');
+      while (i < n &&
+          !(normalized[i] == '*' && i + 1 < n && normalized[i + 1] == '/')) {
+        out.write(normalized[i] == '\n' ? '\n' : ' ');
         i++;
       }
       if (i < n) {
@@ -101,9 +105,9 @@ String stripPlSqlNoise(String code) {
       out.write(' ');
       i++;
       while (i < n) {
-        if (code[i] == "'") {
+        if (normalized[i] == "'") {
           // '' escapado dentro del literal
-          if (i + 1 < n && code[i + 1] == "'") {
+          if (i + 1 < n && normalized[i + 1] == "'") {
             out.write('  ');
             i += 2;
             continue;
@@ -112,7 +116,7 @@ String stripPlSqlNoise(String code) {
           i++;
           break;
         }
-        out.write(code[i] == '\n' ? '\n' : ' ');
+        out.write(normalized[i] == '\n' ? '\n' : ' ');
         i++;
       }
       continue;
@@ -136,6 +140,10 @@ final _reSubprogram = RegExp(
 );
 final _reDeclareKw = RegExp(r'^\s*DECLARE\b', caseSensitive: false);
 final _reBeginKw = RegExp(r'^\s*BEGIN\b', caseSensitive: false);
+final _rePackageHeader = RegExp(
+  r'\bPACKAGE(?:\s+BODY)?\s+',
+  caseSensitive: false,
+);
 final _reEndsWithIsAs = RegExp(r'\b(IS|AS)\s*$', caseSensitive: false);
 final _reCursorDecl = RegExp(r'^CURSOR\s+([A-Za-z_]\w*)', caseSensitive: false);
 final _reExceptionDecl = RegExp(
@@ -150,6 +158,50 @@ final _reVarDecl = RegExp(
   r'^([A-Za-z_]\w*)\s+(CONSTANT\s+)?([^:]+?)\s*(?::=|DEFAULT\b|$)',
   caseSensitive: false,
 );
+
+final _reBlockComment = RegExp(r'/\*[\s\S]*?\*/');
+final _reTrailingNotNull = RegExp(r'\s+NOT\s+NULL$', caseSensitive: false);
+final _reInvalidDataTypeStart = RegExp(
+  r'^(?:DEFAULT|EXCEPTION|IS|AS|THEN|ELSE|ELSIF|INTO|FROM|WHERE|SET|VALUES|LOOP|AND|OR|NOT|LIKE|BETWEEN|RETURN|BEGIN|END)\b',
+  caseSensitive: false,
+);
+final _reValidDataType = RegExp(r'^[A-Za-z_][\w$#."%\s(),]*$');
+
+/// Normaliza un tipo de dato PL/SQL para mostrarlo de forma limpia y compacta
+/// en visores de estructura (outline) o autocompletado.
+///
+/// Elimina comentarios de bloque, colapsa espacios múltiples y remueve el
+/// sufijo `NOT NULL`. Devuelve `null` si el resultado queda vacío.
+String? normalizePlSqlDataType(String rawType) {
+  final cleaned = rawType
+      .replaceAll(_reBlockComment, ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim()
+      .replaceFirst(_reTrailingNotNull, '')
+      .trim();
+  if (cleaned.isEmpty ||
+      _reInvalidDataTypeStart.hasMatch(cleaned) ||
+      !_reValidDataType.hasMatch(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+/// Extrae el tipo de dato normalizado a partir de un segmento de declaración
+/// de variable/constante PL/SQL (sin `;` final), p. ej.:
+/// - `v_nombre VARCHAR2(100) := 'A'` → `VARCHAR2(100)`
+/// - `c_max CONSTANT NUMBER(10, 2) NOT NULL DEFAULT 0` → `NUMBER(10, 2)`
+/// - `v_ref poliza.cd_poliza%TYPE` → `poliza.cd_poliza%TYPE`
+String? extractPlSqlVariableDataType(String declaration) {
+  final cleaned = declaration
+      .replaceAll(_reBlockComment, ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (cleaned.isEmpty) return null;
+  final match = _reVarDecl.firstMatch(cleaned);
+  if (match == null) return null;
+  return normalizePlSqlDataType(match.group(3) ?? '');
+}
 
 /// Palabras reservadas que nunca son nombres de variables.
 const _kReserved = {
@@ -415,9 +467,9 @@ List<PlSqlSymbol> parsePlSqlSymbols(String code) {
       }
       final v = _reVarDecl.firstMatch(t);
       if (v != null) {
-        final tipo = (v.group(3) ?? '').trim();
-        // Una declaración siempre tiene tipo; si no, es una sentencia suelta.
-        if (tipo.isEmpty) continue;
+        final tipo = normalizePlSqlDataType(v.group(3) ?? '');
+        // Una declaración siempre tiene un tipo válido; si no, es una sentencia suelta.
+        if (tipo == null || tipo.isEmpty) continue;
         add(
           PlSqlSymbol(
             name: v.group(1)!,
@@ -433,6 +485,7 @@ List<PlSqlSymbol> parsePlSqlSymbols(String code) {
     }
   }
 
+  var awaitingHeaderIsAs = false;
   for (var i = 0; i < lines.length; i++) {
     final raw = lines[i];
     final trimmed = raw.trim();
@@ -443,26 +496,57 @@ List<PlSqlSymbol> parsePlSqlSymbols(String code) {
       flushBuffer();
       scope = [sub.group(2)!];
       // Header terminado en IS/AS → arranca su sección declarativa.
-      inDeclare = _reEndsWithIsAs.hasMatch(raw);
+      if (_reEndsWithIsAs.hasMatch(raw)) {
+        inDeclare = true;
+        awaitingHeaderIsAs = false;
+      } else if (raw.contains(';')) {
+        // Declaración adelantada / firma en spec sin cuerpo
+        inDeclare = false;
+        awaitingHeaderIsAs = false;
+      } else {
+        inDeclare = false;
+        awaitingHeaderIsAs = true;
+      }
+      bufLine = i + 1;
+      continue;
+    }
+    if (_rePackageHeader.hasMatch(raw)) {
+      flushBuffer();
+      scope = [];
+      if (_reEndsWithIsAs.hasMatch(raw)) {
+        inDeclare = true;
+        awaitingHeaderIsAs = false;
+      } else {
+        inDeclare = false;
+        awaitingHeaderIsAs = true;
+      }
       bufLine = i + 1;
       continue;
     }
     if (_reDeclareKw.hasMatch(raw)) {
       flushBuffer();
       inDeclare = true;
+      awaitingHeaderIsAs = false;
       bufLine = i + 1;
       continue;
     }
     if (_reBeginKw.hasMatch(raw)) {
       flushBuffer();
       inDeclare = false;
+      awaitingHeaderIsAs = false;
       continue;
     }
-    // `) IS`, `IS`, `AS` … cierran la firma y abren la sección declarativa.
-    if (_reEndsWithIsAs.hasMatch(raw)) {
-      flushBuffer();
-      inDeclare = true;
-      bufLine = i + 1;
+    // `) IS`, `IS`, `AS` … cierran una firma de subprograma/paquete abierta y
+    // abren su sección declarativa (nunca dentro de BEGIN...END ni en CURSOR).
+    if (awaitingHeaderIsAs) {
+      if (_reEndsWithIsAs.hasMatch(raw)) {
+        flushBuffer();
+        inDeclare = true;
+        awaitingHeaderIsAs = false;
+        bufLine = i + 1;
+      } else if (raw.contains(';')) {
+        awaitingHeaderIsAs = false;
+      }
       continue;
     }
     if (!inDeclare) continue;

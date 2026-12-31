@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "HumanoSeguros" "\0"
-            VALUE "FileDescription", "Procedimientos Dinámicos — SIRweb" "\0"
+            VALUE "FileDescription", "Sirweb Studio" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "ProcDynamic" "\0"
+            VALUE "InternalName", "SirwebStudio" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 HumanoSeguros. Todos los derechos reservados." "\0"
             VALUE "OriginalFilename", "proc_dynamic_sirweb.exe" "\0"
-            VALUE "ProductName", "Procedimientos Dinámicos SIRweb" "\0"
+            VALUE "ProductName", "Sirweb Studio" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

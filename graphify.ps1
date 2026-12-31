@@ -21,22 +21,61 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location -Path $PSScriptRoot
 
-$pythonFile = Join-Path $PSScriptRoot 'graphify-out\.graphify_python'
+$venvDir = Join-Path $PSScriptRoot '.graphify-venv'
+$venvPython = Join-Path $venvDir 'Scripts\python.exe'
+$outDir = Join-Path $PSScriptRoot 'graphify-out'
+$pythonFile = Join-Path $outDir '.graphify_python'
 
-if (-not (Test-Path $pythonFile)) {
-    Write-Host "No se encontro graphify-out\.graphify_python." -ForegroundColor Yellow
-    Write-Host "Instala graphify con:  pip install graphifyy" -ForegroundColor Yellow
-    Write-Host "y luego guarda el interprete con:" -ForegroundColor Yellow
-    Write-Host '  python -c "import sys; open(''graphify-out/.graphify_python'',''w'').write(sys.executable)"' -ForegroundColor Yellow
-    exit 1
+function Resolve-GraphifyPython {
+    if (Test-Path $venvPython) {
+        return $venvPython
+    }
+    if (Test-Path $pythonFile) {
+        $saved = (Get-Content $pythonFile -Raw).Trim()
+        if ($saved -and (Test-Path $saved)) {
+            return $saved
+        }
+    }
+    return $null
 }
 
-$python = (Get-Content $pythonFile -Raw).Trim()
+$python = Resolve-GraphifyPython
 
-if (-not (Test-Path $python)) {
-    Write-Host "El interprete registrado ya no existe: $python" -ForegroundColor Red
-    Write-Host "Borra graphify-out\.graphify_python y vuelve a registrarlo." -ForegroundColor Red
-    exit 1
+if (-not $python) {
+    Write-Host "Inicializando entorno local de graphify en .graphify-venv ..." -ForegroundColor Cyan
+    $basePython = Get-Command python -ErrorAction SilentlyContinue
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+
+    if ($basePython) {
+        & $basePython.Source -m venv $venvDir
+    } elseif ($pyLauncher) {
+        & $pyLauncher.Source -3 -m venv $venvDir
+    } else {
+        Write-Host "No se encontro Python en el PATH. Instala Python 3.10+ y vuelve a ejecutar .\graphify.ps1 update ." -ForegroundColor Red
+        exit 1
+    }
+
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $venvPython)) {
+        Write-Host "No se pudo crear el entorno virtual en .graphify-venv." -ForegroundColor Red
+        exit 1
+    }
+
+    Write-Host "Instalando graphifyy en .graphify-venv ..." -ForegroundColor Cyan
+    & $venvPython -m pip install --upgrade pip graphifyy
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Error instalando graphifyy." -ForegroundColor Red
+        exit 1
+    }
+
+    $python = $venvPython
+}
+
+if (-not (Test-Path $outDir)) {
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+}
+$currentSaved = if (Test-Path $pythonFile) { (Get-Content $pythonFile -Raw).Trim() } else { '' }
+if ($currentSaved -ne $python) {
+    Set-Content -Path $pythonFile -Value $python -NoNewline
 }
 
 if (-not $Args -or $Args.Count -eq 0) {

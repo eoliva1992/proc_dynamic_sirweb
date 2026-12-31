@@ -1245,6 +1245,91 @@ void main() {
         });
       },
     );
+
+    test(
+      'getWorkItemHistory consulta /workitems/{id}/historial y parsea updates, cambios de campo, relaciones y participantes',
+      () async {
+        Uri? capturedUri;
+        AzureDevOpsService.setHttpClientForTesting(
+          MockClient((req) async {
+            if (req.url.path ==
+                '/tools/azure-devops/workitems/339737/historial') {
+              capturedUri = req.url;
+              return http.Response(
+                jsonEncode({
+                  'success': true,
+                  'data': {
+                    'workItemId': 339737,
+                    'totalUpdates': 2,
+                    'participants': [
+                      {
+                        'displayName': 'Elvis Oliva',
+                        'email': 'eoliva@humano.com.do',
+                        'roles': ['Creador', 'Cambió estado'],
+                        'eventCount': 2,
+                        'lastActivityDate': '2026-12-20T15:30:00Z',
+                      },
+                    ],
+                    'updates': [
+                      {
+                        'id': 1,
+                        'rev': 1,
+                        'revisedBy': 'Elvis Oliva',
+                        'revisedByEmail': 'eoliva@humano.com.do',
+                        'revisedDate': '2026-12-19T10:00:00Z',
+                        'changes': [
+                          {
+                            'fieldReferenceName': 'System.State',
+                            'displayName': 'Estado',
+                            'newValue': 'Nuevo',
+                          },
+                        ],
+                      },
+                      {
+                        'id': 2,
+                        'rev': 2,
+                        'revisedBy': 'Juan Pérez',
+                        'revisedByEmail': 'jperez@humano.com.do',
+                        'revisedDate': '2026-12-20T15:30:00Z',
+                        'changes': [
+                          {
+                            'fieldReferenceName': 'System.State',
+                            'displayName': 'Estado',
+                            'oldValue': 'Nuevo',
+                            'newValue': 'Desarrollo',
+                          },
+                        ],
+                        'relationsAdded': ['Work Item #340100'],
+                        'comment': 'Tomado para desarrollo.',
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            return http.Response('Not found', 404);
+          }),
+        );
+
+        final hist = await AzureDevOpsService.instance.getWorkItemHistory(
+          339737,
+          top: 50,
+        );
+        expect(capturedUri?.queryParameters['top'], '50');
+        expect(hist.fromFallback, isFalse);
+        expect(hist.totalUpdates, 2);
+        expect(hist.entries, hasLength(2));
+        // Ordenado más reciente primero
+        expect(hist.entries.first.rev, 2);
+        expect(hist.entries.first.revisedBy, 'Juan Pérez');
+        expect(hist.entries.first.changes.first.oldValue, 'Nuevo');
+        expect(hist.entries.first.changes.first.newValue, 'Desarrollo');
+        expect(hist.entries.first.relationsAdded, ['Work Item #340100']);
+        expect(hist.entries.first.comment, 'Tomado para desarrollo.');
+        expect(hist.participants.single.displayName, 'Elvis Oliva');
+      },
+    );
   });
 
   group('Helpers de vinculación WorkItem', () {

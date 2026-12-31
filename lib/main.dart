@@ -66,6 +66,13 @@ Future<void> main(List<String> args) async {
         ? jsonDecode(argumentsJson) as Map<String, dynamic>
         : <String, dynamic>{};
 
+    final subName = data['name'] as String? ?? '';
+    try {
+      await windowManager.setTitle(
+        subName.isNotEmpty ? '$subName — Código fuente' : 'Sirweb Studio',
+      );
+    } catch (_) {}
+
     try {
       await editorThemeStore.loadFromPrefs();
       await editorCursorStore.loadFromPrefs();
@@ -75,7 +82,7 @@ Future<void> main(List<String> args) async {
 
     runApp(
       SourceViewerApp(
-        name: data['name'] as String? ?? '',
+        name: subName,
         objectType: data['objectType'] as String? ?? '',
         ambiente: data['ambiente'] as String? ?? '',
       ),
@@ -116,6 +123,7 @@ Future<void> main(List<String> args) async {
       ProcessSignal.sigint.watch().listen((_) => exit(0));
 
       await windowManager.ensureInitialized();
+      await windowManager.setTitle('Sirweb Studio');
       await themeStore.loadFromPrefs();
       await editorThemeStore.loadFromPrefs();
       await editorCursorStore.loadFromPrefs();
@@ -406,7 +414,7 @@ class ProcDynamicApp extends StatelessWidget {
       child: ListenableBuilder(
         listenable: editorThemeStore,
         builder: (_, _) => MaterialApp(
-          title: 'Procedimientos Dinámicos',
+          title: 'Sirweb Studio',
           debugShowCheckedModeBanner: false,
           navigatorKey: rootNavigatorKey,
           theme: ProcDynamicApp.buildThemeFor(editorThemeStore.themeId),

@@ -1077,10 +1077,47 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     }
   }
 
+  String? _resolveProjectForTicketWorkItem(
+    AzureDevOpsWorkItemSummary? wi,
+    DeployTicket? ticket,
+  ) {
+    return resolveAzureDevOpsProjectName(
+      project: wi?.project,
+      areaPath: wi?.areaPath,
+      url: wi?.webUrl ?? ticket?.url,
+    );
+  }
+
+  List<String> _observedDevOpsStatesForProject(String? project) {
+    final target = project?.trim().toLowerCase() ?? '';
+    if (target.isEmpty) return _observedDevOpsStates;
+    final filtered = <String>{};
+    for (final item in _consolidatedByTicketId.values) {
+      final wi = item.workItem;
+      if (wi == null || wi.state.trim().isEmpty) continue;
+      final p = resolveAzureDevOpsProjectName(
+        project: wi.project,
+        areaPath: wi.areaPath,
+        url: wi.webUrl,
+      );
+      if (p != null && p.trim().toLowerCase() == target) {
+        filtered.add(wi.state.trim());
+      }
+    }
+    return filtered.toList();
+  }
+
   bool _hasCertificationCommentBox(DeployTicket? ticket) {
     if (ticket == null) return false;
-    final wiType = _consolidatedFor(ticket)?.workItem?.workItemType;
-    final meta = AzureDevOpsService.instance.getCachedMetadataForType(wiType);
+    final wi = _consolidatedFor(ticket)?.workItem;
+    final wiType = wi?.workItemType;
+    final project = _resolveProjectForTicketWorkItem(wi, ticket);
+    final meta = project != null
+        ? AzureDevOpsService.instance.getCachedMetadataForProjectAndType(
+            project: project,
+            workItemType: wiType,
+          )
+        : AzureDevOpsService.instance.getCachedMetadataForType(wiType);
     return meta?.hasCertificationCommentBox ?? false;
   }
 
@@ -1108,16 +1145,18 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     DeployTicket? ticket,
   }) async {
     final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    final project = _resolveProjectForTicketWorkItem(wi, ticket);
     await showAzureDevOpsStateChangeDialog(
       context,
       workItemId: workItemId,
       ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
           ? ticket.id
           : null,
+      project: project,
       initialState: wi?.state,
       workItemTitle: wi?.title,
       workItemType: wi?.workItemType,
-      knownStates: _observedDevOpsStates,
+      knownStates: _observedDevOpsStatesForProject(project),
       onMutated: () => _handleQuickWorkItemMutated(workItemId),
     );
   }
@@ -1133,12 +1172,14 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     DeployTicket? ticket,
   }) async {
     final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    final project = _resolveProjectForTicketWorkItem(wi, ticket);
     await showAzureDevOpsCertificationDialog(
       context,
       workItemId: workItemId,
       ticketDespliegueId: ticket != null && ticket.id.isNotEmpty
           ? ticket.id
           : null,
+      project: project,
       workItemTitle: wi?.title,
       workItemType: wi?.workItemType,
       onMutated: () => _handleQuickWorkItemMutated(workItemId),
@@ -6005,6 +6046,20 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
                             isDark,
                             compact: true,
                           ),
+                          if (consolidated != null &&
+                              consolidated.workItemId != null) ...[
+                            const SizedBox(width: 6),
+                            DevOpsLinkStatusBadge(
+                              estadoVinculo: consolidated.estadoVinculo,
+                              workItemId: consolidated.workItemId,
+                            ),
+                          ] else if (wiId != null) ...[
+                            const SizedBox(width: 6),
+                            DevOpsLinkStatusBadge(
+                              estadoVinculo: 'Vinculado',
+                              workItemId: wiId,
+                            ),
+                          ],
                           if (wi != null) ...[
                             const SizedBox(width: 6),
                             DevOpsStateBadge(state: wi.state),
@@ -7053,13 +7108,15 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
         ? rawTitle
         : fallbackTitle;
 
+    final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+    final modalProject = _resolveProjectForTicketWorkItem(wi, ticket);
     _setInspectorOpen(false);
     showAzureDevOpsWorkItemWindow(
       context,
       workItemId: workItemId,
       title: title,
       ticketDespliegueId: ticket?.id,
-      knownStates: _observedDevOpsStates,
+      knownStates: _observedDevOpsStatesForProject(modalProject),
       initialTabIndex: initialTabIndex,
       onMutated: () {
         if (!mounted) return;
@@ -7077,13 +7134,15 @@ class _DeployTicketsBrowserDialogState extends State<DeployTicketsBrowserDialog>
     bool isDark,
   ) {
     if (workItemId != null) {
+      final wi = ticket != null ? _consolidatedFor(ticket)?.workItem : null;
+      final panelProject = _resolveProjectForTicketWorkItem(wi, ticket);
       return AzureDevOpsWorkItemPanel(
         key: ValueKey(
           'devops_wi_panel_${workItemId}_$_devOpsInspectorRefreshTick',
         ),
         workItemId: workItemId,
         ticketDespliegueId: ticket?.id,
-        knownStates: _observedDevOpsStates,
+        knownStates: _observedDevOpsStatesForProject(panelProject),
         onMutated: () =>
             _fetchDevOpsConsolidation(silent: true, forceRefresh: true),
         onOpenLocalTicket: ticket != null

@@ -73,6 +73,7 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
   bool _specReady = false;
   bool _bodyReady = false;
   Timer? _debounce;
+  Timer? _varHighlightDebounce;
   int _checkGen = 0;
   bool _isBody = false;
   String _currentSpecCode = '';
@@ -97,6 +98,7 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
     _disposed = true;
     widget.tabCtrl.removeListener(_onTabChanged);
     _debounce?.cancel();
+    _varHighlightDebounce?.cancel();
     _selectionSub?.cancel();
     _contextMenuEventSub?.cancel();
     snippetsRevision.removeListener(_onSnippetsRevisionChanged);
@@ -152,7 +154,37 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
   }
 
   void _onEditorThemeChanged2() {
-    unawaited(_withCtrl((ctrl) => ctrl.setTheme(editorThemeStore.monacoTheme)));
+    final meta = editorThemeStore.currentMeta;
+    unawaited(
+      _withCtrl((ctrl) async {
+        await ctrl.setTheme(editorThemeStore.monacoTheme);
+        await applyPlSqlVariableThemeCss(ctrl, meta);
+      }),
+    );
+  }
+
+  void _scheduleVariableHighlights(
+    String text, {
+    required bool isBody,
+    bool immediate = false,
+  }) {
+    if (!widget.isPlSql) return;
+    _varHighlightDebounce?.cancel();
+    final uri = isBody ? 'file:///source/body.sql' : 'file:///source/spec.sql';
+    void run() {
+      if (_disposed || !mounted) return;
+      unawaited(
+        _withCtrl(
+          (ctrl) => applyPlSqlVariableHighlights(ctrl, text, modelUri: uri),
+        ),
+      );
+    }
+
+    if (immediate) {
+      run();
+    } else {
+      _varHighlightDebounce = Timer(const Duration(milliseconds: 350), run);
+    }
   }
 
   void _onEditorCursorChanged2() {
@@ -676,6 +708,7 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
           .then((r) => _kwReg = r),
     ]);
     await ctrl.setTheme(editorThemeStore.monacoTheme);
+    await applyPlSqlVariableThemeCss(ctrl, editorThemeStore.currentMeta);
 
     _loadSchema(ctrl);
     _registerSchemaCompletions(ctrl);
@@ -943,6 +976,7 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
 
     if (widget.isPlSql && widget.spec.isNotEmpty) {
       _currentSpecCode = widget.spec;
+      _scheduleVariableHighlights(widget.spec, isBody: false, immediate: true);
       _scheduleCheck(widget.spec, isBody: false);
     }
 
@@ -971,7 +1005,10 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
     _currentBodyCode = body;
     if (_isBody) await _withCtrl((c) => c.activateDocument(doc));
     widget.onBodyReady?.call(ctrl);
-    if (widget.isPlSql) _scheduleCheck(body, isBody: true);
+    if (widget.isPlSql) {
+      _scheduleCheck(body, isBody: true);
+      _scheduleVariableHighlights(body, isBody: true, immediate: true);
+    }
   }
 
   Future<void> _loadSchema(fm.MonacoController ctrl) async {
@@ -1247,11 +1284,17 @@ class _MultiDocSourceEditorState extends State<_MultiDocSourceEditor> {
               if (_isBody) {
                 _currentBodyCode = text;
                 widget.onBodyTextChanged?.call(text);
-                if (widget.isPlSql) _scheduleCheck(text, isBody: true);
+                if (widget.isPlSql) {
+                  _scheduleCheck(text, isBody: true);
+                  _scheduleVariableHighlights(text, isBody: true);
+                }
               } else {
                 _currentSpecCode = text;
                 widget.onSpecTextChanged?.call(text);
-                if (widget.isPlSql) _scheduleCheck(text, isBody: false);
+                if (widget.isPlSql) {
+                  _scheduleCheck(text, isBody: false);
+                  _scheduleVariableHighlights(text, isBody: false);
+                }
               }
             },
           ),

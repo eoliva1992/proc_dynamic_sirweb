@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../models/operations_project_models.dart';
@@ -27,6 +28,111 @@ class OperationsProjectService {
   OperationsProjectService._();
 
   static final OperationsProjectService instance = OperationsProjectService._();
+
+  String? _watchedRootPath;
+  final List<StreamSubscription<FileSystemEvent>> _watchSubscriptions =
+      <StreamSubscription<FileSystemEvent>>[];
+  Timer? _watchDebounceTimer;
+  bool _reloadingFromWatch = false;
+  bool _pendingWatchReload = false;
+
+  /// Ruta actualmente monitoreada para recarga reactiva de `.md` en disco.
+  String? get watchedRootPath => _watchedRootPath;
+
+  /// Detiene cualquier monitoreo activo del sistema de archivos.
+  Future<void> stopWatching() async {
+    _watchDebounceTimer?.cancel();
+    _watchDebounceTimer = null;
+    _watchedRootPath = null;
+    _pendingWatchReload = false;
+    final subs = List<StreamSubscription<FileSystemEvent>>.from(
+      _watchSubscriptions,
+    );
+    _watchSubscriptions.clear();
+    for (final sub in subs) {
+      try {
+        await sub.cancel();
+      } catch (_) {}
+    }
+  }
+
+  void _ensureWatching(String rootPath) {
+    final normalized = rootPath.trim().replaceAll('/', Platform.pathSeparator);
+    if (normalized.isEmpty) {
+      unawaited(stopWatching());
+      return;
+    }
+    if (_watchedRootPath != null &&
+        _watchedRootPath!.toLowerCase() == normalized.toLowerCase() &&
+        _watchSubscriptions.isNotEmpty) {
+      return;
+    }
+
+    unawaited(_startWatching(normalized));
+  }
+
+  Future<void> _startWatching(String rootPath) async {
+    await stopWatching();
+    _watchedRootPath = rootPath;
+    final sep = Platform.pathSeparator;
+    final dirsToWatch = <Directory>[
+      Directory('$rootPath$sep.github'),
+      Directory('$rootPath$sep.agents${sep}skills'),
+    ];
+
+    for (final dir in dirsToWatch) {
+      try {
+        if (!await dir.exists()) continue;
+        final sub = dir
+            .watch(recursive: true)
+            .listen(
+              (event) => _onFileSystemEvent(rootPath, event),
+              onError: (_) {},
+              cancelOnError: false,
+            );
+        _watchSubscriptions.add(sub);
+      } catch (_) {
+        // Ignorar errores de watcher en sistemas de archivos no soportados.
+      }
+    }
+  }
+
+  void _onFileSystemEvent(String rootPath, FileSystemEvent event) {
+    final lowerPath = event.path.toLowerCase();
+    final isRelevant =
+        lowerPath.endsWith('.md') ||
+        event.type == FileSystemEvent.delete ||
+        event.type == FileSystemEvent.move;
+    if (!isRelevant) return;
+
+    _watchDebounceTimer?.cancel();
+    _watchDebounceTimer = Timer(const Duration(milliseconds: 350), () {
+      unawaited(_reloadFromWatch(rootPath));
+    });
+  }
+
+  Future<void> _reloadFromWatch(String rootPath) async {
+    if (_watchedRootPath == null ||
+        _watchedRootPath!.toLowerCase() != rootPath.toLowerCase()) {
+      return;
+    }
+    if (_reloadingFromWatch) {
+      _pendingWatchReload = true;
+      return;
+    }
+    _reloadingFromWatch = true;
+    try {
+      await loadProject(rootPath, updateSharedState: true, enableWatch: false);
+    } catch (_) {
+      // Silencioso: no interrumpir la sesión si un archivo está bloqueado.
+    } finally {
+      _reloadingFromWatch = false;
+      if (_pendingWatchReload) {
+        _pendingWatchReload = false;
+        unawaited(_reloadFromWatch(rootPath));
+      }
+    }
+  }
 
   /// Parsea un bloque de frontmatter YAML (`--- ... ---`) al inicio de [raw].
   /// Soporta campos escalares (`key: value`), listas en línea (`tools: [a, b]`)
@@ -141,15 +247,30 @@ class OperationsProjectService {
     return base.replaceAll(RegExp(r'[-_]+'), ' ').trim();
   }
 
+  static bool get _isFlutterTest =>
+      Platform.environment.containsKey('FLUTTER_TEST');
+
   /// Carga y analiza los activos del proyecto de operaciones ubicado en [rootPath].
+  ///
+  /// Cuando [updateSharedState] es verdadero y [enableWatch] está activo
+  /// (por defecto `true` en ejecución normal, `false` en `flutter test` salvo
+  /// que se active explícitamente), inicia un watcher reactivo ligero (con
+  /// debounce) sobre `.github/` y `.agents/skills/` para actualizar la
+  /// configuración en memoria solo cuando cambien archivos en disco, sin costo
+  /// de I/O en cada envío del chat.
   Future<OperationsProjectSnapshot> loadProject(
     String rootPath, {
     bool updateSharedState = true,
+    bool? enableWatch,
   }) async {
+    final shouldWatch = enableWatch ?? !_isFlutterTest;
     final trimmed = rootPath.trim();
     final now = DateTime.now();
 
     if (trimmed.isEmpty) {
+      if (updateSharedState && shouldWatch) {
+        await stopWatching();
+      }
       final empty = OperationsProjectSnapshot(
         rootPath: '',
         exists: false,
@@ -163,6 +284,9 @@ class OperationsProjectService {
 
     final rootDir = Directory(trimmed);
     if (!await rootDir.exists()) {
+      if (updateSharedState && shouldWatch) {
+        await stopWatching();
+      }
       final missing = OperationsProjectSnapshot(
         rootPath: trimmed,
         exists: false,
@@ -344,6 +468,9 @@ class OperationsProjectService {
     );
     if (updateSharedState) {
       CopilotConfigService.instance.setOperationsProject(snapshot);
+      if (shouldWatch) {
+        _ensureWatching(trimmed);
+      }
     }
     return snapshot;
   }

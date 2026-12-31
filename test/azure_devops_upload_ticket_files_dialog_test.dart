@@ -599,10 +599,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
 
       expect(find.text('Subir 3 archivos'), findsOneWidget);
-      expect(find.byIcon(Icons.visibility_outlined), findsNWidgets(3));
+      final filePreviewIcons = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byIcon(Icons.visibility_outlined),
+      );
+      expect(filePreviewIcons, findsNWidgets(3));
 
       // Pulsar el botón de vista previa del primer archivo (01-script.sql)
-      await tester.tap(find.byIcon(Icons.visibility_outlined).first);
+      await tester.tap(filePreviewIcons.first);
       await tester.pump();
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 150));

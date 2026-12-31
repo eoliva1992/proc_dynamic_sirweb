@@ -1,6 +1,6 @@
 {
-    "name": "proc_dynamic_sirweb",
-    "short_name": "proc_dynamic_sirweb",
+    "name": "Sirweb Studio",
+    "short_name": "Sirweb Studio",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

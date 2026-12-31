@@ -1484,6 +1484,783 @@ String buildAzureDevOpsWorkItemUrl(
 }) =>
     'https://dev.azure.com/humanoseguros/$project/_workitems/edit/$workItemId';
 
+// ── Historial y Participantes de Work Item ───────────────────────────────────
+
+/// Cambio individual de un campo dentro de una revisión/update de Azure DevOps.
+class AzureDevOpsWorkItemFieldChange {
+  final String fieldReferenceName;
+  final String displayName;
+  final String? oldValue;
+  final String? newValue;
+
+  const AzureDevOpsWorkItemFieldChange({
+    required this.fieldReferenceName,
+    required this.displayName,
+    this.oldValue,
+    this.newValue,
+  });
+
+  /// Campos clave que suelen interesar primero en la línea de tiempo.
+  static const Set<String> importantFieldReferenceNames = {
+    'system.state',
+    'system.reason',
+    'system.assignedto',
+    'system.title',
+    'system.iterationpath',
+    'system.areapath',
+    'system.tags',
+    'microsoft.vsts.common.priority',
+    'system.workitemtype',
+    'system.description',
+    'microsoft.vsts.common.acceptancecriteria',
+    'microsoft.vsts.tcm.reprosteps',
+    'system.history',
+  };
+
+  bool get isImportant {
+    final lower = fieldReferenceName.trim().toLowerCase();
+    return importantFieldReferenceNames.contains(lower) ||
+        lower.contains('certific') ||
+        lower.contains('resolucion') ||
+        lower.contains('resolution');
+  }
+
+  static String friendlyFieldName(String refName) {
+    final clean = refName.trim();
+    switch (clean.toLowerCase()) {
+      case 'system.state':
+        return 'Estado';
+      case 'system.reason':
+        return 'Motivo';
+      case 'system.assignedto':
+        return 'Asignado a';
+      case 'system.title':
+        return 'Título';
+      case 'system.description':
+        return 'Descripción';
+      case 'system.iterationpath':
+        return 'Iteración';
+      case 'system.areapath':
+        return 'Área';
+      case 'system.tags':
+        return 'Tags';
+      case 'system.workitemtype':
+        return 'Tipo';
+      case 'system.history':
+        return 'Comentario';
+      case 'microsoft.vsts.common.priority':
+        return 'Prioridad';
+      case 'microsoft.vsts.common.acceptancecriteria':
+        return 'Criterios de aceptación';
+      case 'microsoft.vsts.tcm.reprosteps':
+        return 'Pasos para reproducir';
+      default:
+        final dot = clean.lastIndexOf('.');
+        return dot >= 0 && dot < clean.length - 1
+            ? clean.substring(dot + 1)
+            : clean;
+    }
+  }
+
+  static String? _stringifyFieldValue(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is Map) {
+      final map = Map<String, dynamic>.from(raw);
+      final name = _readNullableString(map, ['displayName', 'DisplayName']);
+      final email = _readNullableString(map, [
+        'uniqueName',
+        'UniqueName',
+        'email',
+        'Email',
+      ]);
+      if (name != null && email != null && !name.contains(email)) {
+        return '$name ($email)';
+      }
+      if (name != null) return name;
+      if (email != null) return email;
+    }
+    final text = raw.toString().trim();
+    if (text.isEmpty) return null;
+    return text;
+  }
+
+  factory AzureDevOpsWorkItemFieldChange.fromJson(
+    Map<String, dynamic> json, {
+    String? fallbackFieldRef,
+  }) {
+    final ref =
+        _readString(json, [
+          'fieldReferenceName',
+          'FieldReferenceName',
+          'field',
+          'Field',
+          'referenceName',
+          'ReferenceName',
+        ]) ??
+        fallbackFieldRef ??
+        '';
+    final display =
+        _readNullableString(json, [
+          'displayName',
+          'DisplayName',
+          'label',
+          'Label',
+        ]) ??
+        friendlyFieldName(ref);
+    final oldRaw = json.containsKey('oldValue')
+        ? json['oldValue']
+        : json['OldValue'];
+    final newRaw = json.containsKey('newValue')
+        ? json['newValue']
+        : json['NewValue'];
+    return AzureDevOpsWorkItemFieldChange(
+      fieldReferenceName: ref,
+      displayName: display,
+      oldValue: _stringifyFieldValue(oldRaw),
+      newValue: _stringifyFieldValue(newRaw),
+    );
+  }
+}
+
+/// Evento / revisión del historial de un Work Item (`updates`).
+class AzureDevOpsWorkItemHistoryEntry {
+  final int id;
+  final int rev;
+  final String? revisedBy;
+  final String? revisedByEmail;
+  final String? revisedDate;
+  final List<AzureDevOpsWorkItemFieldChange> changes;
+  final List<String> relationsAdded;
+  final List<String> relationsRemoved;
+  final String? comment;
+
+  const AzureDevOpsWorkItemHistoryEntry({
+    required this.id,
+    required this.rev,
+    this.revisedBy,
+    this.revisedByEmail,
+    this.revisedDate,
+    this.changes = const [],
+    this.relationsAdded = const [],
+    this.relationsRemoved = const [],
+    this.comment,
+  });
+
+  String get actorLabel {
+    final name = revisedBy?.trim() ?? '';
+    if (name.isNotEmpty) return name;
+    final mail = revisedByEmail?.trim() ?? '';
+    if (mail.isNotEmpty) return mail;
+    return 'Sistema';
+  }
+
+  bool get hasImportantChanges =>
+      changes.any((c) => c.isImportant) ||
+      relationsAdded.isNotEmpty ||
+      relationsRemoved.isNotEmpty ||
+      (comment != null && comment!.trim().isNotEmpty) ||
+      rev <= 1;
+
+  factory AzureDevOpsWorkItemHistoryEntry.fromJson(Map<String, dynamic> json) {
+    String? actorName = _readNullableString(json, [
+      'revisedBy',
+      'RevisedBy',
+      'changedBy',
+      'ChangedBy',
+      'author',
+      'Author',
+    ]);
+    String? actorEmail = _readNullableString(json, [
+      'revisedByEmail',
+      'RevisedByEmail',
+      'changedByEmail',
+      'ChangedByEmail',
+      'authorEmail',
+      'AuthorEmail',
+    ]);
+    final actorMap = _readMap(json, [
+      'revisedBy',
+      'RevisedBy',
+      'changedBy',
+      'ChangedBy',
+    ]);
+    if (actorMap != null) {
+      actorName = _readNullableString(actorMap, [
+        'displayName',
+        'DisplayName',
+        'name',
+        'Name',
+      ]);
+      actorEmail = _readNullableString(actorMap, [
+        'uniqueName',
+        'UniqueName',
+        'email',
+        'Email',
+      ]);
+    }
+
+    final changes = <AzureDevOpsWorkItemFieldChange>[];
+    final rawChangesList = _readList(json, ['changes', 'Changes']);
+    if (rawChangesList != null) {
+      for (final item in rawChangesList) {
+        if (item is Map) {
+          changes.add(
+            AzureDevOpsWorkItemFieldChange.fromJson(
+              Map<String, dynamic>.from(item),
+            ),
+          );
+        }
+      }
+    } else {
+      final rawFieldsMap = _readMap(json, ['fields', 'Fields']);
+      if (rawFieldsMap != null) {
+        for (final entry in rawFieldsMap.entries) {
+          if (entry.value is Map) {
+            changes.add(
+              AzureDevOpsWorkItemFieldChange.fromJson(
+                Map<String, dynamic>.from(entry.value as Map),
+                fallbackFieldRef: entry.key,
+              ),
+            );
+          }
+        }
+      }
+    }
+
+    List<String> parseRelations(List<String> directKeys, String nestedKey) {
+      final direct = _readStringList(json, directKeys);
+      if (direct.isNotEmpty) return direct;
+      final relMap = _readMap(json, ['relations', 'Relations']);
+      if (relMap != null) {
+        final list = _readList(relMap, [
+          nestedKey,
+          '${nestedKey[0].toUpperCase()}${nestedKey.substring(1)}',
+        ]);
+        if (list != null) {
+          return list
+              .map((item) {
+                if (item is Map) {
+                  final m = Map<String, dynamic>.from(item);
+                  final rel = _readNullableString(m, ['rel', 'Rel']) ?? '';
+                  final attrs = _readMap(m, ['attributes', 'Attributes']);
+                  final name = attrs != null
+                      ? _readNullableString(attrs, ['name', 'Name'])
+                      : null;
+                  final url = _readNullableString(m, ['url', 'Url']) ?? '';
+                  final wiId = extractAzureDevOpsWorkItemId(url: url);
+                  if (wiId != null) {
+                    return name != null ? '$name (#$wiId)' : 'Work Item #$wiId';
+                  }
+                  if (name != null) return name;
+                  if (rel.isNotEmpty) return rel;
+                  return url;
+                }
+                return item?.toString().trim() ?? '';
+              })
+              .where((s) => s.isNotEmpty)
+              .toList();
+        }
+      }
+      return const [];
+    }
+
+    final commentFromField = changes
+        .where((c) => c.fieldReferenceName.toLowerCase() == 'system.history')
+        .map((c) => c.newValue)
+        .whereType<String>()
+        .firstOrNull;
+
+    return AzureDevOpsWorkItemHistoryEntry(
+      id: _readInt(json, ['id', 'Id']) ?? 0,
+      rev: _readInt(json, ['rev', 'Rev', 'revision', 'Revision']) ?? 0,
+      revisedBy: actorName,
+      revisedByEmail: actorEmail,
+      revisedDate: _readNullableString(json, [
+        'revisedDate',
+        'RevisedDate',
+        'changedDate',
+        'ChangedDate',
+        'date',
+        'Date',
+      ]),
+      changes: changes,
+      relationsAdded: parseRelations([
+        'relationsAdded',
+        'RelationsAdded',
+      ], 'added'),
+      relationsRemoved: parseRelations([
+        'relationsRemoved',
+        'RelationsRemoved',
+      ], 'removed'),
+      comment:
+          _readNullableString(json, ['comment', 'Comment']) ?? commentFromField,
+    );
+  }
+}
+
+/// Persona que ha participado en un Work Item (creador, asignado, comentarista
+/// o autor de revisiones/cambios de estado).
+class AzureDevOpsWorkItemParticipant {
+  final String displayName;
+  final String? email;
+  final List<String> roles;
+  final int eventCount;
+  final String? lastActivityDate;
+
+  const AzureDevOpsWorkItemParticipant({
+    required this.displayName,
+    this.email,
+    this.roles = const [],
+    this.eventCount = 1,
+    this.lastActivityDate,
+  });
+
+  /// Clave estable para deduplicación y filtrado (correo en minúsculas o nombre).
+  String get identityKey {
+    final mail = email?.trim().toLowerCase() ?? '';
+    if (mail.isNotEmpty) return mail;
+    return displayName.trim().toLowerCase();
+  }
+
+  factory AzureDevOpsWorkItemParticipant.fromJson(Map<String, dynamic> json) {
+    final name =
+        _readNullableString(json, [
+          'displayName',
+          'DisplayName',
+          'name',
+          'Name',
+          'usuario',
+          'Usuario',
+        ]) ??
+        _readNullableString(json, [
+          'email',
+          'Email',
+          'uniqueName',
+          'UniqueName',
+        ]) ??
+        'Usuario';
+    return AzureDevOpsWorkItemParticipant(
+      displayName: name,
+      email: _readNullableString(json, [
+        'email',
+        'Email',
+        'uniqueName',
+        'UniqueName',
+      ]),
+      roles: _readStringList(json, ['roles', 'Roles']),
+      eventCount:
+          _readInt(json, [
+            'eventCount',
+            'EventCount',
+            'interactions',
+            'Interactions',
+            'count',
+            'Count',
+          ]) ??
+          1,
+      lastActivityDate: _readNullableString(json, [
+        'lastActivityDate',
+        'LastActivityDate',
+        'ultimaActividad',
+        'UltimaActividad',
+      ]),
+    );
+  }
+}
+
+/// Resultado consolidado de `GET /tools/azure-devops/workitems/{id}/historial`
+/// (o derivado localmente como fallback cuando el servidor aún no lo expone).
+class AzureDevOpsWorkItemHistoryResult {
+  final int workItemId;
+  final int totalUpdates;
+  final List<AzureDevOpsWorkItemHistoryEntry> entries;
+  final List<AzureDevOpsWorkItemParticipant> participants;
+  final bool fromFallback;
+
+  const AzureDevOpsWorkItemHistoryResult({
+    required this.workItemId,
+    required this.totalUpdates,
+    this.entries = const [],
+    this.participants = const [],
+    this.fromFallback = false,
+  });
+
+  factory AzureDevOpsWorkItemHistoryResult.fromJson(
+    dynamic data, {
+    required int workItemId,
+  }) {
+    List<dynamic> rawEntries = const [];
+    List<dynamic> rawParticipants = const [];
+    int? total;
+
+    if (data is List) {
+      rawEntries = data;
+      total = data.length;
+    } else if (data is Map) {
+      final map = Map<String, dynamic>.from(data);
+      rawEntries =
+          _readList(map, [
+            'updates',
+            'Updates',
+            'entries',
+            'Entries',
+            'historial',
+            'Historial',
+            'items',
+            'Items',
+            'value',
+            'Value',
+          ]) ??
+          const [];
+      rawParticipants =
+          _readList(map, [
+            'participants',
+            'Participants',
+            'participantes',
+            'Participantes',
+          ]) ??
+          const [];
+      total = _readInt(map, [
+        'totalUpdates',
+        'TotalUpdates',
+        'total',
+        'Total',
+        'count',
+        'Count',
+      ]);
+    }
+
+    final parsedEntries = rawEntries
+        .whereType<Map>()
+        .map(
+          (e) => AzureDevOpsWorkItemHistoryEntry.fromJson(
+            Map<String, dynamic>.from(e),
+          ),
+        )
+        .toList();
+    // Ordenar más reciente primero (por rev descendente, luego id descendente).
+    parsedEntries.sort((a, b) {
+      final byRev = b.rev.compareTo(a.rev);
+      if (byRev != 0) return byRev;
+      return b.id.compareTo(a.id);
+    });
+
+    final parsedParticipants = rawParticipants
+        .whereType<Map>()
+        .map(
+          (e) => AzureDevOpsWorkItemParticipant.fromJson(
+            Map<String, dynamic>.from(e),
+          ),
+        )
+        .toList();
+
+    return AzureDevOpsWorkItemHistoryResult(
+      workItemId: workItemId,
+      totalUpdates: total ?? parsedEntries.length,
+      entries: parsedEntries,
+      participants: parsedParticipants,
+      fromFallback: false,
+    );
+  }
+
+  /// Construye un resultado de respaldo usando únicamente la información ya
+  /// disponible en [detail] (creador, asignado, campos de auditoría y comentarios).
+  factory AzureDevOpsWorkItemHistoryResult.fallbackFromDetail(
+    AzureDevOpsWorkItemDetail detail,
+  ) {
+    final s = detail.summary;
+    final entries = <AzureDevOpsWorkItemHistoryEntry>[];
+
+    // Eventos de comentarios
+    for (var i = 0; i < detail.comments.length; i++) {
+      final c = detail.comments[i];
+      entries.add(
+        AzureDevOpsWorkItemHistoryEntry(
+          id: c.id > 0 ? c.id : (i + 2),
+          rev: i + 2,
+          revisedBy: c.createdBy,
+          revisedByEmail: c.createdByEmail,
+          revisedDate: c.createdDate ?? c.modifiedDate,
+          comment: c.text,
+        ),
+      );
+    }
+
+    // Evento inicial de creación
+    if (s.createdBy != null || s.createdDate != null) {
+      entries.add(
+        AzureDevOpsWorkItemHistoryEntry(
+          id: 1,
+          rev: 1,
+          revisedBy: s.createdBy,
+          revisedByEmail: s.createdByEmail,
+          revisedDate: s.createdDate,
+          changes: [
+            AzureDevOpsWorkItemFieldChange(
+              fieldReferenceName: 'System.State',
+              displayName: 'Estado',
+              newValue: s.state,
+            ),
+            if (s.assignedTo != null && s.assignedTo!.trim().isNotEmpty)
+              AzureDevOpsWorkItemFieldChange(
+                fieldReferenceName: 'System.AssignedTo',
+                displayName: 'Asignado a',
+                newValue: s.assignedTo,
+              ),
+          ],
+        ),
+      );
+    }
+
+    // Más reciente primero por fecha (fallback rev descendente)
+    entries.sort((a, b) {
+      final da = DateTime.tryParse(a.revisedDate ?? '');
+      final db = DateTime.tryParse(b.revisedDate ?? '');
+      if (da != null && db != null) return db.compareTo(da);
+      return b.rev.compareTo(a.rev);
+    });
+
+    final participants = buildParticipants(detail: detail, entries: entries);
+
+    return AzureDevOpsWorkItemHistoryResult(
+      workItemId: s.id,
+      totalUpdates: entries.length,
+      entries: entries,
+      participants: participants,
+      fromFallback: true,
+    );
+  }
+
+  /// Retorna una copia con los participantes consolidados combinando el
+  /// historial recibido con los metadatos y comentarios de [detail].
+  AzureDevOpsWorkItemHistoryResult mergeWithDetail(
+    AzureDevOpsWorkItemDetail detail,
+  ) {
+    final mergedParticipants = buildParticipants(
+      detail: detail,
+      entries: entries,
+      seedParticipants: participants,
+    );
+    return AzureDevOpsWorkItemHistoryResult(
+      workItemId: workItemId,
+      totalUpdates: totalUpdates,
+      entries: entries,
+      participants: mergedParticipants,
+      fromFallback: fromFallback,
+    );
+  }
+
+  /// Consolida y deduplica todas las personas que han participado en el ticket.
+  static List<AzureDevOpsWorkItemParticipant> buildParticipants({
+    required AzureDevOpsWorkItemDetail detail,
+    List<AzureDevOpsWorkItemHistoryEntry> entries = const [],
+    List<AzureDevOpsWorkItemParticipant> seedParticipants = const [],
+  }) {
+    final byKey = <String, _MutableParticipant>{};
+
+    String? normalizeKey(String? name, String? email) {
+      final mail = email?.trim().toLowerCase() ?? '';
+      if (mail.isNotEmpty) return mail;
+      final cleanName = name?.trim().toLowerCase() ?? '';
+      if (cleanName.isNotEmpty) return cleanName;
+      return null;
+    }
+
+    void record({
+      String? name,
+      String? email,
+      String? role,
+      String? date,
+      bool incrementEvent = false,
+      int? explicitCount,
+    }) {
+      var cleanName = name?.trim() ?? '';
+      var cleanEmail = email?.trim() ?? '';
+      // Soportar strings estilo "Nombre <correo@dominio>"
+      final angleMatch = RegExp(r'^(.+?)\s*<([^>]+)>$').firstMatch(cleanName);
+      if (angleMatch != null) {
+        cleanName = angleMatch.group(1)!.trim();
+        if (cleanEmail.isEmpty) {
+          cleanEmail = angleMatch.group(2)!.trim();
+        }
+      }
+      if (cleanName.isEmpty && cleanEmail.isEmpty) return;
+      if (cleanName.isEmpty) cleanName = cleanEmail;
+
+      // Buscar primero por correo, luego por nombre para fusionar entradas parciales
+      final mailKey = cleanEmail.isNotEmpty ? cleanEmail.toLowerCase() : null;
+      final nameKey = cleanName.toLowerCase();
+      _MutableParticipant? existing;
+      if (mailKey != null && byKey.containsKey(mailKey)) {
+        existing = byKey[mailKey];
+      } else if (byKey.containsKey(nameKey)) {
+        existing = byKey[nameKey];
+        if (mailKey != null && existing != null) {
+          byKey.remove(nameKey);
+          byKey[mailKey] = existing;
+        }
+      } else if (mailKey == null) {
+        for (final candidate in byKey.values) {
+          if (candidate.displayName.toLowerCase() == nameKey) {
+            existing = candidate;
+            break;
+          }
+        }
+      }
+
+      if (existing == null) {
+        final key = normalizeKey(cleanName, cleanEmail);
+        if (key == null) return;
+        existing = _MutableParticipant(
+          displayName: cleanName,
+          email: cleanEmail.isNotEmpty ? cleanEmail : null,
+        );
+        byKey[key] = existing;
+      } else {
+        if (existing.email == null && cleanEmail.isNotEmpty) {
+          existing.email = cleanEmail;
+        }
+        if (existing.displayName.contains('@') && !cleanName.contains('@')) {
+          existing.displayName = cleanName;
+        }
+      }
+
+      if (role != null && role.trim().isNotEmpty) {
+        existing.roles.add(role.trim());
+      }
+      if (explicitCount != null && explicitCount > existing.eventCount) {
+        existing.eventCount = explicitCount;
+      } else if (incrementEvent) {
+        existing.eventCount++;
+      }
+      if (date != null && date.trim().isNotEmpty) {
+        final incoming = DateTime.tryParse(date);
+        final current = DateTime.tryParse(existing.lastActivityDate ?? '');
+        if (existing.lastActivityDate == null ||
+            (incoming != null &&
+                (current == null || incoming.isAfter(current)))) {
+          existing.lastActivityDate = date;
+        }
+      }
+    }
+
+    void recordExtraIdentity(String fieldRef, String role) {
+      final raw = detail.readExtraField(fieldRef);
+      if (raw == null) return;
+      if (raw is Map) {
+        final m = Map<String, dynamic>.from(raw);
+        record(
+          name: _readNullableString(m, ['displayName', 'DisplayName']),
+          email: _readNullableString(m, [
+            'uniqueName',
+            'UniqueName',
+            'email',
+            'Email',
+          ]),
+          role: role,
+        );
+      } else if (raw is String && raw.trim().isNotEmpty) {
+        record(name: raw, role: role);
+      }
+    }
+
+    // 1. Semilla del servidor si vino precalculada
+    for (final p in seedParticipants) {
+      record(
+        name: p.displayName,
+        email: p.email,
+        date: p.lastActivityDate,
+        explicitCount: p.eventCount,
+      );
+      for (final r in p.roles) {
+        record(name: p.displayName, email: p.email, role: r);
+      }
+    }
+
+    // 2. Metadatos del summary y extraFields
+    final s = detail.summary;
+    record(
+      name: s.createdBy,
+      email: s.createdByEmail,
+      role: 'Creador',
+      date: s.createdDate,
+    );
+    record(
+      name: s.assignedTo,
+      email: s.assignedToEmail,
+      role: 'Asignado',
+      date: s.changedDate,
+    );
+    recordExtraIdentity('System.ChangedBy', 'Editó');
+    recordExtraIdentity('Microsoft.VSTS.Common.ActivatedBy', 'Activó');
+    recordExtraIdentity('Microsoft.VSTS.Common.ResolvedBy', 'Resolvió');
+    recordExtraIdentity('Microsoft.VSTS.Common.ClosedBy', 'Cerró');
+
+    // 3. Comentarios
+    for (final c in detail.comments) {
+      record(
+        name: c.createdBy,
+        email: c.createdByEmail,
+        role: 'Comentó',
+        date: c.modifiedDate ?? c.createdDate,
+        incrementEvent: true,
+      );
+    }
+
+    // 4. Revisiones del historial
+    for (final e in entries) {
+      final changedState = e.changes.any(
+        (c) => c.fieldReferenceName.toLowerCase() == 'system.state',
+      );
+      final role = e.rev == 1
+          ? 'Creador'
+          : (changedState
+                ? 'Cambió estado'
+                : (e.changes.isNotEmpty ||
+                          e.relationsAdded.isNotEmpty ||
+                          e.relationsRemoved.isNotEmpty
+                      ? 'Editó'
+                      : 'Comentó'));
+      record(
+        name: e.revisedBy,
+        email: e.revisedByEmail,
+        role: role,
+        date: e.revisedDate,
+        incrementEvent: true,
+      );
+    }
+
+    final list = byKey.values
+        .map(
+          (m) => AzureDevOpsWorkItemParticipant(
+            displayName: m.displayName,
+            email: m.email,
+            roles: m.roles.toList(),
+            eventCount: m.eventCount < 1 ? 1 : m.eventCount,
+            lastActivityDate: m.lastActivityDate,
+          ),
+        )
+        .toList();
+
+    list.sort((a, b) {
+      final byCount = b.eventCount.compareTo(a.eventCount);
+      if (byCount != 0) return byCount;
+      return a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
+    });
+    return list;
+  }
+}
+
+class _MutableParticipant {
+  String displayName;
+  String? email;
+  final Set<String> roles = <String>{};
+  int eventCount = 0;
+  String? lastActivityDate;
+
+  _MutableParticipant({required this.displayName, this.email});
+}
+
 // ── Helpers de deserialización ───────────────────────────────────────────────
 
 String? _readString(Map<String, dynamic> json, List<String> keys) {

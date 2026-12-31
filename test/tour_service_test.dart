@@ -93,9 +93,9 @@ void main() {
     );
 
     test(
-      'all 23 TourScope values have unique non-empty storage keys and labels',
+      'all 24 TourScope values have unique non-empty storage keys and labels',
       () {
-        expect(TourScope.values.length, 23);
+        expect(TourScope.values.length, 24);
         final keys = <String>{};
         final labels = <String>{};
         for (final scope in TourScope.values) {

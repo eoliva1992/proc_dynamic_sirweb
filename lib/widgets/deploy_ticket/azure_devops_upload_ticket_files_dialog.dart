@@ -17,6 +17,7 @@ import 'azure_devops_auth_dialog.dart';
 import 'azure_devops_quick_action_dialogs.dart'
     show QuickActionFloatingWindowShell;
 import 'deploy_ticket_artifact_selector.dart';
+import 'devops_markdown_editor.dart';
 
 /// Abre una ventana flotante completa para generar los archivos del ticket de
 /// pase en un directorio temporal (o reutilizar los recién exportados),
@@ -1623,22 +1624,36 @@ class _AzureDevOpsUploadTicketFilesDialogState
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(
-                controller: _commentCtrl,
-                enabled: !_uploading,
-                minLines: 1,
-                maxLines: 2,
-                style: const TextStyle(fontSize: 12),
-                decoration: InputDecoration(
-                  isDense: true,
-                  labelText: 'Comentario del adjunto (opcional)',
-                  hintText: 'Ej. Archivos del pase generados desde SirWeb',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
+              IgnorePointer(
+                ignoring: _uploading,
+                child: Opacity(
+                  opacity: _uploading ? 0.6 : 1.0,
+                  child: DevOpsMarkdownEditor(
+                    title: 'Comentario del adjunto (opcional)',
+                    icon: Icons.short_text_rounded,
+                    controller: _commentCtrl,
+                    hintText:
+                        'Ej. Archivos del pase generados desde SirWeb (usa @ para mencionar o pega imágenes)...',
+                    startInPreviewWhenNotEmpty: false,
+                    minLines: 2,
+                    maxLines: 4,
+                    onUploadImage: (fileName, bytes) async {
+                      try {
+                        final uploaded = await AzureDevOpsService.instance
+                            .uploadInlineAttachment(
+                              fileName: fileName,
+                              bytes: bytes,
+                              workItemId: widget.workItemId,
+                            );
+                        return uploaded.url;
+                      } catch (e) {
+                        AppToast.error(
+                          'Error subiendo imagen: ${e.toString().replaceFirst('Exception: ', '')}',
+                        );
+                        return null;
+                      }
+                    },
+                    onChanged: () => setState(() {}),
                   ),
                 ),
               ),

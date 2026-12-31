@@ -35,7 +35,8 @@ enum TourScope {
   plantillaEditor('plantilla_editor', 'Editor de plantilla de código'),
   notesManager('notes_manager', 'Gestor de notas Markdown'),
   schemaCommandPalette('schema_command_palette', 'Búsqueda rápida de esquema'),
-  gitConfig('git_config', 'Configuración de repositorio Git');
+  gitConfig('git_config', 'Configuración de repositorio Git'),
+  copilotWorkItem('copilot_work_item', 'Chat de Copilot para Work Item');
 
   final String key;
   final String label;

@@ -63,6 +63,7 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
   bool _disposed = false;
   bool _contentReady = false;
   Timer? _debounce;
+  Timer? _varHighlightDebounce;
   int _checkGen = 0;
   String _editorFullText = '';
   int? _fromExtractHash;
@@ -85,6 +86,7 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
   void dispose() {
     _disposed = true;
     _debounce?.cancel();
+    _varHighlightDebounce?.cancel();
     _selectionSub?.cancel();
     _contextMenuEventSub?.cancel();
     snippetsRevision.removeListener(_onSnippetsRevisionChanged);
@@ -123,7 +125,28 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
   }
 
   void _onEditorThemeChanged() {
-    // Listener de un store global: puede dispararse tras el dispose del editor.
+    final meta = editorThemeStore.currentMeta;
+    unawaited(
+      _withCtrl((ctrl) async {
+        await ctrl.setTheme(editorThemeStore.monacoTheme);
+        await applyPlSqlVariableThemeCss(ctrl, meta);
+      }),
+    );
+  }
+
+  void _scheduleVariableHighlights(String text, {bool immediate = false}) {
+    if (!widget.isPlSql) return;
+    _varHighlightDebounce?.cancel();
+    void run() {
+      if (_disposed || !mounted) return;
+      unawaited(_withCtrl((ctrl) => applyPlSqlVariableHighlights(ctrl, text)));
+    }
+
+    if (immediate) {
+      run();
+    } else {
+      _varHighlightDebounce = Timer(const Duration(milliseconds: 350), run);
+    }
     unawaited(_withCtrl((ctrl) => ctrl.setTheme(editorThemeStore.monacoTheme)));
   }
 
@@ -655,6 +678,7 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
   }
 
   Future<void> _onReady(fm.MonacoController ctrl) async {
+    await applyPlSqlVariableThemeCss(ctrl, editorThemeStore.currentMeta);
     _ctrl = ctrl;
     widget.onControllerReady?.call(ctrl);
     editorThemeStore.addListener(_onEditorThemeChanged);
@@ -965,6 +989,7 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
     );
 
     if (widget.isPlSql && widget.source.isNotEmpty) {
+      _scheduleVariableHighlights(widget.source, immediate: true);
       _scheduleCheck(widget.source);
     }
   }
@@ -1221,7 +1246,10 @@ class _MonacoSourceTabState extends State<_MonacoSourceTab>
             onContentChanged: (text) {
               _editorFullText = text;
               widget.onTextChanged?.call(text);
-              if (widget.isPlSql) _scheduleCheck(text);
+              if (widget.isPlSql) {
+                _scheduleCheck(text);
+                _scheduleVariableHighlights(text);
+              }
             },
           ),
         ),

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/models/azure_devops_models.dart';
 import 'package:proc_dynamic_sirweb/models/copilot_models.dart';
@@ -2010,6 +2011,127 @@ Antes de avanzar, confirma el ambiente.
         final composerField = tester.widget<TextField>(find.byType(TextField));
         expect(composerField.minLines, greaterThanOrEqualTo(3));
         expect(composerField.maxLines, greaterThanOrEqualTo(10));
+      },
+    );
+
+    testWidgets(
+      'WorkItemCopilotDialog envía con Enter limpiando el input al instante y respeta Shift+Enter para nueva línea',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final promptStarted = Completer<void>();
+        final releasePrompt = Completer<CopilotProcessOutput>();
+        var promptCalls = 0;
+
+        CopilotCliService.setModelsFetcherForTesting(
+          ({String? overrideCliPath, Duration? timeout}) async =>
+              const <CopilotModelInfo>[],
+        );
+        CopilotCliService.setInstanceForTesting(
+          CopilotCliService.forTesting((
+            executable,
+            arguments, {
+            stdinText,
+            workingDirectory,
+            required timeout,
+            cancelToken,
+          }) async {
+            if (arguments.contains('--version')) {
+              return const CopilotProcessOutput(
+                exitCode: 0,
+                stdout: '1.0.130-6',
+                stderr: '',
+              );
+            }
+            if (executable == 'gh' || arguments.contains('whoami')) {
+              return const CopilotProcessOutput(
+                exitCode: 0,
+                stdout: 'Logged in to github.com account eoliva',
+                stderr: '',
+              );
+            }
+            promptCalls++;
+            if (!promptStarted.isCompleted) {
+              promptStarted.complete();
+            }
+            return releasePrompt.future;
+          }),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: WorkItemCopilotDialog(
+                detail: sampleDetail,
+                autoStartIfEmpty: false,
+                onClose: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 120)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final textFieldFinder = find.byType(TextField);
+        await tester.tap(textFieldFinder);
+        await tester.enterText(textFieldFinder, 'Consulta rápida con Enter');
+        await tester.pump();
+
+        // 1) Shift+Enter NO debe enviar el mensaje.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pump();
+
+        expect(promptCalls, 0);
+        expect(
+          find.byKey(const ValueKey('work_item_copilot_stop_btn')),
+          findsNothing,
+        );
+
+        // 2) Enter sin Shift envía y limpia el input de forma inmediata (0 ms)
+        //    incluso antes de que responda el proceso CLI.
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+
+        final tfAfterEnter = tester.widget<TextField>(textFieldFinder);
+        expect(tfAfterEnter.controller?.text, isEmpty);
+        expect(
+          find.byKey(const ValueKey('work_item_copilot_stop_btn')),
+          findsOneWidget,
+        );
+        expect(find.text('Consulta rápida con Enter'), findsOneWidget);
+
+        // Liberar el proceso simulado para limpiar el estado del test.
+        releasePrompt.complete(
+          const CopilotProcessOutput(
+            exitCode: 0,
+            stdout: 'Listo con Enter.',
+            stderr: '',
+          ),
+        );
+        for (var i = 0; i < 30 && promptCalls == 0; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+          await tester.pump();
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(promptCalls, 1);
+        expect(find.textContaining('Listo con Enter.'), findsOneWidget);
       },
     );
   });

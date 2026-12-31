@@ -6121,4 +6121,469 @@ dbconfig:
       ConnectionStatusService.instance.stopHeartbeatForTesting();
     },
   );
+
+  test(
+    'AzureDevOpsCandidatesView.parseAssignedToUsers y formatAssignedToQuery soportan múltiples usuarios y @usuario',
+    () {
+      expect(
+        AzureDevOpsCandidatesView.parseAssignedToUsers(
+          ' @me , eoliva@empresa.com ; @jperez , EOLIVA@EMPRESA.COM , @ ',
+        ),
+        equals(['@Me', 'eoliva@empresa.com', '@jperez']),
+      );
+      expect(
+        AzureDevOpsCandidatesView.formatAssignedToQuery(
+          ' @me , eoliva@empresa.com ; @jperez ',
+        ),
+        equals('@Me,eoliva@empresa.com,jperez'),
+      );
+      expect(AzureDevOpsCandidatesView.formatAssignedToQuery('  @  '), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView soporta múltiples usuarios, autocompletado @usuario y chips removibles individuales',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Edison Oliva',
+            email: 'eoliva@empresa.com',
+          );
+
+      final capturedQueries = <Map<String, String>>[];
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            capturedQueries.add(
+              Map<String, String>.from(req.url.queryParameters),
+            );
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 348010,
+                    'title': 'Pase multi-usuario',
+                    'state': 'Desarrollo',
+                    'workItemType': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'assignedTo': 'Juan Perez',
+                    'assignedToEmail': 'jperez@empresa.com',
+                    'createdBy': 'Maria Gomez',
+                    'createdByEmail': 'mgomez@empresa.com',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AzureDevOpsCandidatesView())),
+      );
+      await tester.pumpAndSettle();
+
+      final assignedFieldFinder = find.byKey(
+        const ValueKey('candidates_assigned_to_field'),
+      );
+      expect(assignedFieldFinder, findsOneWidget);
+
+      // 1) Escribir `, @jp` para disparar el popover de autocompletado @usuario
+      await tester.tap(assignedFieldFinder);
+      await tester.pump();
+      await tester.enterText(assignedFieldFinder, 'eoliva@empresa.com, @jp');
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidates_assigned_mention_popover')),
+        findsOneWidget,
+      );
+      final jperezOption = find.byKey(
+        const ValueKey('candidates_mention_option_jperez@empresa.com'),
+      );
+      expect(jperezOption, findsOneWidget);
+
+      // 2) Seleccionar la sugerencia agrega ambos usuarios y envía assignedTo separado por comas
+      await tester.tap(jperezOption);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidates_assigned_mention_popover')),
+        findsNothing,
+      );
+      expect(
+        capturedQueries.last['assignedTo'],
+        'eoliva@empresa.com,jperez@empresa.com',
+      );
+
+      // 3) Deben existir chips removibles individuales para cada usuario
+      final chip0 = find.byKey(
+        const ValueKey('candidates_active_chip_assigned_0'),
+      );
+      final chip1 = find.byKey(
+        const ValueKey('candidates_active_chip_assigned_1'),
+      );
+      expect(chip0, findsOneWidget);
+      expect(chip1, findsOneWidget);
+
+      // 4) Quitar solo el segundo usuario conserva el primero y vuelve a consultar
+      await tester.tap(
+        find.descendant(of: chip1, matching: find.byIcon(Icons.close_rounded)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(capturedQueries.last['assignedTo'], 'eoliva@empresa.com');
+      expect(
+        find.byKey(const ValueKey('candidates_active_chip_assigned')),
+        findsOneWidget,
+      );
+      expect(chip1, findsNothing);
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DeployTicketsBrowserDialog en modo compacto muestra y copia el ID de Work Item sin abrir el inspector',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      SharedPreferences.setMockInitialValues({
+        'guided_tour_auto_show_v1': false,
+        'guided_tour_seen_v1_deploy_tickets': true,
+      });
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<dynamic, dynamic>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      NoteService.setHttpClientForTesting(
+        MockClient(
+          (_) async => http.Response(
+            jsonEncode({'success': true, 'data': []}),
+            200,
+            headers: {'content-type': 'application/json'},
+          ),
+        ),
+      );
+
+      DeployTicketService.setHttpClientForTesting(
+        MockClient((request) async {
+          if (request.method == 'GET') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'items': [
+                    {
+                      'id': 't-browser-wi-compact-1',
+                      'version': 1,
+                      'autoriza': 'ARTORRES',
+                      'tipoSolicitud': 'Normal',
+                      'numeroSolicitud': 'SR-347099',
+                      'url':
+                          'https://dev.azure.com/humanoseguros/SirWeb/_workitems/edit/347099',
+                      'usuarioCrea': 'EOLIVA',
+                    },
+                  ],
+                  'pagina': 1,
+                  'top': 25,
+                  'tieneSiguiente': false,
+                  'tienePrevio': false,
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('Not found', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: Scaffold(body: DeployTicketsBrowserDialog(onClose: () {})),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Cambiar a vista compacta (1 línea)
+      await tester.tap(
+        find.byKey(const ValueKey('deploy_tickets_density_toggle_btn')),
+      );
+      await tester.pumpAndSettle();
+
+      final compactWiBadge = find.byKey(const ValueKey('copy_wi_id_347099'));
+      expect(compactWiBadge, findsOneWidget);
+      expect(find.text('WI #347099'), findsOneWidget);
+
+      await tester.tap(compactWiBadge);
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(copiedText, '347099');
+      expect(
+        find.byKey(const ValueKey('inspector_overview_listview')),
+        findsNothing,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView en modo compacto copia el ID de Work Item sin abrir el inspector',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<dynamic, dynamic>;
+              copiedText = args['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 348001,
+                    'title': 'Candidato modo compacto',
+                    'state': 'Desarrollo',
+                    'workItemType': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'assignedTo': 'Edison Oliva',
+                    'assignedToEmail': 'eoliva@empresa.com',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(body: AzureDevOpsCandidatesView()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Activar modo compacto en candidatos
+      await tester.tap(
+        find.byTooltip('Cambiar a vista compacta (1 línea por Work Item)'),
+      );
+      await tester.pumpAndSettle();
+
+      final copyBadge = find.byKey(
+        const ValueKey('candidate_copy_wi_id_348001'),
+      );
+      expect(copyBadge, findsOneWidget);
+
+      await tester.tap(copyBadge);
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(copiedText, '348001');
+      expect(
+        find.byKey(const ValueKey('candidates_inspector_quick_actions_bar')),
+        findsNothing,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsCandidatesView muestra chip de proyecto en vista normal y compacta y persiste el colapso de agrupación por proyecto',
+    (tester) async {
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.url.path == '/tools/azure-devops/workitems-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': [
+                  {
+                    'id': 349001,
+                    'title': 'WI del proyecto SirWeb',
+                    'state': 'Desarrollo',
+                    'workItemType': 'Product Backlog Item',
+                    'project': 'SirWeb',
+                    'assignedTo': 'Edison Oliva',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                  {
+                    'id': 349002,
+                    'title': 'WI del proyecto Intermediarios',
+                    'state': 'Prueba',
+                    'workItemType': 'Bug',
+                    'project': 'App_Intermediarios',
+                    'assignedTo': 'Juan Perez',
+                    'tieneTicketDespliegueLocal': false,
+                  },
+                ],
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response(jsonEncode({'success': true, 'data': []}), 200);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(
+            body: AzureDevOpsCandidatesView(key: ValueKey('candidates_v1')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Chip de proyecto visible en modo normal
+      final chipSirweb = find.byKey(
+        const ValueKey('candidate_project_chip_349001'),
+      );
+      final chipInterm = find.byKey(
+        const ValueKey('candidate_project_chip_349002'),
+      );
+      expect(chipSirweb, findsOneWidget);
+      expect(chipInterm, findsOneWidget);
+      expect(
+        find.descendant(of: chipSirweb, matching: find.text('SirWeb')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: chipInterm,
+          matching: find.text('App_Intermediarios'),
+        ),
+        findsOneWidget,
+      );
+
+      // 2) Chip de proyecto también visible en modo compacto
+      await tester.tap(
+        find.byTooltip('Cambiar a vista compacta (1 línea por Work Item)'),
+      );
+      await tester.pumpAndSettle();
+      expect(chipSirweb, findsOneWidget);
+      expect(chipInterm, findsOneWidget);
+
+      // 3) Agrupar por Proyecto y colapsar SirWeb
+      await tester.tap(find.byKey(const ValueKey('candidates_groupby_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_groupby_project')),
+      );
+      await tester.pumpAndSettle();
+
+      final sirwebHeader = find.byKey(
+        const ValueKey('candidates_group_header_SirWeb'),
+      );
+      expect(sirwebHeader, findsOneWidget);
+      expect(find.text('WI del proyecto SirWeb'), findsOneWidget);
+      expect(find.text('WI del proyecto Intermediarios'), findsOneWidget);
+
+      await tester.tap(sirwebHeader);
+      await tester.pumpAndSettle();
+
+      expect(find.text('WI del proyecto SirWeb'), findsNothing);
+      expect(find.text('WI del proyecto Intermediarios'), findsOneWidget);
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getStringList('azure_devops_candidates_collapsed_groups_v1'),
+        equals(['project:SirWeb']),
+      );
+
+      // 4) Desmontar y volver a montar: la agrupación y el colapso de SirWeb persisten
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootNavigatorKey,
+          home: const Scaffold(
+            body: AzureDevOpsCandidatesView(key: ValueKey('candidates_v2')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('candidates_group_header_SirWeb')),
+        findsOneWidget,
+      );
+      expect(find.text('WI del proyecto SirWeb'), findsNothing);
+      expect(find.text('WI del proyecto Intermediarios'), findsOneWidget);
+
+      // 5) Expandir nuevamente actualiza estado y SharedPreferences
+      await tester.tap(
+        find.byKey(const ValueKey('candidates_group_header_SirWeb')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('WI del proyecto SirWeb'), findsOneWidget);
+      expect(
+        prefs.getStringList('azure_devops_candidates_collapsed_groups_v1'),
+        isEmpty,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
 }

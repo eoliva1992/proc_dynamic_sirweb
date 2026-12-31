@@ -44,8 +44,9 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
-# Graphify knowledge graph output (regenerado localmente con `graphify update .`)
+# Graphify knowledge graph output & local virtualenv (regenerado localmente con `graphify update .`)
 graphify-out/
+.graphify-venv/
 
 # Herramientas locales
 nuget.exe

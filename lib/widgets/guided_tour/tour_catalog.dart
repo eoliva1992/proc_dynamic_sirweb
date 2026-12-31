@@ -1372,6 +1372,8 @@ class TourCatalog {
         return welcomeSchemaPalette;
       case TourScope.gitConfig:
         return welcomeGitConfig;
+      case TourScope.copilotWorkItem:
+        return welcomeCopilotWorkItem;
     }
   }
 
@@ -2442,6 +2444,70 @@ class TourCatalog {
     description:
         'Guarda los parámetros del repositorio para usarlos en despliegues y ramas hotfix.',
     icon: Icons.save_rounded,
+    position: TooltipPosition.top,
+  );
+
+  // ── Chat de GitHub Copilot para Work Item ────────────────────────────────
+  static const welcomeCopilotWorkItem = TourStepContent(
+    title: 'Bienvenido al Chat de Copilot',
+    description:
+        'Analiza Work Items de Azure DevOps, ejecuta skills y agentes de tu proyecto de operaciones, consulta Oracle vía MCP y conserva memoria técnica por ticket.',
+    icon: Icons.auto_awesome_rounded,
+    position: TooltipPosition.bottom,
+    isWelcome: true,
+    highlights: [
+      'Ejecuta skills (/find) y agentes cargados dinámicamente desde tu proyecto de operaciones.',
+      'Elige el ambiente BD (Desa, Demo, QA, Replica o Prod) y prioriza SirWeb MCP.',
+      'Interactúa con tarjetas de selección, lectura por voz (TTS) y memoria por ticket.',
+    ],
+  );
+
+  static const copilotHeaderControls = TourStepContent(
+    title: 'Voz (TTS), configuración y ventana',
+    description:
+        'Activa o silencia la lectura por voz de las respuestas, abre la configuración de Copilot/MCP para recargar agentes y skills, o minimiza y maximiza la ventana.',
+    icon: Icons.tune_rounded,
+    position: TooltipPosition.bottom,
+  );
+
+  static const copilotContextBar = TourStepContent(
+    title: 'Contexto del Work Item y agente activo',
+    description:
+        'Muestra el Work Item vinculado, el proyecto de operaciones, el selector de agente/orquestador cargado desde disco y el estado de conectividad de los servidores MCP.',
+    icon: Icons.hub_outlined,
+    position: TooltipPosition.bottom,
+  );
+
+  static const copilotQuickActions = TourStepContent(
+    title: 'Acciones rápidas y skills',
+    description:
+        'Lanza análisis predefinidos con un clic (como /find, resumen de riesgos o checklist QA/Prod) usando las instrucciones vigentes del proyecto de operaciones.',
+    icon: Icons.bolt_rounded,
+    position: TooltipPosition.bottom,
+  );
+
+  static const copilotConversation = TourStepContent(
+    title: 'Conversación y tarjetas interactivas',
+    description:
+        'Aquí verás las respuestas en Markdown, trazas de herramientas MCP, tarjetas interactivas de selección (ask-question) y controles para guardar aprendizaje en memoria.',
+    icon: Icons.forum_outlined,
+    position: TooltipPosition.top,
+  );
+
+  static const copilotDbAndMcpControls = TourStepContent(
+    title: 'Ambiente BD, motor MCP y modo rápido',
+    description:
+        'Elige el modo, modelo, nivel de razonamiento y tu ambiente BD preferido (Desa, Demo, QA, Replica o Prod), prioriza SirWeb MCP o alterna el modo rápido sin MCP.',
+    icon: Icons.storage_rounded,
+    position: TooltipPosition.top,
+  );
+
+  static const copilotInputBar = TourStepContent(
+    title: 'Compositor de mensajes y comandos',
+    description:
+        'Escribe preguntas libres o comandos slash (/find, etc.) y presiona Ctrl+Enter o Enviar. Si editas un agente o skill en disco, la configuración se actualiza automáticamente.',
+    icon: Icons.send_rounded,
+    shortcut: 'Ctrl+Enter',
     position: TooltipPosition.top,
   );
 }

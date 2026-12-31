@@ -39,7 +39,15 @@ import 'definition_navigation.dart';
 import 'monaco_snippets.dart';
 import 'plantillas/plantillas_browser_dialog.dart';
 import 'object_source_results_panel.dart';
+import 'plsql_symbols.dart'
+    show
+        PlSqlSymbol,
+        PlSqlSymbolKind,
+        normalizePlSqlDataType,
+        parsePlSqlSymbols;
 import 'plsql_tables.dart' show extractSqlTables;
+import 'plsql_variable_highlighter.dart'
+    show applyPlSqlVariableHighlights, applyPlSqlVariableThemeCss;
 import 'schema_object_details_sheet.dart';
 import 'slide_up_panel.dart';
 import 'source_tab_controller.dart';
@@ -412,6 +420,8 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
   List<PlSqlIssue> _bodyCompileIssues = [];
   List<({String name, String kind, int line})> _subprograms = [];
   List<({String name, String kind, int line})> _specSubprograms = [];
+  List<PlSqlSymbol> _variables = [];
+  List<PlSqlSymbol> _specVariables = [];
   final TextEditingController _navSearchCtrl = TextEditingController();
 
   // Grants/owner from table DDL response — used in backup dialog for TABLE type
@@ -1007,22 +1017,30 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
     if (isBody) {
       _bodyText = text;
       final parsed = _parseSubprograms(text);
-      navigationChanged =
+      final parsedVars = _parseVariables(text);
+      final subsChanged =
           parsed.length != _subprograms.length ||
           Iterable<int>.generate(
             parsed.length,
           ).any((i) => parsed[i] != _subprograms[i]);
-      if (navigationChanged) _subprograms = parsed;
+      final varsChanged = !_sameSymbolList(parsedVars, _variables);
+      navigationChanged = subsChanged || varsChanged;
+      if (subsChanged) _subprograms = parsed;
+      if (varsChanged) _variables = parsedVars;
     } else {
       _specText = text;
       if (_tabCtrl != null) {
         final parsed = _parseSubprograms(text);
-        navigationChanged =
+        final parsedVars = _parseVariables(text);
+        final subsChanged =
             parsed.length != _specSubprograms.length ||
             Iterable<int>.generate(
               parsed.length,
             ).any((i) => parsed[i] != _specSubprograms[i]);
-        if (navigationChanged) _specSubprograms = parsed;
+        final varsChanged = !_sameSymbolList(parsedVars, _specVariables);
+        navigationChanged = subsChanged || varsChanged;
+        if (subsChanged) _specSubprograms = parsed;
+        if (varsChanged) _specVariables = parsedVars;
       }
     }
     if (hadUndo != _undoStack.isNotEmpty ||
@@ -1058,8 +1076,10 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
       _refreshDirtyState();
       if (entry.isBody) {
         _subprograms = _parseSubprograms(entry.text);
+        _variables = _parseVariables(entry.text);
       } else if (_tabCtrl != null) {
         _specSubprograms = _parseSubprograms(entry.text);
+        _specVariables = _parseVariables(entry.text);
       }
     });
 
@@ -1731,6 +1751,39 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
     return result;
   }
 
+  List<PlSqlSymbol> _parseVariables(String text) {
+    if (text.trim().isEmpty) return const [];
+    final symbols = parsePlSqlSymbols(text);
+    return [
+      for (final s in symbols)
+        if (s.kind == PlSqlSymbolKind.variable ||
+            s.kind == PlSqlSymbolKind.constant)
+          PlSqlSymbol(
+            name: s.name,
+            kind: s.kind,
+            dataType: s.dataType == null
+                ? null
+                : normalizePlSqlDataType(s.dataType!),
+            scope: s.scope,
+            line: s.line,
+          ),
+    ];
+  }
+
+  bool _sameSymbolList(List<PlSqlSymbol> a, List<PlSqlSymbol> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].name != b[i].name ||
+          a[i].kind != b[i].kind ||
+          a[i].dataType != b[i].dataType ||
+          a[i].scope != b[i].scope ||
+          a[i].line != b[i].line) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   List<PlSqlIssue> get _allActiveIssues {
     final isBody = _tabCtrl?.index == 1;
     final syntax = isBody ? _bodyIssues : _specIssues;
@@ -2369,6 +2422,8 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
           _refreshDirtyState();
           _subprograms = _parseSubprograms(_data!.body ?? '');
           _specSubprograms = _parseSubprograms(_data!.spec);
+          _variables = _parseVariables(_data!.body ?? '');
+          _specVariables = _parseVariables(_data!.spec);
           if (_tabCtrl?.index == 0) {
             _navigateToInitialLineIfNeeded(c);
           }
@@ -2391,13 +2446,19 @@ class _ObjectSourcePageState extends State<ObjectSourcePage>
         onBackendChecking: (v) => setState(() => _backendChecking = v),
         onGotoDefinition: _handleGotoDefinition,
       );
-      final showNav = _showPackageNav && _subprograms.isNotEmpty;
+      final showNav =
+          _showPackageNav &&
+          (_subprograms.isNotEmpty ||
+              _variables.isNotEmpty ||
+              _specVariables.isNotEmpty);
       return Row(
         children: [
           if (showNav)
             ObjectSourcePackageNav(
               subprograms: _subprograms,
               specSubprograms: _specSubprograms,
+              variables: _variables,
+              specVariables: _specVariables,
               activeSubprogram: _activeSubprogram,
               objectType: widget.objectType,
               objectName: widget.name,

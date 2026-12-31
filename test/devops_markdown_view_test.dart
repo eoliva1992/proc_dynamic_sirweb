@@ -1,6 +1,13 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:proc_dynamic_sirweb/services/azure_devops_service.dart';
+import 'package:proc_dynamic_sirweb/services/devops_user_mention_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/devops_markdown_view.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('normalizeDevOpsRichTextToMarkdown', () {
@@ -283,6 +290,97 @@ SELECT 1 FROM DUAL;
           findsNothing,
         );
         expect(find.byType(Table), findsOneWidget);
+      },
+    );
+  });
+
+  group('markdownToDevOpsHtml y formatDevOpsCommentToHtml', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      DevOpsUserMentionService.instance.resetForTesting();
+      AzureDevOpsService.instance.clearMetadataCacheForTesting();
+    });
+
+    tearDown(() {
+      AzureDevOpsService.setHttpClientForTesting(null);
+      DevOpsUserMentionService.instance.resetForTesting();
+    });
+
+    test(
+      'convierte Markdown a HTML e inyecta data-vss-mention nativo con identityId',
+      () {
+        const users = [
+          DevOpsUserMention(
+            displayName: 'Juan Pérez',
+            email: 'jperez@humano.com.do',
+            identityId: '11111111-2222-3333-4444-555555555555',
+          ),
+        ];
+
+        final html = markdownToDevOpsHtml(
+          'Hola @Juan Pérez, favor validar **QA**.\n\n- Correo: soporte@humano.com.do\n- Código: `@Juan Pérez`',
+          mentionUsers: users,
+        );
+
+        expect(
+          html,
+          contains(
+            '<a href="#" data-vss-mention="version:2.0,11111111-2222-3333-4444-555555555555">@Juan Pérez</a>',
+          ),
+        );
+        expect(html, contains('<strong>QA</strong>'));
+        expect(html, contains('<ul>'));
+        // No debe convertir emails ni menciones dentro de <code>
+        expect(html, contains('soporte@humano.com.do'));
+        expect(html, contains('<code>@Juan Pérez</code>'));
+      },
+    );
+
+    test(
+      'formatDevOpsCommentToHtml resuelve identityId faltante vía /identidades y genera data-vss-mention',
+      () async {
+        final mockClient = MockClient((req) async {
+          if (req.url.path.endsWith('/tools/azure-devops/identidades')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'identidades': [
+                    {
+                      'id': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                      'displayName': 'María López',
+                      'uniqueName': 'mlopez@humano.com.do',
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('Not found', 404);
+        });
+        AzureDevOpsService.setHttpClientForTesting(mockClient);
+
+        final html = await formatDevOpsCommentToHtml(
+          'Favor revisar @María López **urgente**',
+          project: 'SirWeb',
+          mentionUsers: const [
+            DevOpsUserMention(
+              displayName: 'María López',
+              email: 'mlopez@humano.com.do',
+            ),
+          ],
+        );
+
+        expect(
+          html,
+          contains(
+            '<a href="#" data-vss-mention="version:2.0,aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee">@María López</a>',
+          ),
+        );
+        expect(html, contains('<strong>urgente</strong>'));
       },
     );
   });

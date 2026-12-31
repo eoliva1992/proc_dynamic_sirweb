@@ -237,7 +237,7 @@ void main() {
       expect(sentBody?['workItemType'], 'Bug');
       expect(sentBody?['titulo'], 'Corregir validación en cotizador');
       expect(sentBody?['project'], 'SirWeb');
-      expect(sentBody?['comentario'], 'Creado desde wizard');
+      expect(sentBody?['comentario'], '<p>Creado desde wizard</p>');
       expect(sentBody?['parentWorkItemId'], 339737);
       expect(sentBody?['asignadoA'], 'eoliva@humano.com.do');
       expect(sentBody?['prioridad'], 1);

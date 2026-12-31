@@ -18,6 +18,7 @@ import '../../services/copilot_quota_service.dart';
 import '../../services/copilot_tts_service.dart';
 import '../../services/mcp_diagnostics_service.dart';
 import '../../services/operations_project_service.dart';
+import '../../services/tour_service.dart';
 import '../../services/windows_notification_service.dart';
 import '../../services/work_item_copilot_context_builder.dart';
 import '../app_toast.dart';
@@ -25,6 +26,9 @@ import '../constellation_background.dart';
 import '../deploy_ticket/azure_devops_attachment_preview_dialog.dart';
 import '../deploy_ticket/devops_markdown_view.dart';
 import '../floating_window.dart';
+import '../guided_tour/tour_catalog.dart';
+import '../guided_tour/tour_host.dart';
+import '../guided_tour/tour_tooltip_card.dart';
 import 'copilot_activity_panel.dart';
 import 'copilot_ask_question_card.dart';
 import 'copilot_config_dialog.dart';
@@ -125,10 +129,13 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
   bool _initialized = false;
 
   final TextEditingController _inputCtrl = TextEditingController();
-  final FocusNode _inputFocusNode = FocusNode();
+  late final FocusNode _inputFocusNode = FocusNode(
+    onKeyEvent: _handleInputKeyEvent,
+  );
   bool _inputFocused = false;
   final ScrollController _scrollCtrl = ScrollController();
   bool _showScrollToBottom = false;
+  bool _scrollScheduled = false;
   String? _copiedMessageId;
   Timer? _copiedResetTimer;
 
@@ -141,7 +148,33 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
   CopilotConfig _config = const CopilotConfig();
   CopilotCliStatus? _status;
   OperationsProjectSnapshot? _projectSnapshot;
+  DateTime? _lastProjectLoadedAt;
   McpDiagnosticsSnapshot? _mcpDiagnostics;
+
+  // Claves del recorrido guiado (TourHost)
+  final GlobalKey _tourHeaderControlsKey = GlobalKey();
+  final GlobalKey _tourContextBarKey = GlobalKey();
+  final GlobalKey _tourQuickActionsKey = GlobalKey();
+  final GlobalKey _tourConversationKey = GlobalKey();
+  final GlobalKey _tourDbAndMcpKey = GlobalKey();
+  final GlobalKey _tourInputBarKey = GlobalKey();
+  VoidCallback? _startWindowTour;
+
+  List<GlobalKey> _buildTourKeys() => <GlobalKey>[
+    _tourHeaderControlsKey,
+    _tourContextBarKey,
+    _tourQuickActionsKey,
+    _tourConversationKey,
+    _tourDbAndMcpKey,
+    _tourInputBarKey,
+  ];
+
+  void _handleTourBeforeStart() {
+    if (_minimized) {
+      _toggleMinimize();
+    }
+  }
+
   List<CopilotModelInfo> _availableModels = const <CopilotModelInfo>[];
   bool _loadingModels = false;
   String _selectedAgentId = '';
@@ -171,7 +204,13 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
 
   // Estado en vivo de la ejecución actual (pasos + respuesta en streaming).
   final List<CopilotActivityStep> _liveSteps = <CopilotActivityStep>[];
+  final StringBuffer _liveResponseBuffer = StringBuffer();
   String _liveResponseText = '';
+  final ValueNotifier<int> _liveRevision = ValueNotifier<int>(0);
+  final ValueNotifier<Duration> _elapsedNotifier = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+  Timer? _streamFlushTimer;
   DateTime? _runStartedAt;
   Timer? _elapsedTimer;
 
@@ -232,14 +271,54 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     }
   }
 
+  /// `Enter` (o `Ctrl+Enter`) envía el mensaje; `Shift+Enter` inserta nueva línea.
+  KeyEventResult _handleInputKeyEvent(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.enter &&
+        key != LogicalKeyboardKey.numpadEnter) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyUpEvent) {
+      return KeyEventResult.ignored;
+    }
+    // Respetar composición IME activa.
+    final composing = _inputCtrl.value.composing;
+    if (composing.isValid && !composing.isCollapsed) {
+      return KeyEventResult.ignored;
+    }
+    // Shift+Enter inserta salto de línea de forma nativa en el TextField.
+    if (HardwareKeyboard.instance.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent &&
+        !_running &&
+        _inputCtrl.text.trim().isNotEmpty) {
+      _runAnalysis(
+        preset: WorkItemAnalysisPreset.customQuestion,
+        customQuestion: _inputCtrl.text,
+      );
+    }
+    return KeyEventResult.handled;
+  }
+
   void _onSharedCopilotStateChanged() {
     if (!mounted) return;
     final svc = CopilotConfigService.instance;
+    final nextProject = svc.operationsProject.value;
+    final nextLoadedAt = nextProject?.loadedAt;
+    final projectChanged =
+        _lastProjectLoadedAt != null &&
+        nextLoadedAt != null &&
+        nextLoadedAt != _lastProjectLoadedAt;
+
     setState(() {
       _config = svc.config.value;
       _status = svc.status.value;
       _availableModels = svc.availableModels.value;
-      _projectSnapshot = svc.operationsProject.value;
+      _projectSnapshot = nextProject;
+      if (nextLoadedAt != null) {
+        _lastProjectLoadedAt = nextLoadedAt;
+      }
       _mcpDiagnostics = svc.mcpDiagnostics.value;
       if (_selectedAgentId.isNotEmpty &&
           (_projectSnapshot == null ||
@@ -248,7 +327,19 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
               ))) {
         _selectedAgentId = '';
       }
+      if (projectChanged && !_running) {
+        _cliSessionId = null;
+      }
     });
+
+    // Si los archivos de skills/agentes/orquestadores cambiaron en disco o se
+    // refrescaron desde Configuración, cerramos la sesión ACP ociosa para que
+    // el próximo turno en Copilot CLI cargue la definición actualizada.
+    if (projectChanged && !_running) {
+      unawaited(
+        CopilotAcpSession.instance.closeConversation(_acpConversationKey),
+      );
+    }
   }
 
   Future<void> _loadConfigAndStatus() async {
@@ -262,6 +353,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
       _selectedAgentId = cfg.selectedAgentId;
       _status = CopilotConfigService.instance.status.value;
       _projectSnapshot = CopilotConfigService.instance.operationsProject.value;
+      _lastProjectLoadedAt = _projectSnapshot?.loadedAt;
       _mcpDiagnostics = CopilotConfigService.instance.mcpDiagnostics.value;
       _availableModels = CopilotConfigService.instance.availableModels.value;
       _messages
@@ -779,6 +871,8 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     svc.mcpDiagnostics.removeListener(_onSharedCopilotStateChanged);
     _elapsedTimer?.cancel();
     _elapsedTimer = null;
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
     _copiedResetTimer?.cancel();
     _copiedResetTimer = null;
     _cancelToken?.cancel();
@@ -788,6 +882,8 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     FloatingWindowSlots.release(_slot);
     _inputFocusNode.removeListener(_onInputFocusChanged);
     _scrollCtrl.removeListener(_onScrollChanged);
+    _liveRevision.dispose();
+    _elapsedNotifier.dispose();
     _inputCtrl.dispose();
     _inputFocusNode.dispose();
     _scrollCtrl.dispose();
@@ -871,9 +967,8 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     final token = _cancelToken;
     if (token == null || token.isCancelled) return;
     if (mounted) {
-      setState(() {
-        _runningLabel = 'Cancelando ejecución...';
-      });
+      _runningLabel = 'Cancelando ejecución...';
+      _liveRevision.value++;
     }
     token.cancel();
   }
@@ -1497,11 +1592,28 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     );
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool animated = true}) {
+    if (!animated && _showScrollToBottom) {
+      return;
+    }
+    if (!animated && _scrollScheduled) {
+      return;
+    }
+    if (!animated) {
+      _scrollScheduled = true;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollCtrl.hasClients) return;
+      _scrollScheduled = false;
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      final maxExtent = _scrollCtrl.position.maxScrollExtent;
+      if (!animated) {
+        if (!_showScrollToBottom) {
+          _scrollCtrl.jumpTo(maxExtent);
+        }
+        return;
+      }
       _scrollCtrl.animateTo(
-        _scrollCtrl.position.maxScrollExtent,
+        maxExtent,
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOut,
       );
@@ -1587,42 +1699,68 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     return buf.toString();
   }
 
+  void _flushLiveStreamUi({bool scroll = true}) {
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    if (!mounted) return;
+    _liveResponseText = _liveResponseBuffer.toString();
+    _liveRevision.value++;
+    if (scroll) {
+      _scrollToBottom(animated: false);
+    }
+  }
+
+  void _resetLiveStreamBuffers() {
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    _liveSteps.clear();
+    _liveResponseBuffer.clear();
+    _liveResponseText = '';
+    _liveRevision.value++;
+  }
+
   void _handleStreamEvent(CopilotStreamEvent event) {
     if (!mounted) return;
-    setState(() {
-      switch (event.type) {
-        case CopilotStreamEventType.stepStarted:
-        case CopilotStreamEventType.stepUpdated:
-        case CopilotStreamEventType.stepFinished:
-          final step = event.step;
-          if (step != null) {
-            final idx = _liveSteps.indexWhere((s) => s.id == step.id);
-            if (idx >= 0) {
-              _liveSteps[idx] = step;
-            } else {
-              _liveSteps.add(step);
-            }
+    switch (event.type) {
+      case CopilotStreamEventType.stepStarted:
+      case CopilotStreamEventType.stepUpdated:
+      case CopilotStreamEventType.stepFinished:
+        final step = event.step;
+        if (step != null) {
+          final idx = _liveSteps.indexWhere((s) => s.id == step.id);
+          if (idx >= 0) {
+            _liveSteps[idx] = step;
+          } else {
+            _liveSteps.add(step);
           }
-          break;
-        case CopilotStreamEventType.textDelta:
-          final chunk = event.text;
-          if (chunk != null && chunk.isNotEmpty) {
-            _liveResponseText += chunk;
-          }
-          break;
-        case CopilotStreamEventType.textReplaced:
-          if (event.text != null) {
-            _liveResponseText = event.text!;
-          }
-          break;
-        case CopilotStreamEventType.statusMessage:
-          if (event.text != null && event.text!.trim().isNotEmpty) {
-            _runningLabel = event.text!.trim();
-          }
-          break;
-      }
-    });
-    _scrollToBottom();
+          _flushLiveStreamUi(scroll: true);
+        }
+        break;
+      case CopilotStreamEventType.textDelta:
+        final chunk = event.text;
+        if (chunk != null && chunk.isNotEmpty) {
+          _liveResponseBuffer.write(chunk);
+          _streamFlushTimer ??= Timer(
+            const Duration(milliseconds: 60),
+            () => _flushLiveStreamUi(scroll: true),
+          );
+        }
+        break;
+      case CopilotStreamEventType.textReplaced:
+        if (event.text != null) {
+          _liveResponseBuffer
+            ..clear()
+            ..write(event.text!);
+          _flushLiveStreamUi(scroll: true);
+        }
+        break;
+      case CopilotStreamEventType.statusMessage:
+        if (event.text != null && event.text!.trim().isNotEmpty) {
+          _runningLabel = event.text!.trim();
+          _flushLiveStreamUi(scroll: false);
+        }
+        break;
+    }
   }
 
   Future<void> _runAnalysis({
@@ -1653,61 +1791,81 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     final historySnapshot = List<CopilotChatMessage>.from(_messages);
     final userMsgId = 'msg_${++_msgSeq}';
 
-    // Capturar snapshot Git no invasivo antes del turno (solo si el proyecto
-    // de operaciones está configurado o el directorio actual es un repo Git).
-    CopilotTurnCheckpoint? turnCheckpoint;
-    if (_config.hasOperationsProject) {
-      turnCheckpoint = await CopilotCheckpointService.instance
-          .captureCheckpoint(
-            workingDirectory: _resolveCheckpointWorkingDirectory(),
-            workItemId: _workItemId,
-            messageId: userMsgId,
-          )
-          .timeout(const Duration(seconds: 4), onTimeout: () => null);
-      if (!mounted) return;
-    }
-
     final userMsg = CopilotChatMessage(
       id: userMsgId,
       role: CopilotChatRole.user,
       content: displayPrompt,
       timestamp: DateTime.now(),
       preset: preset,
-      checkpoint: turnCheckpoint,
     );
 
     final token = CopilotCancelToken();
     _elapsedTimer?.cancel();
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
     final runStart = DateTime.now();
+
+    // Feedback inmediato (0 ms): limpiar input, mostrar burbuja del usuario y
+    // estado activo ANTES de cualquier I/O (Git checkpoint, disco, memoria).
+    _liveSteps.clear();
+    _liveResponseBuffer.clear();
+    _liveResponseText = '';
+    _runningLabel = switch (preset) {
+      WorkItemAnalysisPreset.initialFind =>
+        'Ejecutando /find -az:wi $_workItemId...',
+      WorkItemAnalysisPreset.customQuestion =>
+        'Consultando a GitHub Copilot...',
+      _ => 'Generando "${preset.shortLabel}"...',
+    };
+    _elapsedNotifier.value = Duration.zero;
+    _liveRevision.value++;
+
     setState(() {
       _messages.add(userMsg);
       _running = true;
       _editingRewoundPrompt = false;
       _runStartedAt = runStart;
-      _liveSteps.clear();
-      _liveResponseText = '';
-      _runningLabel = switch (preset) {
-        WorkItemAnalysisPreset.initialFind =>
-          'Ejecutando /find -az:wi $_workItemId...',
-        WorkItemAnalysisPreset.customQuestion =>
-          'Consultando a GitHub Copilot...',
-        _ => 'Generando "${preset.shortLabel}"...',
-      };
       _cancelToken = token;
       if (preset == WorkItemAnalysisPreset.customQuestion) {
         _inputCtrl.clear();
       }
     });
     _elapsedTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-      if (!mounted || !_running) {
+      if (!mounted || !_running || _runStartedAt == null) {
         _elapsedTimer?.cancel();
         _elapsedTimer = null;
         return;
       }
-      setState(() {});
+      _elapsedNotifier.value = DateTime.now().difference(_runStartedAt!);
     });
-    _scrollToBottom();
-    await _persistConversation();
+    _scrollToBottom(animated: true);
+    unawaited(_persistConversation());
+
+    // Capturar snapshot Git no invasivo en paralelo con la preparación del
+    // contexto, garantizando que concluya ANTES de despachar el prompt a Copilot.
+    final Future<CopilotTurnCheckpoint?>? checkpointFuture =
+        _config.hasOperationsProject
+        ? CopilotCheckpointService.instance
+              .captureCheckpoint(
+                workingDirectory: _resolveCheckpointWorkingDirectory(),
+                workItemId: _workItemId,
+                messageId: userMsgId,
+              )
+              .timeout(const Duration(seconds: 4), onTimeout: () => null)
+        : null;
+    var checkpointSettled = false;
+    Future<void> ensureCheckpointCaptured() async {
+      if (checkpointSettled) return;
+      checkpointSettled = true;
+      if (checkpointFuture == null) return;
+      final cp = await checkpointFuture;
+      if (!mounted || cp == null) return;
+      final idx = _messages.indexWhere((m) => m.id == userMsgId);
+      if (idx >= 0) {
+        _messages[idx] = _messages[idx].copyWith(checkpoint: cp);
+        unawaited(_persistConversation());
+      }
+    }
 
     try {
       // Releer agentes/instrucciones/skills desde disco antes de construir el
@@ -1863,9 +2021,24 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
             acpDaemon.completedTurnsFor(_acpConversationKey) > 0 &&
             preset == WorkItemAnalysisPreset.customQuestion &&
             !isDirectCommand;
-        final String acpPrompt = acpHasContext
-            ? (question ?? '').trim()
-            : await buildFullPrompt();
+        final String acpPrompt;
+        if (acpHasContext) {
+          await ensureCheckpointCaptured();
+          acpPrompt = (question ?? '').trim();
+        } else {
+          final promptFuture = buildFullPrompt();
+          await Future.wait<void>([
+            promptFuture.then((_) {}),
+            ensureCheckpointCaptured(),
+          ]);
+          acpPrompt = await promptFuture;
+        }
+        if (token.isCancelled || !mounted) {
+          throw const CopilotCliException(
+            'Ejecución cancelada por el usuario.',
+            isCancelled: true,
+          );
+        }
         try {
           result = await acpDaemon.sendPrompt(
             prompt: acpPrompt,
@@ -1882,10 +2055,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
           // cerramos esta conversación; si se cayó, el daemon ya limpió su estado.
           await acpDaemon.closeConversation(_acpConversationKey);
           if (mounted) {
-            setState(() {
-              _liveSteps.clear();
-              _liveResponseText = '';
-            });
+            _resetLiveStreamBuffers();
           }
           result = null;
         }
@@ -1895,6 +2065,13 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
       //    (modo Rápido sin MCP, tests unitarios o error de transporte ACP).
       if (result == null) {
         if (canResumeSession) {
+          await ensureCheckpointCaptured();
+          if (token.isCancelled || !mounted) {
+            throw const CopilotCliException(
+              'Ejecución cancelada por el usuario.',
+              isCancelled: true,
+            );
+          }
           try {
             result = await CopilotCliService.instance.runPrompt(
               prompt: (question ?? '').trim(),
@@ -1919,10 +2096,7 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
             // completo e historial del diálogo.
             _cliSessionId = null;
             if (mounted) {
-              setState(() {
-                _liveSteps.clear();
-                _liveResponseText = '';
-              });
+              _resetLiveStreamBuffers();
             }
             final fullPrompt = await buildFullPrompt();
             result = await CopilotCliService.instance.runPrompt(
@@ -1937,7 +2111,18 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
             );
           }
         } else {
-          final fullPrompt = await buildFullPrompt();
+          final promptFuture = buildFullPrompt();
+          await Future.wait<void>([
+            promptFuture.then((_) {}),
+            ensureCheckpointCaptured(),
+          ]);
+          if (token.isCancelled || !mounted) {
+            throw const CopilotCliException(
+              'Ejecución cancelada por el usuario.',
+              isCancelled: true,
+            );
+          }
+          final fullPrompt = await promptFuture;
           result = await CopilotCliService.instance.runPrompt(
             prompt: fullPrompt,
             config: effectiveConfig,
@@ -2111,18 +2296,22 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     } finally {
       _elapsedTimer?.cancel();
       _elapsedTimer = null;
+      _streamFlushTimer?.cancel();
+      _streamFlushTimer = null;
       if (mounted) {
+        _liveSteps.clear();
+        _liveResponseBuffer.clear();
+        _liveResponseText = '';
+        _elapsedNotifier.value = Duration.zero;
         setState(() {
           _running = false;
           _runningLabel = null;
           _runStartedAt = null;
-          _liveSteps.clear();
-          _liveResponseText = '';
           if (_cancelToken == token) {
             _cancelToken = null;
           }
         });
-        _scrollToBottom();
+        _scrollToBottom(animated: true);
         unawaited(_refreshWorkedFiles());
       }
     }
@@ -2503,89 +2692,118 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
       );
     }
 
-    return Stack(
-      children: [
-        AnimatedPositioned(
-          duration: _anim,
-          curve: Curves.easeOutCubic,
-          left: left,
-          top: top,
-          width: width,
-          height: height,
-          child: Material(
-            color: Colors.transparent,
-            child: Container(
-              clipBehavior: Clip.antiAlias,
-              decoration: BoxDecoration(
-                color: cs.surface,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: cs.outlineVariant.withValues(
-                    alpha: isDark ? 0.65 : 0.8,
-                  ),
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: isDark ? 0.55 : 0.22),
-                    blurRadius: 26,
-                    offset: const Offset(0, 10),
-                  ),
-                ],
-              ),
-              child: Stack(
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _buildTitleBar(screen),
-                      if (!_minimized) ...[
-                        _buildContextBar(cs, isDark),
-                        _buildQuickActionsBar(cs, isDark),
-                        Expanded(child: _buildConversationArea(cs, isDark)),
-                        _buildWorkedFilesTray(cs, isDark),
-                        _buildActiveTtsBanner(cs, isDark),
-                        _buildInputBar(cs, isDark),
-                      ],
+    return TourHost(
+      scope: TourScope.copilotWorkItem,
+      welcomeStep: TourCatalog.welcomeCopilotWorkItem,
+      onBeforeStart: _handleTourBeforeStart,
+      keysProvider: _buildTourKeys,
+      builder: (showcaseCtx, startTour) {
+        _startWindowTour = startTour;
+        return Stack(
+          children: [
+            AnimatedPositioned(
+              duration: _anim,
+              curve: Curves.easeOutCubic,
+              left: left,
+              top: top,
+              width: width,
+              height: height,
+              child: Material(
+                color: Colors.transparent,
+                child: Container(
+                  clipBehavior: Clip.antiAlias,
+                  decoration: BoxDecoration(
+                    color: cs.surface,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(
+                        alpha: isDark ? 0.65 : 0.8,
+                      ),
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.55 : 0.22,
+                        ),
+                        blurRadius: 26,
+                        offset: const Offset(0, 10),
+                      ),
                     ],
                   ),
-                  if (!_minimized && !_maximized)
-                    Positioned(
-                      right: 0,
-                      bottom: 0,
-                      child: MouseRegion(
-                        cursor: SystemMouseCursors.resizeDownRight,
-                        child: GestureDetector(
-                          onPanUpdate: (d) {
-                            setState(() {
-                              _anim = Duration.zero;
-                              _winW = ((_winW ?? 900) + d.delta.dx).clamp(
-                                _minW,
-                                screen.width - _position.dx - 8,
-                              );
-                              _winH = ((_winH ?? 680) + d.delta.dy).clamp(
-                                _minH,
-                                screen.height - _position.dy - 8,
-                              );
-                            });
-                          },
-                          child: SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: Icon(
-                              Icons.drag_handle_rounded,
-                              size: 14,
-                              color: cs.outlineVariant,
+                  child: Stack(
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildTitleBar(screen),
+                          if (!_minimized) ...[
+                            GuidedShowcase(
+                              showcaseKey: _tourContextBarKey,
+                              step: TourCatalog.copilotContextBar,
+                              child: _buildContextBar(cs, isDark),
+                            ),
+                            GuidedShowcase(
+                              showcaseKey: _tourQuickActionsKey,
+                              step: TourCatalog.copilotQuickActions,
+                              child: _buildQuickActionsBar(cs, isDark),
+                            ),
+                            Expanded(
+                              child: GuidedShowcase(
+                                showcaseKey: _tourConversationKey,
+                                step: TourCatalog.copilotConversation,
+                                child: _buildConversationArea(cs, isDark),
+                              ),
+                            ),
+                            _buildWorkedFilesTray(cs, isDark),
+                            _buildActiveTtsBanner(cs, isDark),
+                            GuidedShowcase(
+                              showcaseKey: _tourInputBarKey,
+                              step: TourCatalog.copilotInputBar,
+                              child: _buildInputBar(cs, isDark),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (!_minimized && !_maximized)
+                        Positioned(
+                          right: 0,
+                          bottom: 0,
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.resizeDownRight,
+                            child: GestureDetector(
+                              onPanUpdate: (d) {
+                                setState(() {
+                                  _anim = Duration.zero;
+                                  _winW = ((_winW ?? 900) + d.delta.dx).clamp(
+                                    _minW,
+                                    screen.width - _position.dx - 8,
+                                  );
+                                  _winH = ((_winH ?? 680) + d.delta.dy).clamp(
+                                    _minH,
+                                    screen.height - _position.dy - 8,
+                                  );
+                                });
+                              },
+                              child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: Icon(
+                                  Icons.drag_handle_rounded,
+                                  size: 14,
+                                  color: cs.outlineVariant,
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                ],
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 
@@ -2628,15 +2846,30 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
                     ),
                   ),
                 ),
-                _buildHeaderTtsToggle(),
-                IconButton(
-                  tooltip: 'Configurar GitHub Copilot',
-                  iconSize: 16,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _openConfig,
-                  icon: const Icon(
-                    Icons.settings_outlined,
-                    color: Colors.white,
+                GuidedShowcase(
+                  showcaseKey: _tourHeaderControlsKey,
+                  step: TourCatalog.copilotHeaderControls,
+                  targetPadding: const EdgeInsets.all(2),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildHeaderTtsToggle(),
+                      TourHelpButton(
+                        onPressed: () => _startWindowTour?.call(),
+                        style: TourHelpButtonStyle.headerAdaptive,
+                        tooltip: 'Ayuda guiada del Chat de Copilot',
+                      ),
+                      IconButton(
+                        tooltip: 'Configurar GitHub Copilot',
+                        iconSize: 16,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _openConfig,
+                        icon: const Icon(
+                          Icons.settings_outlined,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 IconButton(
@@ -4325,130 +4558,141 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
     bool isDark, {
     double maxWidth = 860,
   }) {
-    final elapsed = _runStartedAt != null
-        ? DateTime.now().difference(_runStartedAt!)
-        : Duration.zero;
-    final previewText = CopilotAskQuestionParser.stripForStreamingPreview(
-      _liveResponseText,
-    );
-    final preparingQuestion = CopilotAskQuestionParser.hasAskQuestionFence(
-      _liveResponseText,
-    );
-    final hasStreamingText = previewText.trim().isNotEmpty;
-    final stepsToShow = _liveSteps.isNotEmpty
-        ? _liveSteps
-        : <CopilotActivityStep>[
-            CopilotActivityStep(
-              id: 'pending_init',
-              kind: CopilotActivityKind.phase,
-              title: _runningLabel ?? 'Consultando a GitHub Copilot...',
-              status: CopilotActivityStatus.running,
-              startedAt: _runStartedAt ?? DateTime.now(),
-            ),
-          ];
-
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: maxWidth),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: _buildAssistantAvatar(cs, isDark),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(4),
-                    topRight: Radius.circular(14),
-                    bottomLeft: Radius.circular(14),
-                    bottomRight: Radius.circular(14),
-                  ),
-                  border: Border.all(
-                    color: cs.primary.withValues(alpha: isDark ? 0.42 : 0.34),
-                  ),
+    return ValueListenableBuilder<int>(
+      valueListenable: _liveRevision,
+      builder: (context, _, _) {
+        final previewText = CopilotAskQuestionParser.stripForStreamingPreview(
+          _liveResponseText,
+        );
+        final preparingQuestion = CopilotAskQuestionParser.hasAskQuestionFence(
+          _liveResponseText,
+        );
+        final hasStreamingText = previewText.trim().isNotEmpty;
+        final stepsToShow = _liveSteps.isNotEmpty
+            ? List<CopilotActivityStep>.unmodifiable(_liveSteps)
+            : <CopilotActivityStep>[
+                CopilotActivityStep(
+                  id: 'pending_init',
+                  kind: CopilotActivityKind.phase,
+                  title: _runningLabel ?? 'Consultando a GitHub Copilot...',
+                  status: CopilotActivityStatus.running,
+                  startedAt: _runStartedAt ?? DateTime.now(),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          'GitHub Copilot',
-                          style: TextStyle(
-                            fontSize: 12.2,
-                            fontWeight: FontWeight.w700,
-                            color: cs.onSurface,
-                          ),
+              ];
+
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: _buildAssistantAvatar(cs, isDark),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerLow,
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(4),
+                        topRight: Radius.circular(14),
+                        bottomLeft: Radius.circular(14),
+                        bottomRight: Radius.circular(14),
+                      ),
+                      border: Border.all(
+                        color: cs.primary.withValues(
+                          alpha: isDark ? 0.42 : 0.34,
                         ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 1.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: cs.primary.withValues(
-                              alpha: isDark ? 0.18 : 0.10,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              'GitHub Copilot',
+                              style: TextStyle(
+                                fontSize: 12.2,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
                             ),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            preparingQuestion
-                                ? 'Preparando pregunta…'
-                                : (hasStreamingText
-                                      ? 'Escribiendo respuesta…'
-                                      : 'Trabajando…'),
-                            style: TextStyle(
-                              fontSize: 10.4,
-                              fontWeight: FontWeight.w600,
-                              color: cs.primary,
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.primary.withValues(
+                                  alpha: isDark ? 0.18 : 0.10,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                preparingQuestion
+                                    ? 'Preparando pregunta…'
+                                    : (hasStreamingText
+                                          ? 'Escribiendo respuesta…'
+                                          : 'Trabajando…'),
+                                style: TextStyle(
+                                  fontSize: 10.4,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.primary,
+                                ),
+                              ),
                             ),
-                          ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        ValueListenableBuilder<Duration>(
+                          valueListenable: _elapsedNotifier,
+                          builder: (context, elapsed, _) {
+                            return CopilotActivityPanel(
+                              key: const ValueKey(
+                                'copilot_live_activity_panel',
+                              ),
+                              steps: stepsToShow,
+                              isLive: true,
+                              elapsed: elapsed,
+                              initiallyExpanded: false,
+                              onCancel: _cancelActiveRun,
+                            );
+                          },
+                        ),
+                        AnimatedSize(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          alignment: Alignment.topCenter,
+                          child: hasStreamingText
+                              ? Padding(
+                                  padding: const EdgeInsets.only(top: 12),
+                                  child: DevOpsMarkdownView(
+                                    data: previewText,
+                                    fontSize: 12.8,
+                                    lineHeight: 1.48,
+                                    normalizeHtml: false,
+                                  ),
+                                )
+                              : const SizedBox.shrink(),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 10),
-                    CopilotActivityPanel(
-                      key: const ValueKey('copilot_live_activity_panel'),
-                      steps: stepsToShow,
-                      isLive: true,
-                      elapsed: elapsed,
-                      initiallyExpanded: false,
-                      onCancel: _cancelActiveRun,
-                    ),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                      alignment: Alignment.topCenter,
-                      child: hasStreamingText
-                          ? Padding(
-                              padding: const EdgeInsets.only(top: 12),
-                              child: DevOpsMarkdownView(
-                                data: previewText,
-                                fontSize: 12.8,
-                                lineHeight: 1.48,
-                                normalizeHtml: false,
-                              ),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -5185,128 +5429,118 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
           top: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.4)),
         ),
       ),
-      child: CallbackShortcuts(
-        bindings: <ShortcutActivator, VoidCallback>{
-          const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
-            if (!_running && _inputCtrl.text.trim().isNotEmpty) {
-              _runAnalysis(
-                preset: WorkItemAnalysisPreset.customQuestion,
-                customQuestion: _inputCtrl.text,
-              );
-            }
-          },
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.fromLTRB(12, 8, 10, 8),
-          decoration: BoxDecoration(
-            color: cs.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: composerBorder,
-              width: _inputFocused && !_running ? 1.4 : 1.0,
-            ),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        padding: const EdgeInsets.fromLTRB(12, 8, 10, 8),
+        decoration: BoxDecoration(
+          color: cs.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: composerBorder,
+            width: _inputFocused && !_running ? 1.4 : 1.0,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_editingRewoundPrompt && !_running)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 7),
-                  child: Container(
-                    key: const ValueKey('work_item_copilot_editing_banner'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_editingRewoundPrompt && !_running)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 7),
+                child: Container(
+                  key: const ValueKey('work_item_copilot_editing_banner'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer.withValues(
+                      alpha: isDark ? 0.36 : 0.55,
                     ),
-                    decoration: BoxDecoration(
-                      color: cs.primaryContainer.withValues(
-                        alpha: isDark ? 0.36 : 0.55,
-                      ),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: cs.primary.withValues(alpha: 0.32),
-                      ),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.32),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.edit_note_rounded,
-                          size: 15,
-                          color: cs.primary,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.edit_note_rounded,
+                        size: 15,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Editando petición anterior — modifica el texto y envía para continuar desde este punto.',
+                          style: TextStyle(
+                            fontSize: 11.2,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurface,
+                          ),
+                          overflow: TextOverflow.ellipsis,
                         ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            'Editando petición anterior — modifica el texto y envía para continuar desde este punto.',
-                            style: TextStyle(
-                              fontSize: 11.2,
-                              fontWeight: FontWeight.w600,
-                              color: cs.onSurface,
-                            ),
-                            overflow: TextOverflow.ellipsis,
+                      ),
+                      InkWell(
+                        onTap: () {
+                          setState(() {
+                            _editingRewoundPrompt = false;
+                            _inputCtrl.clear();
+                          });
+                        },
+                        borderRadius: BorderRadius.circular(999),
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 14,
+                            color: cs.onSurfaceVariant,
                           ),
                         ),
-                        InkWell(
-                          onTap: () {
-                            setState(() {
-                              _editingRewoundPrompt = false;
-                              _inputCtrl.clear();
-                            });
-                          },
-                          borderRadius: BorderRadius.circular(999),
-                          child: Padding(
-                            padding: const EdgeInsets.all(2),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 14,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
-              TextField(
-                controller: _inputCtrl,
-                focusNode: _inputFocusNode,
-                enabled: !_running,
-                keyboardType: TextInputType.multiline,
-                minLines: 3,
-                maxLines: 10,
-                style: const TextStyle(fontSize: 13, height: 1.42),
-                textInputAction: TextInputAction.newline,
-                decoration: InputDecoration(
-                  hintText:
-                      'Escribe tu consulta en Markdown sobre este Work Item… (Ctrl+Enter para enviar)',
-                  hintStyle: TextStyle(
-                    fontSize: 12.6,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.78),
-                  ),
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 2,
-                    vertical: 4,
-                  ),
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  disabledBorder: InputBorder.none,
+              ),
+            TextField(
+              controller: _inputCtrl,
+              focusNode: _inputFocusNode,
+              enabled: !_running,
+              keyboardType: TextInputType.multiline,
+              minLines: 3,
+              maxLines: 10,
+              style: const TextStyle(fontSize: 13, height: 1.42),
+              textInputAction: TextInputAction.newline,
+              decoration: InputDecoration(
+                hintText:
+                    'Escribe tu consulta en Markdown sobre este Work Item… (Enter para enviar · Shift+Enter nueva línea)',
+                hintStyle: TextStyle(
+                  fontSize: 12.6,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                 ),
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 2,
+                  vertical: 4,
+                ),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
               ),
-              const SizedBox(height: 6),
-              Divider(
-                height: 1,
-                color: cs.outlineVariant.withValues(alpha: 0.3),
-              ),
-              const SizedBox(height: 6),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Expanded(
+            ),
+            const SizedBox(height: 6),
+            Divider(height: 1, color: cs.outlineVariant.withValues(alpha: 0.3)),
+            const SizedBox(height: 6),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: GuidedShowcase(
+                    showcaseKey: _tourDbAndMcpKey,
+                    step: TourCatalog.copilotDbAndMcpControls,
+                    targetPadding: const EdgeInsets.all(2),
                     child: AnimatedOpacity(
                       duration: const Duration(milliseconds: 180),
                       opacity: _running ? 0.52 : 1.0,
@@ -5328,52 +5562,52 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  if (_running)
-                    FilledButton.tonalIcon(
-                      key: const ValueKey('work_item_copilot_stop_btn'),
-                      onPressed: _cancelActiveRun,
+                ),
+                const SizedBox(width: 8),
+                if (_running)
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('work_item_copilot_stop_btn'),
+                    onPressed: _cancelActiveRun,
+                    style: FilledButton.styleFrom(
+                      foregroundColor: cs.error,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                    ),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                    label: const Text('Cancelar'),
+                  )
+                else
+                  Tooltip(
+                    key: const ValueKey('work_item_copilot_send_wrap'),
+                    message: 'Enviar (Enter)',
+                    child: FilledButton.icon(
+                      onPressed: () => _runAnalysis(
+                        preset: WorkItemAnalysisPreset.customQuestion,
+                        customQuestion: _inputCtrl.text,
+                      ),
                       style: FilledButton.styleFrom(
-                        foregroundColor: cs.error,
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
+                          horizontal: 14,
                           vertical: 8,
                         ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(9),
                         ),
                       ),
-                      icon: const Icon(Icons.stop_circle_outlined, size: 16),
-                      label: const Text('Cancelar'),
-                    )
-                  else
-                    Tooltip(
-                      key: const ValueKey('work_item_copilot_send_wrap'),
-                      message: 'Enviar (Ctrl+Enter)',
-                      child: FilledButton.icon(
-                        onPressed: () => _runAnalysis(
-                          preset: WorkItemAnalysisPreset.customQuestion,
-                          customQuestion: _inputCtrl.text,
-                        ),
-                        style: FilledButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(9),
-                          ),
-                        ),
-                        icon: const Icon(Icons.send_rounded, size: 15),
-                        label: const Text('Enviar'),
-                      ),
+                      icon: const Icon(Icons.send_rounded, size: 15),
+                      label: const Text('Enviar'),
                     ),
-                ],
-              ),
-            ],
-          ),
+                  ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -5733,8 +5967,8 @@ class _WorkItemCopilotDialogState extends State<WorkItemCopilotDialog> {
       builder: (context, controller, child) {
         return Tooltip(
           message: isAsk
-              ? 'Ambiente BD: Copilot preguntará qué base consultar.\nEn /find se marcará QA como opción recomendada por defecto.'
-              : 'Ambiente BD sugerido: $current (solo lectura).\nEn /find se marca $current como opción recomendada en el Campo 2; en otros comandos se usa directo.',
+              ? 'Ambiente BD: sin preferencia fija (Copilot seguirá las opciones definidas por el skill/agente).'
+              : 'Ambiente BD preferido: $current (solo lectura).\nSi el skill pregunta por BD, sugerirá $current manteniendo todas las opciones del skill; si no pregunta, lo usará directo.',
           child: InkWell(
             key: const ValueKey('work_item_copilot_db_env_picker'),
             onTap: _running

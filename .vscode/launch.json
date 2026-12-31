@@ -2,7 +2,7 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Procedimientos Dinámicos (Windows)",
+      "name": "Sirweb Studio (Windows)",
       "request": "launch",
       "type": "dart",
       "program": "lib/main.dart",
@@ -12,14 +12,14 @@
       ],
     },
     {
-      "name": "Procedimientos Dinámicos (Release)",
+      "name": "Sirweb Studio (Release)",
       "request": "launch",
       "type": "dart",
       "program": "lib/main.dart",
       "flutterMode": "release"
     },
     {
-      "name": "Procedimientos Dinámicos (Profile)",
+      "name": "Sirweb Studio (Profile)",
       "request": "launch",
       "type": "dart",
       "program": "lib/main.dart",

@@ -965,6 +965,8 @@ class _AzureDevOpsCreateWorkItemDialogState
     final refs = {
       ..._extractReferencedDraftImageUris(_descriptionCtrl.text),
       ..._extractReferencedDraftImageUris(_comentarioCtrl.text),
+      for (final att in _pendingAttachments)
+        ..._extractReferencedDraftImageUris(att.commentController.text),
     };
     return refs.where((uri) => !_draftInlineImages.containsKey(uri)).toList();
   }
@@ -1804,14 +1806,19 @@ class _AzureDevOpsCreateWorkItemDialogState
     final allReferencedDraftUris = <String>{
       ...descDraftUris,
       ...commentDraftUris,
+      for (final att in _pendingAttachments)
+        ..._extractReferencedDraftImageUris(att.commentController.text),
     };
 
     final htmlDesc = (rawDesc.isEmpty || descDraftUris.isNotEmpty)
         ? null
-        : markdownToDevOpsHtml(rawDesc);
+        : await formatDevOpsCommentToHtml(rawDesc, project: _effectiveProject);
     final initialComment = (rawComment.isEmpty || commentDraftUris.isNotEmpty)
         ? null
-        : rawComment;
+        : await formatDevOpsCommentToHtml(
+            rawComment,
+            project: _effectiveProject,
+          );
 
     final effectivePriority =
         (_supportsPriority &&
@@ -1958,9 +1965,13 @@ class _AzureDevOpsCreateWorkItemDialogState
             rawComment,
             uploadedUrlByDraftUri,
           );
+          final htmlComment = await formatDevOpsCommentToHtml(
+            resolvedComment,
+            project: finalWorkItem.project ?? created.project,
+          );
           await AzureDevOpsService.instance.agregarComentario(
             created.id,
-            comentario: resolvedComment,
+            comentario: htmlComment,
             notificarInvolucrados: _notificarInvolucrados,
           );
         } catch (e) {
@@ -1981,7 +1992,10 @@ class _AzureDevOpsCreateWorkItemDialogState
           });
         }
         try {
-          final attComment = att.commentController.text.trim();
+          var attComment = att.commentController.text.trim();
+          for (final entry in uploadedUrlByDraftUri.entries) {
+            attComment = attComment.replaceAll(entry.key, entry.value);
+          }
           await AzureDevOpsService.instance.uploadAttachment(
             created.id,
             fileName: att.fileName,
@@ -3677,16 +3691,26 @@ class _AzureDevOpsCreateWorkItemDialogState
                       ],
                     ),
                     const SizedBox(height: 8),
-                    TextField(
-                      key: ValueKey('create_wi_attachment_comment_${att.id}'),
-                      controller: att.commentController,
-                      enabled: !_submitting,
-                      style: TextStyle(fontSize: 12, color: cs.onSurface),
-                      decoration: _inputDecoration(
-                        cs: cs,
-                        isDark: isDark,
-                        hintText: 'Comentario opcional para este adjunto...',
-                        prefixIcon: Icons.short_text_rounded,
+                    IgnorePointer(
+                      ignoring: _submitting,
+                      child: Opacity(
+                        opacity: _submitting ? 0.6 : 1.0,
+                        child: DevOpsMarkdownEditor(
+                          title: 'Comentario del adjunto (opcional)',
+                          icon: Icons.short_text_rounded,
+                          textFieldKey: ValueKey(
+                            'create_wi_attachment_comment_${att.id}',
+                          ),
+                          controller: att.commentController,
+                          hintText:
+                              'Comentario opcional para este adjunto (usa @ para mencionar o pega imágenes)...',
+                          startInPreviewWhenNotEmpty: false,
+                          minLines: 2,
+                          maxLines: 4,
+                          onUploadImage: _registerDraftInlineImage,
+                          localImageResolver: _resolveDraftInlineImage,
+                          onChanged: () => setState(() {}),
+                        ),
                       ),
                     ),
                   ],
@@ -3706,6 +3730,8 @@ class _AzureDevOpsCreateWorkItemDialogState
     final referencedInlineCount = {
       ..._extractReferencedDraftImageUris(_descriptionCtrl.text),
       ..._extractReferencedDraftImageUris(_comentarioCtrl.text),
+      for (final att in _pendingAttachments)
+        ..._extractReferencedDraftImageUris(att.commentController.text),
     }.length;
     final missingInlineUris = _missingReferencedInlineImages();
     return SingleChildScrollView(

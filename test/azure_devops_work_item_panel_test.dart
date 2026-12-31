@@ -6,11 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:proc_dynamic_sirweb/models/azure_devops_models.dart';
 import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
 import 'package:proc_dynamic_sirweb/services/azure_devops_auth_service.dart';
 import 'package:proc_dynamic_sirweb/services/azure_devops_service.dart';
 import 'package:proc_dynamic_sirweb/services/clipboard_image_service.dart';
 import 'package:proc_dynamic_sirweb/services/connection_status_service.dart';
+import 'package:proc_dynamic_sirweb/services/devops_user_mention_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_work_item_panel.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_work_item_window.dart';
@@ -1121,6 +1123,444 @@ void main() {
         contains(
           '![cert_evidencia.png](https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-99?fileName=cert_evidencia.png)',
         ),
+      );
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsWorkItemPanel muestra Participantes en Detalle y pestaña Historial filtrable por persona',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          final path = req.url.path;
+          if (path == '/tools/azure-devops/workitems/777') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 777,
+                    'rev': 3,
+                    'workItemType': 'Product Backlog Item',
+                    'title': 'Historial y participantes de prueba',
+                    'state': 'Prueba',
+                    'assignedTo': 'Juan Pérez',
+                    'assignedToEmail': 'jperez@humano.com.do',
+                    'createdBy': 'Elvis Oliva',
+                    'createdByEmail': 'eoliva@humano.com.do',
+                    'createdDate': '2026-12-18T09:00:00Z',
+                    'changedDate': '2026-12-20T14:00:00Z',
+                  },
+                  'description': '<p>Descripción</p>',
+                  'extraFields': {},
+                  'relations': [],
+                  'comments': [
+                    {
+                      'id': 11,
+                      'text': 'Revisando en QA',
+                      'createdBy': 'María Gómez',
+                      'createdByEmail': 'mgomez@humano.com.do',
+                      'createdDate': '2026-12-20T12:00:00Z',
+                    },
+                  ],
+                  'attachments': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (path == '/tools/azure-devops/workitems/777/historial') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemId': 777,
+                  'totalUpdates': 2,
+                  'updates': [
+                    {
+                      'id': 1,
+                      'rev': 1,
+                      'revisedBy': 'Elvis Oliva',
+                      'revisedByEmail': 'eoliva@humano.com.do',
+                      'revisedDate': '2026-12-18T09:00:00Z',
+                      'changes': [
+                        {
+                          'fieldReferenceName': 'System.State',
+                          'displayName': 'Estado',
+                          'newValue': 'Nuevo',
+                        },
+                      ],
+                    },
+                    {
+                      'id': 2,
+                      'rev': 2,
+                      'revisedBy': 'Juan Pérez',
+                      'revisedByEmail': 'jperez@humano.com.do',
+                      'revisedDate': '2026-12-20T14:00:00Z',
+                      'changes': [
+                        {
+                          'fieldReferenceName': 'System.State',
+                          'displayName': 'Estado',
+                          'oldValue': 'Nuevo',
+                          'newValue': 'Prueba',
+                        },
+                      ],
+                      'comment': 'Pasado a QA',
+                    },
+                  ],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (path == '/tools/azure-devops/pipelines-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': [], 'releases': []},
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"not found"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AzureDevOpsWorkItemPanel(workItemId: 777)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Bloque de Participantes visible en Detalle con las 3 personas consolidadas
+      expect(
+        find.byKey(const ValueKey('wi_detail_participants_strip')),
+        findsOneWidget,
+      );
+      expect(find.text('PARTICIPANTES (3)'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('wi_panel_history_tab')),
+        findsOneWidget,
+      );
+
+      // 2) Tocar a Juan Pérez en Detalle abre la pestaña Historial filtrada por él
+      await tester.tap(
+        find.byKey(
+          const ValueKey('wi_detail_participant_jperez@humano.com.do'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('wi_history_tab_listview')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wi_history_fallback_banner')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('wi_history_entry_rev_2')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wi_history_entry_rev_1')),
+        findsNothing,
+      );
+
+      // 3) Limpiar filtro muestra todas las revisiones
+      await tester.tap(
+        find.byKey(const ValueKey('wi_history_clear_person_filter_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('wi_history_entry_rev_1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wi_history_entry_rev_2')),
+        findsOneWidget,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'AzureDevOpsWorkItemPanel usa fallback en Historial cuando el servidor devuelve 404',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          final path = req.url.path;
+          if (path == '/tools/azure-devops/workitems/778') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 778,
+                    'rev': 2,
+                    'workItemType': 'Bug',
+                    'title': 'Fallback historial 404',
+                    'state': 'Desarrollo',
+                    'assignedTo': 'Elvis Oliva',
+                    'assignedToEmail': 'eoliva@humano.com.do',
+                    'createdBy': 'Ana Ruiz',
+                    'createdByEmail': 'aruiz@humano.com.do',
+                    'createdDate': '2026-12-19T08:00:00Z',
+                  },
+                  'description': '<p>Desc</p>',
+                  'extraFields': {},
+                  'relations': [],
+                  'comments': [
+                    {
+                      'id': 1,
+                      'text': 'Primer comentario',
+                      'createdBy': 'Elvis Oliva',
+                      'createdByEmail': 'eoliva@humano.com.do',
+                      'createdDate': '2026-12-19T10:00:00Z',
+                    },
+                  ],
+                  'attachments': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (path == '/tools/azure-devops/pipelines-pase') {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {'builds': [], 'releases': []},
+              }),
+              200,
+            );
+          }
+          return http.Response('{"success":false,"error":"Not found"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AzureDevOpsWorkItemPanel(workItemId: 778)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('wi_panel_history_tab')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('wi_history_fallback_banner')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(
+          const ValueKey('wi_history_participant_aruiz@humano.com.do'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(
+          const ValueKey('wi_history_participant_eoliva@humano.com.do'),
+        ),
+        findsOneWidget,
+      );
+
+      ConnectionStatusService.instance.stopHeartbeatForTesting();
+    },
+  );
+
+  testWidgets(
+    'DevOpsMarkdownEditor soporta menciones @usuario desde teclado y botón @ sin dispararse dentro de correos',
+    (tester) async {
+      DevOpsUserMentionService.instance.resetForTesting();
+      DevOpsUserMentionService.instance.registerUser(
+        displayName: 'Juan Pérez',
+        email: 'jperez@humano.com.do',
+        roleHint: 'Asignado',
+      );
+      DevOpsUserMentionService.instance.registerUser(
+        displayName: 'María Gómez',
+        email: 'mgomez@humano.com.do',
+        roleHint: 'Comentó',
+      );
+
+      final controller = TextEditingController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: DevOpsMarkdownEditor(
+                title: 'Comentario',
+                hintText: 'Escribe aquí...',
+                controller: controller,
+                startInPreviewWhenNotEmpty: false,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final field = find.byType(TextField);
+      await tester.tap(field);
+      await tester.pump();
+
+      // 1) No debe abrir popover dentro de un correo electrónico
+      await tester.enterText(field, 'Enviar a soporte@humano.com.do');
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_md_mention_popover')),
+        findsNothing,
+      );
+
+      // 2) Escribir @jp abre el popover filtrado por Juan Pérez y lo inserta al hacer clic
+      await tester.enterText(field, 'Revisar con @jp');
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_md_mention_popover')),
+        findsOneWidget,
+      );
+      final juanOption = find.byKey(
+        const ValueKey('devops_md_mention_opt_jperez@humano.com.do'),
+      );
+      expect(juanOption, findsOneWidget);
+
+      await tester.tap(juanOption);
+      await tester.pumpAndSettle();
+      expect(controller.text, 'Revisar con @Juan Pérez ');
+      expect(
+        find.byKey(const ValueKey('devops_md_mention_popover')),
+        findsNothing,
+      );
+
+      // 3) Botón @ en la toolbar inserta @ y despliega sugerencias
+      await tester.tap(find.byKey(const ValueKey('devops_md_mention_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_md_mention_popover')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(
+          const ValueKey('devops_md_mention_opt_mgomez@humano.com.do'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.text, 'Revisar con @Juan Pérez @María Gómez ');
+    },
+  );
+
+  testWidgets(
+    'DevOpsMarkdownEditor resalta menciones estilo Azure DevOps, muestra pill en vista previa y soporta Mención rápida al final',
+    (tester) async {
+      DevOpsUserMentionService.instance.resetForTesting();
+      AzureDevOpsAuthService.instance.authContext.value =
+          const AzureDevOpsAuthContext(
+            scheme: 'Basic',
+            source: 'header',
+            displayName: 'Elvis Oliva',
+            email: 'eoliva@humano.com.do',
+          );
+
+      const ticketUsers = <DevOpsUserMention>[
+        DevOpsUserMention(
+          displayName: 'Elvis Oliva',
+          email: 'eoliva@humano.com.do',
+          roleHint: 'Creador',
+        ),
+        DevOpsUserMention(
+          displayName: 'Juan Pérez',
+          email: 'jperez@humano.com.do',
+          roleHint: 'Asignado',
+        ),
+        DevOpsUserMention(
+          displayName: 'María Gómez',
+          email: 'mgomez@humano.com.do',
+          roleHint: 'Comentó',
+        ),
+      ];
+
+      final controller = TextEditingController(text: 'Favor validar en QA');
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: DevOpsMarkdownEditor(
+                title: 'Comentario',
+                hintText: 'Escribe aquí...',
+                controller: controller,
+                startInPreviewWhenNotEmpty: false,
+                mentionUsers: ticketUsers,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 1) Pulsar Mención rápida agrega al final a los demás participantes del ticket (excluyendo al usuario actual)
+      final quickBtn = find.byKey(
+        const ValueKey('devops_md_quick_mention_all_btn'),
+      );
+      expect(quickBtn, findsOneWidget);
+      await tester.tap(quickBtn);
+      await tester.pumpAndSettle();
+
+      expect(controller.text, 'Favor validar en QA\n@Juan Pérez @María Gómez ');
+
+      // 2) Pulsar nuevamente no duplica las menciones ya presentes
+      await tester.tap(quickBtn);
+      await tester.pumpAndSettle();
+      expect(controller.text, 'Favor validar en QA\n@Juan Pérez @María Gómez ');
+
+      // 3) En el TextField, el controlador de visualización resalta @Juan Pérez con estilo de referencia azul
+      final textField = tester.widget<TextField>(find.byType(TextField));
+      final span = textField.controller!.buildTextSpan(
+        context: tester.element(find.byType(TextField)),
+        withComposing: false,
+      );
+      final highlightedSpans = (span.children ?? const <InlineSpan>[])
+          .whereType<TextSpan>()
+          .where(
+            (s) => s.text == '@Juan Pérez' && s.style?.backgroundColor != null,
+          )
+          .toList();
+      expect(highlightedSpans, hasLength(1));
+
+      // 4) Cambiar a Vista previa renderiza las menciones como pills de Azure DevOps
+      await tester.tap(find.text('Vista previa'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('devops_mention_badge_@juan pérez')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('devops_mention_badge_@maría gómez')),
+        findsOneWidget,
       );
     },
   );

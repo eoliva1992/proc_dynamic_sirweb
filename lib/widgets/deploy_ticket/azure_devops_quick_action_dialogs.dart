@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../models/azure_devops_models.dart';
 import '../../models/mesa_ayuda_closure_info.dart';
 import '../../services/azure_devops_service.dart';
+import '../../services/devops_user_mention_service.dart';
 import '../app_toast.dart';
 import '../constellation_background.dart';
 import '../floating_window.dart'
@@ -24,6 +25,7 @@ Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsStateChangeDialog(
   BuildContext context, {
   required int workItemId,
   String? ticketDespliegueId,
+  String? project,
   String? initialState,
   String? workItemTitle,
   String? workItemType,
@@ -35,6 +37,7 @@ Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsStateChangeDialog(
     (ctx, close) => _AzureDevOpsStateChangeDialog(
       workItemId: workItemId,
       ticketDespliegueId: ticketDespliegueId,
+      project: project,
       initialState: initialState,
       workItemTitle: workItemTitle,
       workItemType: workItemType,
@@ -51,6 +54,7 @@ Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsCertificationDialog(
   BuildContext context, {
   required int workItemId,
   String? ticketDespliegueId,
+  String? project,
   String? workItemTitle,
   String? workItemType,
   VoidCallback? onMutated,
@@ -60,6 +64,7 @@ Future<AzureDevOpsWorkItemSummary?> showAzureDevOpsCertificationDialog(
     (ctx, close) => _AzureDevOpsCertificationDialog(
       workItemId: workItemId,
       ticketDespliegueId: ticketDespliegueId,
+      project: project,
       workItemTitle: workItemTitle,
       workItemType: workItemType,
       onMutated: onMutated,
@@ -721,6 +726,7 @@ Future<String?> _uploadQuickInlineImage({
 class _AzureDevOpsStateChangeDialog extends StatefulWidget {
   final int workItemId;
   final String? ticketDespliegueId;
+  final String? project;
   final String? initialState;
   final String? workItemTitle;
   final String? workItemType;
@@ -731,6 +737,7 @@ class _AzureDevOpsStateChangeDialog extends StatefulWidget {
   const _AzureDevOpsStateChangeDialog({
     required this.workItemId,
     this.ticketDespliegueId,
+    this.project,
     this.initialState,
     this.workItemTitle,
     this.workItemType,
@@ -780,8 +787,9 @@ class _AzureDevOpsStateChangeDialogState
   void initState() {
     super.initState();
     _estadoCtrl.text = (widget.initialState ?? '').trim();
-    _metadata = AzureDevOpsService.instance.getCachedMetadataForType(
-      widget.workItemType,
+    _metadata = AzureDevOpsService.instance.getCachedMetadataForProjectAndType(
+      project: widget.project,
+      workItemType: widget.workItemType,
     );
     _loadData();
   }
@@ -806,16 +814,36 @@ class _AzureDevOpsStateChangeDialogState
       final metaFuture = _metadata != null
           ? Future.value(_metadata!)
           : AzureDevOpsService.instance
-                .getWorkItemMetadata(widget.workItemId)
+                .getWorkItemMetadata(
+                  widget.workItemId,
+                  fallbackProject: widget.project,
+                )
                 .then<AzureDevOpsWorkItemTypeMetadata?>((m) => m)
                 .catchError((_) => null);
 
       final detail = await detailFuture;
-      final meta =
-          await metaFuture ??
-          AzureDevOpsService.instance.getCachedMetadataForType(
-            detail.summary.workItemType,
-          );
+      final resolvedProject = resolveAzureDevOpsProjectName(
+        project: detail.summary.project ?? widget.project,
+        areaPath: detail.summary.areaPath,
+        url: detail.summary.webUrl,
+      );
+      var meta = await metaFuture;
+      if (meta == null && detail.summary.workItemType.trim().isNotEmpty) {
+        meta = AzureDevOpsService.instance.getCachedMetadataForProjectAndType(
+          project: resolvedProject,
+          workItemType: detail.summary.workItemType,
+        );
+        if (meta == null) {
+          try {
+            meta = await AzureDevOpsService.instance.getWorkItemTypeMetadata(
+              workItemType: detail.summary.workItemType,
+              project: resolvedProject,
+            );
+          } catch (_) {
+            // Fallback silencioso a estados conocidos del mismo proyecto.
+          }
+        }
+      }
       if (!mounted) return;
       setState(() {
         _detail = detail;
@@ -869,11 +897,17 @@ class _AzureDevOpsStateChangeDialogState
       result.add(opt);
     }
 
-    if (_metadata != null) {
-      for (final st in _metadata!.states) {
+    final metadataStates = _metadata?.states ?? const [];
+    if (metadataStates.isNotEmpty) {
+      for (final st in metadataStates) {
         addOption(st);
       }
+      if (currentState.trim().isNotEmpty) {
+        addOption(AzureDevOpsWorkItemStateOption(name: currentState.trim()));
+      }
+      return result;
     }
+
     if (currentState.trim().isNotEmpty) {
       addOption(AzureDevOpsWorkItemStateOption(name: currentState.trim()));
     }
@@ -1038,6 +1072,21 @@ class _AzureDevOpsStateChangeDialogState
         _pendingMesaAyudaClosure = null;
       }
 
+      final rawStateComment = _comentarioCtrl.text.trim();
+      final htmlStateComment = rawStateComment.isEmpty
+          ? null
+          : await formatDevOpsCommentToHtml(
+              rawStateComment,
+              project: resolveAzureDevOpsProjectName(
+                project: _detail?.summary.project ?? widget.project,
+                areaPath: _detail?.summary.areaPath,
+                url: _detail?.summary.webUrl,
+              ),
+              mentionUsers: _detail != null
+                  ? DevOpsUserMentionService.mentionsFromDetail(_detail!)
+                  : const <DevOpsUserMention>[],
+            );
+
       final updated = await AzureDevOpsService.instance.cambiarEstado(
         workItemId: widget.workItemId,
         ticketDespliegueId: widget.ticketDespliegueId,
@@ -1045,9 +1094,7 @@ class _AzureDevOpsStateChangeDialogState
         motivo: _motivoCtrl.text.trim().isEmpty
             ? null
             : _motivoCtrl.text.trim(),
-        comentario: _comentarioCtrl.text.trim().isEmpty
-            ? null
-            : _comentarioCtrl.text.trim(),
+        comentario: htmlStateComment,
         expectedRev: expectedRev,
         notificarInvolucrados: _notificar,
       );
@@ -1476,6 +1523,9 @@ class _AzureDevOpsStateChangeDialogState
                     bytes: bytes,
                     project: _detail?.summary.project,
                   ),
+                  mentionUsers: _detail != null
+                      ? DevOpsUserMentionService.mentionsFromDetail(_detail!)
+                      : const <DevOpsUserMention>[],
                   onChanged: () => setState(() {}),
                 ),
               ),
@@ -1740,6 +1790,11 @@ class _AzureDevOpsStateChangeDialogState
                             bytes: bytes,
                             project: _detail?.summary.project,
                           ),
+                      mentionUsers: _detail != null
+                          ? DevOpsUserMentionService.mentionsFromDetail(
+                              _detail!,
+                            )
+                          : const <DevOpsUserMention>[],
                       onChanged: () => setState(() {}),
                     ),
                   ],
@@ -1767,6 +1822,7 @@ class _AzureDevOpsStateChangeDialogState
 class _AzureDevOpsCertificationDialog extends StatefulWidget {
   final int workItemId;
   final String? ticketDespliegueId;
+  final String? project;
   final String? workItemTitle;
   final String? workItemType;
   final VoidCallback? onMutated;
@@ -1775,6 +1831,7 @@ class _AzureDevOpsCertificationDialog extends StatefulWidget {
   const _AzureDevOpsCertificationDialog({
     required this.workItemId,
     this.ticketDespliegueId,
+    this.project,
     this.workItemTitle,
     this.workItemType,
     this.onMutated,
@@ -1805,8 +1862,9 @@ class _AzureDevOpsCertificationDialogState
   @override
   void initState() {
     super.initState();
-    _metadata = AzureDevOpsService.instance.getCachedMetadataForType(
-      widget.workItemType,
+    _metadata = AzureDevOpsService.instance.getCachedMetadataForProjectAndType(
+      project: widget.project,
+      workItemType: widget.workItemType,
     );
     _loadData();
   }
@@ -1829,11 +1887,15 @@ class _AzureDevOpsCertificationDialogState
       );
       final metaFuture = _metadata != null
           ? Future.value(_metadata!)
-          : AzureDevOpsService.instance.getWorkItemMetadata(widget.workItemId);
+          : AzureDevOpsService.instance.getWorkItemMetadata(
+              widget.workItemId,
+              fallbackProject: widget.project,
+            );
 
       final detail = await detailFuture;
       final meta = await metaFuture;
       if (!mounted) return;
+      DevOpsUserMentionService.instance.registerFromWorkItemDetail(detail);
 
       final certField = meta.certificationField;
       String initialMd = '';
@@ -1901,13 +1963,32 @@ class _AzureDevOpsCertificationDialogState
         currentMarkdown: currentText,
         hasAllowedValues: certField.allowedValues.isNotEmpty,
       );
+      final resolvedProject = resolveAzureDevOpsProjectName(
+        project: _detail?.summary.project ?? widget.project,
+        areaPath: _detail?.summary.areaPath,
+        url: _detail?.summary.webUrl,
+      );
+      final mentionList = _detail != null
+          ? DevOpsUserMentionService.mentionsFromDetail(_detail!)
+          : const <DevOpsUserMention>[];
       final valueToSend = saveAsHtml
-          ? markdownToDevOpsHtml(currentText)
+          ? await formatDevOpsCommentToHtml(
+              currentText,
+              project: resolvedProject,
+              mentionUsers: mentionList,
+            )
           : currentText;
+      final htmlAuditComment = auditText.isEmpty
+          ? null
+          : await formatDevOpsCommentToHtml(
+              auditText,
+              project: resolvedProject,
+              mentionUsers: mentionList,
+            );
       final updated = await AzureDevOpsService.instance.actualizarWorkItem(
         widget.workItemId,
         camposAdicionalesJson: {certField.referenceName: valueToSend},
-        comentario: auditText.isEmpty ? null : auditText,
+        comentario: htmlAuditComment,
         expectedRev: _detail?.summary.rev,
       );
       if (!mounted) return;
@@ -2168,47 +2249,38 @@ class _AzureDevOpsCertificationDialogState
                             bytes: bytes,
                             project: _detail?.summary.project,
                           ),
+                      mentionUsers: _detail != null
+                          ? DevOpsUserMentionService.mentionsFromDetail(
+                              _detail!,
+                            )
+                          : const <DevOpsUserMention>[],
                       onChanged: () => setState(() {}),
                     ),
                     _buildAllowedChips(certField),
                     const SizedBox(height: 12),
-                    TextField(
+                    DevOpsMarkdownEditor(
+                      title: 'Comentario de auditoría (opcional)',
+                      icon: Icons.history_edu_outlined,
                       controller: _auditoriaCtrl,
-                      style: const TextStyle(fontSize: 12.8),
-                      decoration: InputDecoration(
-                        labelText: 'Comentario de auditoría (opcional)',
-                        hintText:
-                            'Se agrega en Discussion / Comentarios al guardar',
-                        prefixIcon: Icon(
-                          Icons.history_edu_outlined,
-                          size: 17,
-                          color: cs.onSurfaceVariant,
-                        ),
-                        isDense: true,
-                        filled: true,
-                        fillColor: isDark
-                            ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
-                            : cs.surfaceContainerLowest,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 11,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(
-                            color: cs.outlineVariant.withValues(
-                              alpha: isDark ? 0.45 : 0.7,
-                            ),
+                      hintText:
+                          'Se agrega en Discussion / Comentarios al guardar (usa @ para mencionar o pega imágenes con Ctrl+V)...',
+                      startInPreviewWhenNotEmpty: false,
+                      minLines: 2,
+                      maxLines: 5,
+                      onUploadImage: (fileName, bytes) =>
+                          _uploadQuickInlineImage(
+                            context: context,
+                            workItemId: widget.workItemId,
+                            fileName: fileName,
+                            bytes: bytes,
+                            project: _detail?.summary.project,
                           ),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: cs.primary, width: 1.8),
-                        ),
-                      ),
+                      mentionUsers: _detail != null
+                          ? DevOpsUserMentionService.mentionsFromDetail(
+                              _detail!,
+                            )
+                          : const <DevOpsUserMention>[],
+                      onChanged: () => setState(() {}),
                     ),
                   ],
                 ),
@@ -2415,7 +2487,17 @@ class _AzureDevOpsCommentsDialogState
     }
     setState(() => _submitting = true);
     try {
-      final htmlComment = markdownToDevOpsHtml(text);
+      final htmlComment = await formatDevOpsCommentToHtml(
+        text,
+        project: resolveAzureDevOpsProjectName(
+          project: _detail?.summary.project,
+          areaPath: _detail?.summary.areaPath,
+          url: _detail?.summary.webUrl,
+        ),
+        mentionUsers: _detail != null
+            ? DevOpsUserMentionService.mentionsFromDetail(_detail!)
+            : const <DevOpsUserMention>[],
+      );
       final created = await AzureDevOpsService.instance.agregarComentario(
         widget.workItemId,
         comentario: htmlComment,
@@ -3008,6 +3090,9 @@ class _AzureDevOpsCommentsDialogState
           bytes: bytes,
           project: _detail?.summary.project,
         ),
+        mentionUsers: _detail != null
+            ? DevOpsUserMentionService.mentionsFromDetail(_detail!)
+            : const <DevOpsUserMention>[],
         onChanged: () => setState(() {}),
         footer: footerRow,
       ),

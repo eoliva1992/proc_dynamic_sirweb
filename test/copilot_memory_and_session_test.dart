@@ -5,7 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proc_dynamic_sirweb/models/copilot_models.dart';
 import 'package:proc_dynamic_sirweb/models/operations_project_models.dart';
 import 'package:proc_dynamic_sirweb/services/copilot_cli_service.dart';
+import 'package:proc_dynamic_sirweb/services/copilot_config_service.dart';
 import 'package:proc_dynamic_sirweb/services/copilot_memory_service.dart';
+import 'package:proc_dynamic_sirweb/services/operations_project_service.dart';
 import 'package:proc_dynamic_sirweb/services/work_item_copilot_context_builder.dart';
 
 void main() {
@@ -332,7 +334,7 @@ void main() {
         expect(pIdx, greaterThanOrEqualTo(0));
         final pVal = capturedArgs![pIdx + 1];
         expect(pVal, startsWith('/find -az:wi 17326'));
-        expect(pVal, contains('Campo 2'));
+        expect(pVal, contains('copilot-ask-question'));
         expect(pVal, contains('"QA"'));
         expect(pVal, isNot(contains('.copilot_prompt_')));
       },
@@ -420,23 +422,77 @@ void main() {
     );
 
     test(
-      'buildSlashCommandPrompt inyecta formulario de 2 campos en /find y prioridad SirWeb MCP',
+      'buildSlashCommandPrompt no hardcodea campos de /find, respeta opciones del skill y aplica prioridad SirWeb MCP',
       () {
         final prompt = WorkItemCopilotContextBuilder.buildSlashCommandPrompt(
           '/find -az:wi 17326',
-          databaseEnv: 'QA',
+          databaseEnv: 'Demo',
           prioritizeSirwebMcp: true,
         );
         expect(prompt, startsWith('/find -az:wi 17326'));
-        expect(prompt, contains('Campo 1'));
-        expect(prompt, contains('Campo 2'));
-        expect(prompt, contains('"QA"'));
+        expect(prompt, contains('Demo'));
+        expect(prompt, contains('TODAS las opciones'));
         expect(
           prompt,
-          isNot(contains('sin volver a preguntar el ambiente de BD')),
+          isNot(contains('FORMULARIO INTERACTIVO OBLIGATORIO DE /find')),
         );
+        expect(prompt, isNot(contains('"QA", "DESA" y "Replica"')));
         expect(prompt, contains('Sirweb-MCP-Server'));
         expect(prompt, contains('NO invoques sqlcl-mcp-server'));
+        expect(CopilotConfig.databaseEnvOptions, contains('Demo'));
+      },
+    );
+
+    test(
+      'OperationsProjectService recarga automáticamente skills modificados en disco vía watcher',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('ops_proj_watch_');
+        addTearDown(() async {
+          await OperationsProjectService.instance.stopWatching();
+          CopilotConfigService.instance.setOperationsProject(null);
+          if (dir.existsSync()) {
+            await dir.delete(recursive: true);
+          }
+        });
+
+        final skillDir = Directory(
+          '${dir.path}${Platform.pathSeparator}.github${Platform.pathSeparator}skills${Platform.pathSeparator}find',
+        );
+        await skillDir.create(recursive: true);
+        final skillFile = File(
+          '${skillDir.path}${Platform.pathSeparator}SKILL.md',
+        );
+        await skillFile.writeAsString(
+          '---\nname: find\ndescription: Skill inicial\n---\nOpciones: QA, DESA\n',
+        );
+
+        final initial = await OperationsProjectService.instance.loadProject(
+          dir.path,
+          updateSharedState: true,
+          enableWatch: true,
+        );
+        expect(initial.skills.length, 1);
+        expect(initial.skills.first.content, contains('QA, DESA'));
+
+        // Dar margen breve al watcher para suscribirse y modificar el archivo
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await skillFile.writeAsString(
+          '---\nname: find\ndescription: Skill actualizado\n---\nOpciones: QA, DESA, Demo, Replica\n',
+        );
+
+        // Esperar al debounce del watcher (máx 2s)
+        var updated = false;
+        for (var i = 0; i < 20; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          final current = CopilotConfigService.instance.operationsProject.value;
+          if (current != null &&
+              current.skills.isNotEmpty &&
+              current.skills.first.content.contains('Demo')) {
+            updated = true;
+            break;
+          }
+        }
+        expect(updated, isTrue);
       },
     );
 

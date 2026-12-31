@@ -146,4 +146,69 @@ END;
       expect(parsePlSqlSymbols('   \n  '), isEmpty);
     });
   });
+
+  group('extractPlSqlVariableDataType y normalizePlSqlDataType', () {
+    test('extrae tipos simples, con precisión y con valor por defecto', () {
+      expect(
+        extractPlSqlVariableDataType('v_nombre VARCHAR2(100)'),
+        'VARCHAR2(100)',
+      );
+      expect(
+        extractPlSqlVariableDataType('v_monto NUMBER(12, 2) := 0'),
+        'NUMBER(12, 2)',
+      );
+      expect(
+        extractPlSqlVariableDataType('v_fecha DATE DEFAULT SYSDATE'),
+        'DATE',
+      );
+      expect(
+        extractPlSqlVariableDataType('v_texto VARCHAR2(50 CHAR) := \'abc\''),
+        'VARCHAR2(50 CHAR)',
+      );
+    });
+
+    test(
+      'maneja CONSTANT, NOT NULL, %TYPE, %ROWTYPE y TIMESTAMP compuesto',
+      () {
+        expect(
+          extractPlSqlVariableDataType(
+            'c_max CONSTANT NUMBER(10) NOT NULL := 100',
+          ),
+          'NUMBER(10)',
+        );
+        expect(
+          extractPlSqlVariableDataType('v_ref poliza.cd_poliza%TYPE'),
+          'poliza.cd_poliza%TYPE',
+        );
+        expect(
+          extractPlSqlVariableDataType('v_reg poliza%ROWTYPE'),
+          'poliza%ROWTYPE',
+        );
+        expect(
+          extractPlSqlVariableDataType(
+            'v_ts TIMESTAMP(6) WITH TIME ZONE := SYSTIMESTAMP',
+          ),
+          'TIMESTAMP(6) WITH TIME ZONE',
+        );
+      },
+    );
+
+    test('limpia comentarios de bloque y espacios multilínea', () {
+      expect(
+        extractPlSqlVariableDataType(
+          'v_estado   /* estado actual */\n  VARCHAR2(20)   NOT   NULL := \'A\'',
+        ),
+        'VARCHAR2(20)',
+      );
+      expect(normalizePlSqlDataType('  DATE  /* fecha */  NOT NULL '), 'DATE');
+    });
+
+    test('devuelve null para declaraciones incompletas o inválidas', () {
+      expect(extractPlSqlVariableDataType('v_incompleta'), isNull);
+      expect(extractPlSqlVariableDataType('v_sin_tipo := 1'), isNull);
+      expect(extractPlSqlVariableDataType('v_default DEFAULT 1'), isNull);
+      expect(extractPlSqlVariableDataType('e_error EXCEPTION'), isNull);
+      expect(normalizePlSqlDataType('   '), isNull);
+    });
+  });
 }

@@ -1,3 +1,5 @@
+import 'package:markdown/markdown.dart' as md;
+
 import 'azure_devops_models.dart';
 
 /// ReferenceName estándar de Azure DevOps para el campo System Info.
@@ -201,6 +203,28 @@ String _escapeHtmlText(String input) {
       .replaceAll('\n', '<br/>');
 }
 
+String _formatClosureFieldHtml(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '-';
+  final hasMarkdownOrImage =
+      trimmed.contains('![') ||
+      trimmed.contains('**') ||
+      trimmed.contains('`') ||
+      RegExp(r'^\s*[-*#>]|\n\s*[-*#>]').hasMatch(trimmed);
+  if (!hasMarkdownOrImage) {
+    return _escapeHtmlText(trimmed);
+  }
+  final rendered = md
+      .markdownToHtml(trimmed, extensionSet: md.ExtensionSet.gitHubWeb)
+      .trim();
+  // Si es un solo párrafo <p>...</p>, quitar el envoltorio para incrustarlo limpio
+  final singleP = RegExp(r'^<p>([\s\S]*)</p>$').firstMatch(rendered);
+  if (singleP != null && !singleP.group(1)!.contains('<p>')) {
+    return singleP.group(1)!;
+  }
+  return rendered;
+}
+
 /// Construye el bloque en HTML limpio compatible con Azure DevOps `SystemInfo`.
 String buildMesaAyudaClosureHtml(MesaAyudaClosureData data) {
   final causa = data.causaTecnica.trim();
@@ -210,8 +234,8 @@ String buildMesaAyudaClosureHtml(MesaAyudaClosureData data) {
   final cambioBd = (data.cambioEnBd ?? '').trim();
 
   return '<div>'
-      '<p><strong>Causa técnica:</strong> ${_escapeHtmlText(causa.isEmpty ? '-' : causa)}</p>'
-      '<p><strong>Solución técnica:</strong> ${_escapeHtmlText(solucion.isEmpty ? '-' : solucion)}</p>'
+      '<p><strong>Causa técnica:</strong> ${_formatClosureFieldHtml(causa)}</p>'
+      '<p><strong>Solución técnica:</strong> ${_formatClosureFieldHtml(solucion)}</p>'
       '<p><strong>Si es temporal o definitivo:</strong> ${_escapeHtmlText(tipo.isEmpty ? '-' : tipo)}</p>'
       '<p><strong>¿Se tocaron algunos objetos?</strong> ${_escapeHtmlText(objetos.isEmpty ? '-' : objetos)}</p>'
       '<p><strong>Algún cambio en BD:</strong> ${_escapeHtmlText(cambioBd.isEmpty ? '-' : cambioBd)}</p>'

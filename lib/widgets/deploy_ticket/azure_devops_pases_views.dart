@@ -10,6 +10,7 @@ import '../../models/azure_devops_models.dart';
 import '../../models/deploy_ticket.dart';
 import '../../services/azure_devops_auth_service.dart';
 import '../../services/azure_devops_service.dart';
+import '../../services/devops_user_mention_service.dart';
 import '../../services/notification_service.dart';
 import '../../services/pinned_items_service.dart';
 import '../app_toast.dart';
@@ -94,6 +95,21 @@ class _DevOpsPanelResizeHandleState extends State<DevOpsPanelResizeHandle> {
 /// Criterio de agrupación para la lista de Work Items candidatos.
 enum AzureDevOpsCandidatesGroupBy { none, project, state }
 
+/// Sugerencia de usuario para autocompletado `@usuario` en Tickets Candidatos.
+class _AssignedUserSuggestion {
+  final String value;
+  final String displayName;
+  final String? email;
+  final bool isMacro;
+
+  const _AssignedUserSuggestion({
+    required this.value,
+    required this.displayName,
+    this.email,
+    this.isMacro = false,
+  });
+}
+
 /// Vista de **Work Items Candidatos a Pase (WIQL)**
 /// (`GET /tools/azure-devops/workitems-pase`).
 class AzureDevOpsCandidatesView extends StatefulWidget {
@@ -110,6 +126,50 @@ class AzureDevOpsCandidatesView extends StatefulWidget {
     this.tourListKey,
   });
 
+  /// Parsea uno o varios usuarios separados por `,` o `;`, deduplicando
+  /// sin distinguir mayúsculas/minúsculas y normalizando `@me` → `@Me`.
+  static List<String> parseAssignedToUsers(String raw) {
+    final result = <String>[];
+    final seen = <String>{};
+    for (final part in raw.split(RegExp(r'[,;]'))) {
+      var token = part.trim();
+      if (token.isEmpty || token == '@') continue;
+      if (token.toLowerCase() == '@me') {
+        token = '@Me';
+      }
+      final key = token.toLowerCase();
+      if (seen.add(key)) {
+        result.add(token);
+      }
+    }
+    return result;
+  }
+
+  /// Formatea el valor del filtro `assignedTo` para enviar al backend
+  /// `workitems-pase`: conserva `@Me`, remueve el `@` inicial de menciones
+  /// `@alias` y une múltiples usuarios con `,`.
+  static String formatAssignedToQuery(String raw) {
+    final users = parseAssignedToUsers(raw);
+    if (users.isEmpty) return '';
+    final formatted = <String>[];
+    final seen = <String>{};
+    for (final user in users) {
+      String clean;
+      if (user.toLowerCase() == '@me') {
+        clean = '@Me';
+      } else if (user.startsWith('@')) {
+        clean = user.substring(1).trim();
+      } else {
+        clean = user;
+      }
+      if (clean.isEmpty) continue;
+      if (seen.add(clean.toLowerCase())) {
+        formatted.add(clean);
+      }
+    }
+    return formatted.join(',');
+  }
+
   @override
   State<AzureDevOpsCandidatesView> createState() =>
       _AzureDevOpsCandidatesViewState();
@@ -120,9 +180,13 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   static const String _prefKeyInspectorWidth =
       'azure_devops_candidates_inspector_width';
   static const String _prefKeyFilters = 'azure_devops_candidates_filters_v1';
+  static const String _prefKeyRecentUsers =
+      'azure_devops_candidates_recent_users_v1';
   static const String _prefKeyCompactMode =
       'azure_devops_candidates_compact_mode_v1';
   static const String _prefKeyGroupBy = 'azure_devops_candidates_group_by_v1';
+  static const String _prefKeyCollapsedGroups =
+      'azure_devops_candidates_collapsed_groups_v1';
   static const double _minInspectorWidth = 320.0;
   static const double _defaultInspectorWidth = 470.0;
   static const double _maxInspectorWidth = 780.0;
@@ -140,6 +204,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     debugLabel: 'candidates_list_focus',
   );
   int? _focusedIndex;
+  final LayerLink _assignedToLayerLink = LayerLink();
+  final Object _mentionTapGroupId = Object();
+  late final FocusNode _assignedToFocusNode;
+  OverlayEntry? _mentionOverlay;
+  int _mentionHighlightIndex = 0;
+  List<String> _recentAssignedUsers = const [];
 
   static const List<String> _defaultWorkItemTypes = [
     'Product Backlog Item',
@@ -236,11 +306,16 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
   bool get _isFilteringMyWorkItems {
     final def = _resolveDefaultAssignedTo().trim().toLowerCase();
-    final cur = _assignedToCtrl.text.trim().toLowerCase();
-    return def.isNotEmpty && cur == def;
+    final users = AzureDevOpsCandidatesView.parseAssignedToUsers(
+      _assignedToCtrl.text,
+    );
+    if (users.length != 1) return false;
+    final only = users.first.trim().toLowerCase();
+    return (def.isNotEmpty && only == def) || only == '@me';
   }
 
   void _toggleMyWorkItemsFilter() {
+    _removeMentionOverlay();
     final def = _resolveDefaultAssignedTo();
     setState(() {
       if (_isFilteringMyWorkItems) {
@@ -256,6 +331,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   @override
   void initState() {
     super.initState();
+    _assignedToFocusNode = FocusNode(
+      debugLabel: 'candidates_assigned_to_focus',
+      onKeyEvent: _handleAssignedToKeyEvent,
+    );
+    _assignedToFocusNode.addListener(_onAssignedToFocusChanged);
     _inspectorAnimCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 260),
@@ -606,11 +686,20 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       final prefs = await SharedPreferences.getInstance();
       final saved = prefs.getDouble(_prefKeyInspectorWidth);
       final savedFiltersRaw = prefs.getString(_prefKeyFilters);
+      final savedRecentUsers = prefs.getStringList(_prefKeyRecentUsers);
       final savedCompact = prefs.getBool(_prefKeyCompactMode);
       final savedGroupBy = prefs.getString(_prefKeyGroupBy);
+      final savedCollapsedGroups = prefs.getStringList(_prefKeyCollapsedGroups);
       if (!mounted) return false;
       var hasSavedAssignedTo = false;
       setState(() {
+        if (savedRecentUsers != null) {
+          _recentAssignedUsers = savedRecentUsers
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .take(12)
+              .toList();
+        }
         if (saved != null) {
           _inspectorWidth = saved.clamp(_minInspectorWidth, _maxInspectorWidth);
         }
@@ -624,6 +713,15 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
               break;
             }
           }
+        }
+        if (savedCollapsedGroups != null) {
+          _collapsedGroups
+            ..clear()
+            ..addAll(
+              savedCollapsedGroups
+                  .map((e) => e.trim())
+                  .where((e) => e.isNotEmpty),
+            );
         }
         if (savedFiltersRaw != null && savedFiltersRaw.trim().isNotEmpty) {
           try {
@@ -728,6 +826,14 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefKeyGroupBy, next.name);
+    } catch (_) {}
+  }
+
+  Future<void> _saveCollapsedGroups() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final sorted = _collapsedGroups.toList()..sort();
+      await prefs.setStringList(_prefKeyCollapsedGroups, sorted);
     } catch (_) {}
   }
 
@@ -966,6 +1072,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
   void _clearAllActiveFilters() {
     _searchDebounce?.cancel();
+    _removeMentionOverlay();
     setState(() {
       _assignedToCtrl.clear();
       _estadosCtrl.clear();
@@ -983,6 +1090,9 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     PinnedItemsService.workItemIdsListenable.removeListener(
       _onPinnedWorkItemsChanged,
     );
+    _removeMentionOverlay();
+    _assignedToFocusNode.removeListener(_onAssignedToFocusChanged);
+    _assignedToFocusNode.dispose();
     _searchDebounce?.cancel();
     _listFocusNode.dispose();
     _inspectorAnimCtrl.dispose();
@@ -994,6 +1104,443 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     _iterationCtrl.dispose();
     _areaCtrl.dispose();
     super.dispose();
+  }
+
+  // ── Autocompletado @usuario para el filtro Asignado a ──────────────────────
+
+  ({int start, int end, String query})? _activeMentionSegment() {
+    final text = _assignedToCtrl.text;
+    final sel = _assignedToCtrl.selection;
+    final cursor =
+        sel.isValid && sel.baseOffset >= 0 && sel.baseOffset <= text.length
+        ? sel.baseOffset
+        : text.length;
+    final beforeCursor = text.substring(0, cursor);
+    final lastSep = beforeCursor.lastIndexOf(RegExp(r'[,;]'));
+    final segStart = lastSep + 1;
+    final rawSeg = beforeCursor.substring(segStart);
+    final leadingSpaces = rawSeg.length - rawSeg.trimLeft().length;
+    final tokenStart = segStart + leadingSpaces;
+    final token = text.substring(tokenStart, cursor);
+    if (!token.startsWith('@')) return null;
+    return (start: tokenStart, end: cursor, query: token.substring(1));
+  }
+
+  List<_AssignedUserSuggestion> _buildAssignedUserSuggestions(String query) {
+    final q = query.trim().toLowerCase();
+    final suggestions = <_AssignedUserSuggestion>[];
+    final seenValues = <String>{};
+
+    void addCandidate({
+      required String value,
+      required String displayName,
+      String? email,
+      bool isMacro = false,
+    }) {
+      final cleanVal = value.trim();
+      if (cleanVal.isEmpty) return;
+      final key = cleanVal.toLowerCase();
+      if (!seenValues.add(key)) return;
+      suggestions.add(
+        _AssignedUserSuggestion(
+          value: cleanVal,
+          displayName: displayName.trim().isNotEmpty
+              ? displayName.trim()
+              : cleanVal,
+          email: email != null && email.trim().isNotEmpty ? email.trim() : null,
+          isMacro: isMacro,
+        ),
+      );
+    }
+
+    // 1. Macro @Me
+    final defaultAssigned = _resolveDefaultAssignedTo();
+    addCandidate(
+      value: '@Me',
+      displayName: '@Me (Usuario actual)',
+      email: defaultAssigned.isNotEmpty ? defaultAssigned : null,
+      isMacro: true,
+    );
+
+    // 2. Usuario autenticado
+    final authCtx = AzureDevOpsAuthService.instance.authContext.value;
+    final authEmail = authCtx?.email?.trim() ?? '';
+    final authName = authCtx?.displayName?.trim() ?? '';
+    if (authEmail.isNotEmpty || authName.isNotEmpty) {
+      addCandidate(
+        value: authEmail.isNotEmpty ? authEmail : authName,
+        displayName: authName.isNotEmpty ? authName : authEmail,
+        email: authEmail.isNotEmpty ? authEmail : null,
+      );
+    }
+
+    // 3. Usuarios conocidos de Work Items cargados o fijados
+    for (final wi in _allKnownItems) {
+      final aName = wi.assignedTo?.trim() ?? '';
+      final aEmail = wi.assignedToEmail?.trim() ?? '';
+      if (aEmail.isNotEmpty || aName.isNotEmpty) {
+        addCandidate(
+          value: aEmail.isNotEmpty ? aEmail : aName,
+          displayName: aName.isNotEmpty ? aName : aEmail,
+          email: aEmail.isNotEmpty ? aEmail : null,
+        );
+      }
+      final cName = wi.createdBy?.trim() ?? '';
+      final cEmail = wi.createdByEmail?.trim() ?? '';
+      if (cEmail.isNotEmpty || cName.isNotEmpty) {
+        addCandidate(
+          value: cEmail.isNotEmpty ? cEmail : cName,
+          displayName: cName.isNotEmpty ? cName : cEmail,
+          email: cEmail.isNotEmpty ? cEmail : null,
+        );
+      }
+    }
+
+    // 4. Historial reciente persistido
+    for (final recent in _recentAssignedUsers) {
+      addCandidate(
+        value: recent,
+        displayName: recent,
+        email: recent.contains('@') && recent.toLowerCase() != '@me'
+            ? recent
+            : null,
+      );
+    }
+
+    if (q.isEmpty) {
+      return suggestions.take(10).toList();
+    }
+
+    return suggestions
+        .where((s) {
+          if (s.isMacro && ('me'.startsWith(q) || 'yo'.startsWith(q))) {
+            return true;
+          }
+          final valLow = s.value.toLowerCase();
+          final nameLow = s.displayName.toLowerCase();
+          final emailLow = s.email?.toLowerCase() ?? '';
+          return valLow.contains(q) ||
+              nameLow.contains(q) ||
+              emailLow.contains(q);
+        })
+        .take(10)
+        .toList();
+  }
+
+  Future<void> _rememberAssignedUsers(Iterable<String> users) async {
+    final additions = <String>[];
+    for (final raw in users) {
+      var clean = raw.trim();
+      if (clean.isEmpty || clean.toLowerCase() == '@me') continue;
+      if (clean.startsWith('@')) {
+        clean = clean.substring(1).trim();
+      }
+      if (clean.isNotEmpty) additions.add(clean);
+    }
+    if (additions.isEmpty) return;
+
+    final merged = <String>[];
+    final seen = <String>{};
+    for (final item in [...additions, ..._recentAssignedUsers]) {
+      final key = item.toLowerCase();
+      if (seen.add(key)) {
+        merged.add(item);
+        if (merged.length >= 12) break;
+      }
+    }
+    _recentAssignedUsers = merged;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_prefKeyRecentUsers, merged);
+    } catch (_) {}
+  }
+
+  void _onAssignedToFocusChanged() {
+    if (!_assignedToFocusNode.hasFocus) {
+      _removeMentionOverlay();
+    } else {
+      _syncMentionOverlay();
+    }
+  }
+
+  KeyEventResult _handleAssignedToKeyEvent(FocusNode node, KeyEvent event) {
+    if (_mentionOverlay == null || event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final seg = _activeMentionSegment();
+    final suggestions = seg != null
+        ? _buildAssignedUserSuggestions(seg.query)
+        : const <_AssignedUserSuggestion>[];
+
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      _removeMentionOverlay();
+      return KeyEventResult.handled;
+    }
+    if (suggestions.isEmpty) return KeyEventResult.ignored;
+
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      _mentionHighlightIndex =
+          (_mentionHighlightIndex + 1) % suggestions.length;
+      _mentionOverlay?.markNeedsBuild();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      _mentionHighlightIndex =
+          (_mentionHighlightIndex - 1 + suggestions.length) %
+          suggestions.length;
+      _mentionOverlay?.markNeedsBuild();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.tab) {
+      final idx = _mentionHighlightIndex.clamp(0, suggestions.length - 1);
+      _applyMentionSuggestion(suggestions[idx]);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _removeMentionOverlay() {
+    _mentionOverlay?.remove();
+    _mentionOverlay = null;
+    _mentionHighlightIndex = 0;
+  }
+
+  void _syncMentionOverlay() {
+    if (!mounted) return;
+    final seg = _activeMentionSegment();
+    if (seg == null) {
+      _removeMentionOverlay();
+      return;
+    }
+    final suggestions = _buildAssignedUserSuggestions(seg.query);
+    if (suggestions.isEmpty) {
+      _removeMentionOverlay();
+      return;
+    }
+    if (_mentionHighlightIndex >= suggestions.length) {
+      _mentionHighlightIndex = 0;
+    }
+    if (_mentionOverlay != null) {
+      _mentionOverlay!.markNeedsBuild();
+      return;
+    }
+
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+
+    _mentionOverlay = OverlayEntry(
+      builder: (overlayContext) {
+        final activeSeg = _activeMentionSegment();
+        if (activeSeg == null) return const SizedBox.shrink();
+        final currentSuggestions = _buildAssignedUserSuggestions(
+          activeSeg.query,
+        );
+        if (currentSuggestions.isEmpty) return const SizedBox.shrink();
+
+        final cs = Theme.of(overlayContext).colorScheme;
+        final isDark = Theme.of(overlayContext).brightness == Brightness.dark;
+        final safeHighlight = _mentionHighlightIndex.clamp(
+          0,
+          currentSuggestions.length - 1,
+        );
+
+        return Positioned(
+          width: 300,
+          child: CompositedTransformFollower(
+            link: _assignedToLayerLink,
+            showWhenUnlinked: false,
+            offset: const Offset(0, 38),
+            child: TextFieldTapRegion(
+              child: TapRegion(
+                groupId: _mentionTapGroupId,
+                onTapOutside: (_) => _removeMentionOverlay(),
+                child: Material(
+                  key: const ValueKey('candidates_assigned_mention_popover'),
+                  elevation: 8,
+                  color: isDark ? cs.surfaceContainerHigh : cs.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  clipBehavior: Clip.antiAlias,
+                  child: Container(
+                    constraints: const BoxConstraints(maxHeight: 260),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 7, 10, 5),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.alternate_email_rounded,
+                                size: 13,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  'Seleccionar usuario (Enter o clic)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Divider(
+                          height: 1,
+                          color: cs.outlineVariant.withValues(alpha: 0.4),
+                        ),
+                        Flexible(
+                          child: ListView.builder(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            shrinkWrap: true,
+                            itemCount: currentSuggestions.length,
+                            itemBuilder: (_, idx) {
+                              final item = currentSuggestions[idx];
+                              final isHighlighted = idx == safeHighlight;
+                              return InkWell(
+                                key: ValueKey(
+                                  'candidates_mention_option_${item.value}',
+                                ),
+                                onTap: () => _applyMentionSuggestion(item),
+                                onHover: (hovered) {
+                                  if (hovered &&
+                                      _mentionHighlightIndex != idx) {
+                                    _mentionHighlightIndex = idx;
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                          if (mounted) {
+                                            _mentionOverlay?.markNeedsBuild();
+                                          }
+                                        });
+                                  }
+                                },
+                                child: Container(
+                                  color: isHighlighted
+                                      ? cs.primary.withValues(
+                                          alpha: isDark ? 0.18 : 0.10,
+                                        )
+                                      : Colors.transparent,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 7,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        item.isMacro
+                                            ? Icons.bolt_rounded
+                                            : Icons.person_outline_rounded,
+                                        size: 15,
+                                        color: item.isMacro
+                                            ? cs.primary
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              item.displayName,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: cs.onSurface,
+                                              ),
+                                            ),
+                                            if (item.email != null &&
+                                                item.email != item.displayName)
+                                              Text(
+                                                item.email!,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 10.5,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    overlay.insert(_mentionOverlay!);
+  }
+
+  void _applyMentionSuggestion(_AssignedUserSuggestion suggestion) {
+    final seg = _activeMentionSegment();
+    final text = _assignedToCtrl.text;
+    final replaced = seg != null
+        ? text.replaceRange(seg.start, seg.end, suggestion.value)
+        : (text.trim().isEmpty
+              ? suggestion.value
+              : '${text.trim()}, ${suggestion.value}');
+    final normalizedUsers = AzureDevOpsCandidatesView.parseAssignedToUsers(
+      replaced,
+    );
+    final nextText = normalizedUsers.join(', ');
+
+    _removeMentionOverlay();
+    _searchDebounce?.cancel();
+    setState(() {
+      _assignedToCtrl.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: nextText.length),
+      );
+    });
+    unawaited(_rememberAssignedUsers([suggestion.value]));
+    unawaited(_saveFilters());
+    _fetch();
+  }
+
+  void _removeAssignedUser(String userToRemove) {
+    final targetLower = userToRemove.trim().toLowerCase();
+    final remaining = AzureDevOpsCandidatesView.parseAssignedToUsers(
+      _assignedToCtrl.text,
+    ).where((u) => u.trim().toLowerCase() != targetLower).toList();
+    _removeMentionOverlay();
+    _searchDebounce?.cancel();
+    final nextText = remaining.join(', ');
+    setState(() {
+      _assignedToCtrl.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: nextText.length),
+      );
+    });
+    unawaited(_saveFilters());
+    _fetch();
   }
 
   List<String> _parseCommaTokens(String raw) =>
@@ -1045,17 +1592,26 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       });
     }
     try {
+      final assignedToQuery = AzureDevOpsCandidatesView.formatAssignedToQuery(
+        _assignedToCtrl.text,
+      );
+      final parsedAssignedUsers =
+          AzureDevOpsCandidatesView.parseAssignedToUsers(_assignedToCtrl.text);
+      if (parsedAssignedUsers.isNotEmpty) {
+        unawaited(_rememberAssignedUsers(parsedAssignedUsers));
+      }
       final list = await AzureDevOpsService.instance.getWorkItemsPase(
         projects: targetProjects,
         estados: _estadosCtrl.text,
         workItemTypes: _workItemTypesCtrl.text,
-        assignedTo: _assignedToCtrl.text,
+        assignedTo: assignedToQuery,
         tag: _tagCtrl.text,
         iterationPath: _iterationCtrl.text,
         areaPath: _areaCtrl.text,
         top: 50,
       );
       if (!mounted || targetEpoch != _projectEpoch) return;
+      DevOpsUserMentionService.instance.registerFromSummaries(list);
       setState(() {
         _items = list;
         _filteredWorkItemIds = {for (final wi in list) wi.id};
@@ -1277,25 +1833,54 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     }
   }
 
-  bool _hasCertificationCommentBox(AzureDevOpsWorkItemSummary wi) {
-    final meta = AzureDevOpsService.instance.getCachedMetadataForType(
-      wi.workItemType,
+  String? _resolveProjectForCandidate(AzureDevOpsWorkItemSummary wi) {
+    return resolveAzureDevOpsProjectName(
+      project: wi.project,
+      areaPath: wi.areaPath,
+      url: wi.webUrl,
     );
+  }
+
+  bool _hasCertificationCommentBox(AzureDevOpsWorkItemSummary wi) {
+    final project = _resolveProjectForCandidate(wi);
+    final meta = project != null
+        ? AzureDevOpsService.instance.getCachedMetadataForProjectAndType(
+            project: project,
+            workItemType: wi.workItemType,
+          )
+        : AzureDevOpsService.instance.getCachedMetadataForType(wi.workItemType);
     return meta?.hasCertificationCommentBox ?? false;
   }
 
-  List<String> get _knownStateNames {
+  List<String> _knownStateNamesForProject(String? project) {
+    final target = project?.trim().toLowerCase() ?? '';
     final seen = <String>{};
     final result = <String>[];
-    for (final opt in _availableStates) {
-      final clean = opt.name.trim();
-      if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
-        result.add(clean);
+
+    // Solo reutilizar _availableStates si corresponde a un único proyecto igual
+    // al del Work Item (evitando mezclar estados de otros proyectos).
+    final isSameSingleProject =
+        target.isNotEmpty &&
+        !_isAllProjectsSelected &&
+        _selectedProjects.length == 1 &&
+        _selectedProjects.first.trim().toLowerCase() == target;
+    if (isSameSingleProject) {
+      for (final opt in _availableStates) {
+        final clean = opt.name.trim();
+        if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
+          result.add(clean);
+        }
       }
     }
-    for (final item in _items) {
+
+    for (final item in _allKnownItems) {
       final clean = item.state.trim();
-      if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
+      if (clean.isEmpty) continue;
+      if (target.isNotEmpty) {
+        final itemProj = _resolveProjectForCandidate(item)?.toLowerCase() ?? '';
+        if (itemProj != target) continue;
+      }
+      if (seen.add(clean.toLowerCase())) {
         result.add(clean);
       }
     }
@@ -1315,23 +1900,27 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   }
 
   Future<void> _openQuickStateChange(AzureDevOpsWorkItemSummary wi) async {
+    final project = _resolveProjectForCandidate(wi);
     await showAzureDevOpsStateChangeDialog(
       context,
       workItemId: wi.id,
       ticketDespliegueId: wi.ticketsDespliegueIds.firstOrNull,
+      project: project,
       initialState: wi.state,
       workItemTitle: wi.title,
       workItemType: wi.workItemType,
-      knownStates: _knownStateNames,
+      knownStates: _knownStateNamesForProject(project),
       onMutated: () => _handleQuickWorkItemMutated(wi.id),
     );
   }
 
   Future<void> _openQuickCertification(AzureDevOpsWorkItemSummary wi) async {
+    final project = _resolveProjectForCandidate(wi);
     await showAzureDevOpsCertificationDialog(
       context,
       workItemId: wi.id,
       ticketDespliegueId: wi.ticketsDespliegueIds.firstOrNull,
+      project: project,
       workItemTitle: wi.title,
       workItemType: wi.workItemType,
       onMutated: () => _handleQuickWorkItemMutated(wi.id),
@@ -1967,39 +2556,55 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
           ),
         ),
         ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 175, maxWidth: 215),
-          child: TextField(
-            key: const ValueKey('candidates_assigned_to_field'),
-            controller: _assignedToCtrl,
-            style: const TextStyle(fontSize: 12),
-            onChanged: (_) {
-              setState(() {});
-              _scheduleDebouncedFetch();
-            },
-            onSubmitted: (_) {
-              _searchDebounce?.cancel();
-              _fetch();
-            },
-            decoration: _buildFilterInputDecoration(
-              cs: cs,
-              isDark: isDark,
-              labelText: 'Asignado a',
-              hintText: 'Nombre, correo o @Me',
-              prefixIcon: Icons.person_search_outlined,
-              suffixIcon: _assignedToCtrl.text.trim().isNotEmpty
-                  ? IconButton(
-                      key: const ValueKey('candidates_assigned_to_clear_btn'),
-                      tooltip: 'Limpiar Asignado a (ver todos)',
-                      padding: EdgeInsets.zero,
-                      icon: const Icon(Icons.close_rounded, size: 14),
-                      onPressed: () {
-                        _searchDebounce?.cancel();
-                        setState(() => _assignedToCtrl.clear());
-                        unawaited(_saveFilters());
-                        _fetch();
-                      },
-                    )
-                  : null,
+          constraints: const BoxConstraints(minWidth: 205, maxWidth: 280),
+          child: CompositedTransformTarget(
+            link: _assignedToLayerLink,
+            child: TapRegion(
+              groupId: _mentionTapGroupId,
+              child: TextField(
+                key: const ValueKey('candidates_assigned_to_field'),
+                controller: _assignedToCtrl,
+                focusNode: _assignedToFocusNode,
+                style: const TextStyle(fontSize: 12),
+                onChanged: (_) {
+                  setState(() {});
+                  _syncMentionOverlay();
+                  if (_mentionOverlay == null) {
+                    _scheduleDebouncedFetch();
+                  } else {
+                    _searchDebounce?.cancel();
+                  }
+                },
+                onSubmitted: (_) {
+                  _removeMentionOverlay();
+                  _searchDebounce?.cancel();
+                  _fetch();
+                },
+                decoration: _buildFilterInputDecoration(
+                  cs: cs,
+                  isDark: isDark,
+                  labelText: 'Asignado a',
+                  hintText: '@usuario, correo o varios (,)',
+                  prefixIcon: Icons.person_search_outlined,
+                  suffixIcon: _assignedToCtrl.text.trim().isNotEmpty
+                      ? IconButton(
+                          key: const ValueKey(
+                            'candidates_assigned_to_clear_btn',
+                          ),
+                          tooltip: 'Limpiar Asignado a (ver todos)',
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.close_rounded, size: 14),
+                          onPressed: () {
+                            _removeMentionOverlay();
+                            _searchDebounce?.cancel();
+                            setState(() => _assignedToCtrl.clear());
+                            unawaited(_saveFilters());
+                            _fetch();
+                          },
+                        )
+                      : null,
+                ),
+              ),
             ),
           ),
         ),
@@ -2119,18 +2724,27 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       );
     }
 
-    final assigned = _assignedToCtrl.text.trim();
-    if (assigned.isNotEmpty) {
+    final assignedUsers = AzureDevOpsCandidatesView.parseAssignedToUsers(
+      _assignedToCtrl.text,
+    );
+    if (assignedUsers.length == 1) {
+      final onlyUser = assignedUsers.first;
       addRemovableChip(
         keyName: 'candidates_active_chip_assigned',
         icon: Icons.person_outline_rounded,
-        label: 'Asignado: $assigned',
-        onRemove: () {
-          setState(() => _assignedToCtrl.clear());
-          unawaited(_saveFilters());
-          _fetch();
-        },
+        label: 'Asignado: $onlyUser',
+        onRemove: () => _removeAssignedUser(onlyUser),
       );
+    } else if (assignedUsers.length > 1) {
+      for (var i = 0; i < assignedUsers.length; i++) {
+        final user = assignedUsers[i];
+        addRemovableChip(
+          keyName: 'candidates_active_chip_assigned_$i',
+          icon: Icons.person_outline_rounded,
+          label: 'Asignado: $user',
+          onRemove: () => _removeAssignedUser(user),
+        );
+      }
     }
     final states = _parseCommaTokens(_estadosCtrl.text);
     if (states.isNotEmpty) {
@@ -2644,6 +3258,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                   _collapsedGroups.add(collapseKey);
                 }
               });
+              unawaited(_saveCollapsedGroups());
             },
           );
         }
@@ -2860,6 +3475,116 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  Widget _buildCopyableWorkItemIdBadge(
+    int id,
+    ColorScheme cs,
+    bool isDark, {
+    required double fontSize,
+    double horizontalPadding = 6,
+    double borderRadius = 5,
+  }) {
+    final idText = id.toString();
+    return Tooltip(
+      message: 'Clic para copiar ID de Work Item ($idText)',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: ValueKey('candidate_copy_wi_id_$idText'),
+          borderRadius: BorderRadius.circular(borderRadius),
+          onTap: () {
+            Clipboard.setData(ClipboardData(text: idText));
+            AppToast.success('Work Item #$idText copiado al portapapeles');
+          },
+          child: Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: horizontalPadding,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: cs.primary.withValues(alpha: isDark ? 0.16 : 0.09),
+              borderRadius: BorderRadius.circular(borderRadius),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '#$id',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: fontSize,
+                    color: cs.primary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.copy_rounded,
+                  size: fontSize - 1.5,
+                  color: cs.primary.withValues(alpha: 0.78),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProjectChip(
+    int workItemId,
+    String projectName,
+    bool isDark, {
+    bool compact = false,
+  }) {
+    final color = projectGroupAccentColor(projectName, isDark: isDark);
+    final chip = Container(
+      key: ValueKey('candidate_project_chip_$workItemId'),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 6 : 7,
+        vertical: compact ? 2 : 2.5,
+      ),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: isDark ? 0.18 : 0.10),
+        borderRadius: BorderRadius.circular(compact ? 5 : 6),
+        border: Border.all(color: color.withValues(alpha: 0.35), width: 0.8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.folder_outlined,
+            size: compact ? 10.5 : 11.5,
+            color: color,
+          ),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              projectName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 10 : 10.5,
+                fontWeight: FontWeight.w700,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (compact) {
+      return Tooltip(
+        message: 'Proyecto: $projectName',
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 120),
+          child: chip,
+        ),
+      );
+    }
+    return Tooltip(message: 'Proyecto: $projectName', child: chip);
+  }
+
   Widget _buildCandidateCard({
     required AzureDevOpsWorkItemSummary wi,
     required int index,
@@ -2871,6 +3596,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     final isHovered = _hoveredWorkItemId == wi.id;
     final isPinned = PinnedItemsService.isWorkItemPinned(wi.id);
     final isOutOfFilter = isPinned && _isPinnedOutOfFilter(wi);
+    final projectName = resolveAzureDevOpsProjectName(
+      project: wi.project,
+      areaPath: wi.areaPath,
+      url: wi.webUrl,
+    );
     final pinColor = isPinned
         ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
         : cs.onSurfaceVariant;
@@ -3163,29 +3893,21 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                         ),
                         child: Row(
                           children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: cs.primary.withValues(
-                                  alpha: isDark ? 0.16 : 0.09,
-                                ),
-                                borderRadius: BorderRadius.circular(5),
-                              ),
-                              child: Text(
-                                '#${wi.id}',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 11.5,
-                                  color: cs.primary,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
+                            _buildCopyableWorkItemIdBadge(
+                              wi.id,
+                              cs,
+                              isDark,
+                              fontSize: 11.5,
                             ),
+                            if (projectName != null) ...[
+                              const SizedBox(width: 6),
+                              _buildProjectChip(
+                                wi.id,
+                                projectName,
+                                isDark,
+                                compact: true,
+                              ),
+                            ],
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
@@ -3327,29 +4049,20 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                   runSpacing: 4,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 7,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: cs.primary.withValues(
-                                          alpha: isDark ? 0.16 : 0.09,
-                                        ),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        '#${wi.id}',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.w800,
-                                          fontSize: 12.5,
-                                          color: cs.primary,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                      ),
+                                    _buildCopyableWorkItemIdBadge(
+                                      wi.id,
+                                      cs,
+                                      isDark,
+                                      fontSize: 12.5,
+                                      horizontalPadding: 7,
+                                      borderRadius: 6,
                                     ),
+                                    if (projectName != null)
+                                      _buildProjectChip(
+                                        wi.id,
+                                        projectName,
+                                        isDark,
+                                      ),
                                     DevOpsStateBadge(state: wi.state),
                                     if (isOutOfFilter)
                                       _buildOutOfFilterBadge(isDark),
@@ -3414,27 +4127,6 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                   runSpacing: 4,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    if (wi.project != null &&
-                                        wi.project!.trim().isNotEmpty)
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.folder_outlined,
-                                            size: 12,
-                                            color: cs.tertiary,
-                                          ),
-                                          const SizedBox(width: 3),
-                                          Text(
-                                            wi.project!.trim(),
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: cs.tertiary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
                                     if (wi.workItemType.trim().isNotEmpty)
                                       Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -4043,7 +4735,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                               ticketDespliegueId: _selected!
                                                   .ticketsDespliegueIds
                                                   .firstOrNull,
-                                              knownStates: _knownStateNames,
+                                              knownStates:
+                                                  _knownStateNamesForProject(
+                                                    _resolveProjectForCandidate(
+                                                      _selected!,
+                                                    ),
+                                                  ),
                                               onMutated: () =>
                                                   _fetch(silent: true),
                                             ),
@@ -4181,6 +4878,14 @@ class DevOpsLinkStatusBadge extends StatelessWidget {
               ),
             ),
           ),
+          if (isCopyable) ...[
+            const SizedBox(width: 4),
+            Icon(
+              Icons.copy_rounded,
+              size: 10.5,
+              color: color.withValues(alpha: 0.85),
+            ),
+          ],
         ],
       ),
     );
@@ -4193,6 +4898,7 @@ class DevOpsLinkStatusBadge extends StatelessWidget {
       child: Material(
         color: Colors.transparent,
         child: InkWell(
+          key: ValueKey('copy_wi_id_$idText'),
           borderRadius: BorderRadius.circular(6),
           onTap: () {
             Clipboard.setData(ClipboardData(text: idText));

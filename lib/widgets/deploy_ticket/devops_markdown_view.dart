@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/azure_devops_models.dart';
 import '../../services/azure_devops_auth_service.dart';
+import '../../services/devops_user_mention_service.dart';
 import '../app_toast.dart';
 import '../floating_window.dart';
 
@@ -55,14 +56,118 @@ bool shouldSaveDevOpsFieldAsHtml({
   return false;
 }
 
-/// Convierte Markdown (GFM) a HTML limpio para guardarlo en campos HTML de
-/// Azure DevOps (`System.Description`, `AcceptanceCriteria`, etc.).
-String markdownToDevOpsHtml(String markdown) {
+/// Convierte Markdown (GFM) a HTML limpio para guardarlo en campos HTML y
+/// comentarios de Azure DevOps (`System.Description`, `System.History`,
+/// `Comments`, `AcceptanceCriteria`, etc.).
+///
+/// Además transforma menciones `@usuario` fuera de `<code>`, `<pre>` y `<a>`
+/// en etiquetas nativas de Azure DevOps:
+/// - `<a href="#" data-vss-mention="version:2.0,{identityId}">@Nombre</a>`
+///   cuando se conoce el GUID de identidad en Azure DevOps.
+/// - `<strong>@Nombre</strong>` como respaldo visual si no hay GUID disponible.
+String markdownToDevOpsHtml(
+  String markdown, {
+  List<DevOpsUserMention> mentionUsers = const <DevOpsUserMention>[],
+}) {
   final trimmed = markdown.trim();
   if (trimmed.isEmpty) return '';
-  return md
+  final html = md
       .markdownToHtml(trimmed, extensionSet: md.ExtensionSet.gitHubFlavored)
       .trim();
+  if (!html.contains('@')) return html;
+  return _injectDevOpsMentionsIntoHtml(html, mentionUsers: mentionUsers);
+}
+
+/// Resuelve los GUIDs (`identityId`) de cualquier `@usuario` presente en
+/// [markdown] mediante `GET /tools/azure-devops/identidades` (si están
+/// disponibles) y devuelve el HTML listo para enviar a Azure DevOps con
+/// Markdown renderizado y menciones nativas `data-vss-mention`.
+Future<String> formatDevOpsCommentToHtml(
+  String markdown, {
+  String? project,
+  List<DevOpsUserMention> mentionUsers = const <DevOpsUserMention>[],
+}) async {
+  final trimmed = markdown.trim();
+  if (trimmed.isEmpty) return '';
+  if (trimmed.contains('@')) {
+    await DevOpsUserMentionService.instance.ensureIdentitiesForMentions(
+      trimmed,
+      project: project,
+      priorityUsers: mentionUsers,
+    );
+  }
+  return markdownToDevOpsHtml(trimmed, mentionUsers: mentionUsers);
+}
+
+String _injectDevOpsMentionsIntoHtml(
+  String html, {
+  List<DevOpsUserMention> mentionUsers = const <DevOpsUserMention>[],
+}) {
+  final tokens = DevOpsUserMentionService.instance.knownMentionTokens(
+    extraUsers: mentionUsers,
+  );
+  final regex = DevOpsUserMentionService.buildMentionHighlightRegex(tokens);
+  final fragment = html_parser.parseFragment(html);
+  var changed = false;
+
+  void walk(dom.Node parent) {
+    final children = List<dom.Node>.from(parent.nodes);
+    for (final child in children) {
+      if (child is dom.Element) {
+        final tag = child.localName?.toLowerCase() ?? '';
+        if (tag == 'code' || tag == 'pre' || tag == 'a') {
+          continue;
+        }
+        walk(child);
+      } else if (child is dom.Text && child.text.contains('@')) {
+        final raw = child.text;
+        final matches = regex.allMatches(raw).toList();
+        if (matches.isEmpty) continue;
+
+        final replacementNodes = <dom.Node>[];
+        var last = 0;
+        for (final m in matches) {
+          if (m.start > last) {
+            replacementNodes.add(dom.Text(raw.substring(last, m.start)));
+          }
+          final matchedText = raw.substring(m.start, m.end);
+          final resolved = DevOpsUserMentionService.instance.resolveMention(
+            matchedText,
+            priorityUsers: mentionUsers,
+          );
+          final identityId = resolved?.identityId?.trim() ?? '';
+          final label = resolved != null ? resolved.insertText : matchedText;
+
+          if (identityId.isNotEmpty) {
+            final anchor = dom.Element.tag('a')
+              ..attributes['href'] = '#'
+              ..attributes['data-vss-mention'] = 'version:2.0,$identityId'
+              ..text = label;
+            replacementNodes.add(anchor);
+          } else {
+            final strong = dom.Element.tag('strong')..text = label;
+            replacementNodes.add(strong);
+          }
+          last = m.end;
+        }
+        if (last < raw.length) {
+          replacementNodes.add(dom.Text(raw.substring(last)));
+        }
+
+        final idx = parent.nodes.indexOf(child);
+        if (idx >= 0) {
+          parent.nodes.removeAt(idx);
+          for (var i = 0; i < replacementNodes.length; i++) {
+            parent.nodes.insert(idx + i, replacementNodes[i]);
+          }
+          changed = true;
+        }
+      }
+    }
+  }
+
+  walk(fragment);
+  return changed ? fragment.outerHtml.trim() : html;
 }
 
 /// Detecta si [raw] contiene marcado HTML típico de Azure DevOps y lo convierte
@@ -1087,6 +1192,60 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
     );
   }
 
+  List<InlineSpan> _buildTextWithMentions(
+    String rawText, {
+    required TextStyle style,
+    required ColorScheme cs,
+    required bool isDark,
+    GestureRecognizer? recognizer,
+  }) {
+    if (!rawText.contains('@')) {
+      return [TextSpan(text: rawText, style: style, recognizer: recognizer)];
+    }
+    final tokens = DevOpsUserMentionService.instance.knownMentionTokens();
+    final regex = DevOpsUserMentionService.buildMentionHighlightRegex(tokens);
+    final matches = regex.allMatches(rawText).toList();
+    if (matches.isEmpty) {
+      return [TextSpan(text: rawText, style: style, recognizer: recognizer)];
+    }
+
+    final result = <InlineSpan>[];
+    var last = 0;
+    for (final m in matches) {
+      if (m.start > last) {
+        result.add(
+          TextSpan(
+            text: rawText.substring(last, m.start),
+            style: style,
+            recognizer: recognizer,
+          ),
+        );
+      }
+      final label = rawText.substring(m.start, m.end);
+      result.add(
+        WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: _DevOpsMentionBadge(
+            label: label,
+            fontSize: (style.fontSize ?? widget.fontSize) - 0.3,
+            isDark: isDark,
+          ),
+        ),
+      );
+      last = m.end;
+    }
+    if (last < rawText.length) {
+      result.add(
+        TextSpan(
+          text: rawText.substring(last),
+          style: style,
+          recognizer: recognizer,
+        ),
+      );
+    }
+    return result;
+  }
+
   List<InlineSpan> _buildInlineSpans(
     List<md.Node> nodes, {
     required TextStyle style,
@@ -1097,13 +1256,21 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
     final spans = <InlineSpan>[];
     for (final node in nodes) {
       if (node is md.Text) {
-        spans.add(
-          TextSpan(
-            text: _decodeBasicEntities(node.text),
-            style: style,
-            recognizer: recognizer,
-          ),
-        );
+        final decoded = _decodeBasicEntities(node.text);
+        if (recognizer != null) {
+          spans.add(
+            TextSpan(text: decoded, style: style, recognizer: recognizer),
+          );
+        } else {
+          spans.addAll(
+            _buildTextWithMentions(
+              decoded,
+              style: style,
+              cs: cs,
+              isDark: isDark,
+            ),
+          );
+        }
         continue;
       }
       if (node is! md.Element) continue;
@@ -1111,6 +1278,26 @@ class _DevOpsMarkdownViewState extends State<DevOpsMarkdownView> {
       switch (node.tag) {
         case 'strong':
         case 'b':
+          final strongText = _decodeBasicEntities(node.textContent).trim();
+          final onlyTextChildren = (node.children ?? const []).every(
+            (c) => c is md.Text,
+          );
+          if (onlyTextChildren &&
+              strongText.startsWith('@') &&
+              strongText.length > 1 &&
+              !strongText.contains('\n')) {
+            spans.add(
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: _DevOpsMentionBadge(
+                  label: strongText,
+                  fontSize: (style.fontSize ?? widget.fontSize) - 0.3,
+                  isDark: isDark,
+                ),
+              ),
+            );
+            break;
+          }
           spans.addAll(
             _buildInlineSpans(
               node.children ?? const [],
@@ -1779,5 +1966,49 @@ class _DevOpsInlineImageState extends State<_DevOpsInlineImage> {
     }
 
     return buildNetworkImage(null);
+  }
+}
+
+/// Pill visual de referencia `@usuario` al estilo nativo de Azure DevOps.
+class _DevOpsMentionBadge extends StatelessWidget {
+  final String label;
+  final double fontSize;
+  final bool isDark;
+
+  const _DevOpsMentionBadge({
+    required this.label,
+    required this.fontSize,
+    required this.isDark,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = isDark ? const Color(0xFF6CB8F6) : const Color(0xFF005A9E);
+    final bg = isDark
+        ? const Color(0xFF0078D4).withValues(alpha: 0.24)
+        : const Color(0xFFE5F1FB);
+    final border = isDark
+        ? const Color(0xFF6CB8F6).withValues(alpha: 0.35)
+        : const Color(0xFF0078D4).withValues(alpha: 0.28);
+
+    return Container(
+      key: ValueKey('devops_mention_badge_${label.toLowerCase()}'),
+      margin: const EdgeInsets.symmetric(horizontal: 1.5),
+      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: border, width: 0.7),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: fontSize,
+          fontWeight: FontWeight.w600,
+          color: fg,
+          height: 1.2,
+        ),
+      ),
+    );
   }
 }

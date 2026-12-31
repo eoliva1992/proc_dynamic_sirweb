@@ -39,7 +39,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(50, 50);
   Win32Window::Size size(1400, 800);
-  if (!window.Create(L"Procedimientos Dinámicos — SIRweb", origin, size)) {
+  if (!window.Create(L"Sirweb Studio", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

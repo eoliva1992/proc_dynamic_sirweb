@@ -58,7 +58,13 @@ import 'monaco_snippets.dart'
         buildMonacoPasteJs,
         installMonacoSnippetNavigator,
         jumpSnippetPlaceholder;
+import 'plsql_symbols.dart' show extractPlSqlVariableDataType;
 import 'plsql_tables.dart' show extractSqlTables;
+import 'plsql_variable_highlighter.dart'
+    show
+        applyPlSqlVariableHighlights,
+        applyPlSqlVariableThemeCss,
+        clearPlSqlVariableHighlights;
 import 'source_float_window.dart';
 import 'source_tab_controller.dart';
 import 'sql_executor/sql_dml_generator_dialog.dart';
@@ -337,6 +343,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   Timer? _debounce;
   Timer? _backendDebounce;
   Timer? _declareDebounce;
+  Timer? _varHighlightDebounce;
 
   // Multi-documento: un editor, múltiples modelos con undo stack independiente
   final Map<String, MonacoDocument> _docs = {};
@@ -664,6 +671,9 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
       widget.onDirtyChanged?.call(false);
     }
     widget.onCodeChanged?.call(proc.deTexto);
+    if (id == _activeProcId) {
+      _scheduleVariableHighlights(proc.deTexto, immediate: true);
+    }
   }
 
   @override
@@ -677,6 +687,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     _debounce?.cancel();
     _backendDebounce?.cancel();
     _declareDebounce?.cancel();
+    _varHighlightDebounce?.cancel();
     editorThemeStore.removeListener(_onEditorThemeChanged);
     editorCursorStore.removeListener(_onEditorCursorChanged);
     // MonacoEditor puede haber destruido el controller antes que este State,
@@ -835,6 +846,9 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     );
     final themeFuture = EditorThemeStore.defineAllThemes(ctrl)
         .then((_) => ctrl.setTheme(editorThemeStore.monacoTheme))
+        .then(
+          (_) => applyPlSqlVariableThemeCss(ctrl, editorThemeStore.currentMeta),
+        )
         .catchError((_) {});
 
     final draft = await draftFuture;
@@ -849,6 +863,16 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     _docs[proc.cdProcedimiento] = doc;
     await ctrl.activateDocument(doc);
     await themeFuture;
+    if (proc.inConfiguracion != 'J') {
+      unawaited(
+        applyPlSqlVariableHighlights(
+          ctrl,
+          text,
+          modelUri: _uriFor(proc).toString(),
+          dynamicVarDescriptions: _dynamicVarDescriptions(),
+        ).catchError((_) {}),
+      );
+    }
 
     // Cachear el texto completo antes del primer keystroke para que outline y
     // completions funcionen desde el arranque, y reportarlo para que
@@ -1122,7 +1146,12 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     _variablesReaction = reaction(
       (_) => procedimientosProvider.variablesDinamicas.toList(),
       (_) {
-        if (_ctrl != null) _registerVariableCompletions();
+        if (_ctrl != null) {
+          _registerVariableCompletions();
+          if (!_isActiveJs && _editorFullText.isNotEmpty) {
+            _scheduleVariableHighlights(_editorFullText);
+          }
+        }
       },
     );
 
@@ -1661,6 +1690,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     // inConfiguracion puede diferir del procedimiento anterior — actualizar completions
     _registerVariableCompletions();
     _scheduleCheck(proc.deTexto);
+    _scheduleVariableHighlights(_editorFullText, immediate: true);
   }
 
   Future<void> _closeDoc(Procedimiento proc) async {
@@ -2326,11 +2356,18 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
   }
 
   void _onEditorThemeChanged() {
-    unawaited(_withCtrl((ctrl) => ctrl.setTheme(editorThemeStore.monacoTheme)));
+    final meta = editorThemeStore.currentMeta;
+    unawaited(
+      _withCtrl((ctrl) async {
+        await ctrl.setTheme(editorThemeStore.monacoTheme);
+        await applyPlSqlVariableThemeCss(ctrl, meta);
+      }),
+    );
     if (_ctrl2 != null) {
       unawaited(
         EditorThemeStore.defineAllThemes(_ctrl2!)
             .then((_) => _ctrl2!.setTheme(editorThemeStore.monacoTheme))
+            .then((_) => applyPlSqlVariableThemeCss(_ctrl2!, meta))
             .catchError((_) {}),
       );
     }
@@ -2423,6 +2460,7 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
         CompletionItem(
           label: item.name,
           kind: CompletionItemKind.variable,
+          detail: item.dataType,
           insertText: item.name,
           sortText: '0${item.name}',
         ),
@@ -2780,11 +2818,77 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
     }
     _scheduleCheck(code);
     _scheduleDeclareVarCompletions();
+    _scheduleVariableHighlights(code);
     _scheduleDraftSave(id, code);
     if (_showOutline) {
       compute(_parseOutlineItems, code).then((items) {
         if (mounted) setState(() => _outlineItems = items);
       });
+    }
+  }
+
+  Map<String, String> _dynamicVarDescriptions() {
+    final map = <String, String>{};
+    for (final v in _filteredVariables()) {
+      final key = v.cdVariable.trim().toUpperCase();
+      final desc = v.deVariable.trim();
+      if (key.isNotEmpty && desc.isNotEmpty) {
+        map[key] = desc;
+      }
+    }
+    return map;
+  }
+
+  String _activeModelUri() {
+    final proc = _openProcs.firstWhere(
+      (p) => p.cdProcedimiento == _activeProcId,
+      orElse: () => widget.procedimiento,
+    );
+    return _uriFor(proc).toString();
+  }
+
+  void _scheduleVariableHighlights(String code, {bool immediate = false}) {
+    _varHighlightDebounce?.cancel();
+    void run() {
+      if (_disposed || !mounted) return;
+      final uri = _activeModelUri();
+      if (_isActiveJs) {
+        unawaited(
+          _withCtrl(
+            (ctrl) => clearPlSqlVariableHighlights(ctrl, modelUri: uri),
+          ),
+        );
+        if (_ctrl2 != null) {
+          unawaited(clearPlSqlVariableHighlights(_ctrl2!).catchError((_) {}));
+        }
+        return;
+      }
+      final descriptions = _dynamicVarDescriptions();
+      unawaited(
+        _withCtrl(
+          (ctrl) => applyPlSqlVariableHighlights(
+            ctrl,
+            code,
+            modelUri: uri,
+            dynamicVarDescriptions: descriptions,
+          ),
+        ),
+      );
+      if (_ctrl2 != null) {
+        unawaited(
+          applyPlSqlVariableHighlights(
+            _ctrl2!,
+            code,
+            dynamicVarDescriptions: descriptions,
+          ).catchError((_) {}),
+        );
+      }
+    }
+
+    if (immediate) {
+      run();
+    } else {
+      _varHighlightDebounce = Timer(const Duration(milliseconds: 350), run);
     }
   }
 
@@ -2815,6 +2919,9 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
       try {
         await _withCtrl((_) => doc.setText(proc.deTexto));
       } finally {
+        if (procId == _activeProcId) {
+          _scheduleVariableHighlights(proc.deTexto, immediate: true);
+        }
         _suppressContentChanged = false;
       }
     }
@@ -3063,11 +3170,6 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
                                           ? RenderWhitespace.all
                                           : RenderWhitespace.none,
                                       tabSize: 2,
-                                      bracketPairColorization:
-                                          _bracketPairColorization,
-                                      stickyScroll: MonacoStickyScroll(
-                                        enabled: _stickyScroll,
-                                      ),
                                       folding: _folding,
                                       readOnly: _readOnly,
                                       smoothScrolling: _smoothScrolling,
@@ -3094,12 +3196,29 @@ class _CodeEditorPanelState extends State<CodeEditorPanel> {
                                     ),
                                     onReady: (ctrl) {
                                       _ctrl2 = ctrl;
+                                      final meta = editorThemeStore.currentMeta;
                                       EditorThemeStore.defineAllThemes(ctrl)
                                           .then(
                                             (_) => ctrl.setTheme(
                                               editorThemeStore.monacoTheme,
                                             ),
                                           )
+                                          .then(
+                                            (_) => applyPlSqlVariableThemeCss(
+                                              ctrl,
+                                              meta,
+                                            ),
+                                          )
+                                          .then((_) {
+                                            if (!_isActiveJs && mounted) {
+                                              return applyPlSqlVariableHighlights(
+                                                ctrl,
+                                                _editorFullText,
+                                                dynamicVarDescriptions:
+                                                    _dynamicVarDescriptions(),
+                                              );
+                                            }
+                                          })
                                           .catchError((_) {});
                                     },
                                     onContentChanged: (text) {

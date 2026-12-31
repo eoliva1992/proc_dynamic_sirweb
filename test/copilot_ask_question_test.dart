@@ -329,37 +329,39 @@ Texto normal.
     );
 
     test(
-      'buildSlashCommandPrompt conserva /find en la primera línea e inyecta protocolo de 2 campos sin suprimir Campo 2',
+      'buildSlashCommandPrompt conserva /find sin hardcodear preguntas ni opciones del skill',
       () {
         final prompt = WorkItemCopilotContextBuilder.buildSlashCommandPrompt(
           '  /find -az:wi 456  ',
-          databaseEnv: 'QA',
+          databaseEnv: 'Demo',
         );
 
         expect(prompt.startsWith('/find -az:wi 456\n'), isTrue);
         expect(prompt, contains('copilot-ask-question'));
         expect(prompt, contains('ask_user'));
-        expect(prompt, contains('Campo 1'));
-        expect(prompt, contains('Campo 2'));
-        expect(prompt, contains('Base de datos del analisis'));
-        expect(prompt, contains('"QA"'));
+        expect(prompt, contains('Demo'));
+        expect(prompt, contains('TODAS las opciones'));
         expect(
           prompt,
-          isNot(contains('sin volver a preguntar el ambiente de BD')),
+          isNot(contains('FORMULARIO INTERACTIVO OBLIGATORIO DE /find')),
         );
+        expect(prompt, isNot(contains('"QA", "DESA" y "Replica"')));
       },
     );
 
     test(
-      'buildSlashCommandPrompt mantiene inyección directa de BD para otros comandos slash',
+      'buildSlashCommandPrompt pasa preferencia neutra de BD para otros comandos slash',
       () {
         final prompt = WorkItemCopilotContextBuilder.buildSlashCommandPrompt(
           '/analizar -az:wi 456',
           databaseEnv: 'DESA',
         );
 
-        expect(prompt, contains('Ambiente BD preseleccionado: DESA'));
-        expect(prompt, contains('sin volver a preguntar el ambiente de BD'));
+        expect(
+          prompt,
+          contains('Preferencia de ambiente BD del usuario: DESA'),
+        );
+        expect(prompt, contains('usa DESA directamente'));
       },
     );
 

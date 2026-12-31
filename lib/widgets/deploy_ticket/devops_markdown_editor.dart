@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/clipboard_image_service.dart';
+import '../../services/devops_user_mention_service.dart';
 import '../app_toast.dart';
 import 'devops_markdown_view.dart';
 
@@ -44,6 +46,8 @@ class DevOpsMarkdownEditor extends StatefulWidget {
   final VoidCallback? onSubmitShortcut;
   final DevOpsImageUploader? onUploadImage;
   final DevOpsLocalImageResolver? localImageResolver;
+  final List<DevOpsUserMention> mentionUsers;
+  final bool enableMentions;
   final Key? textFieldKey;
   final Widget? footer;
 
@@ -70,6 +74,8 @@ class DevOpsMarkdownEditor extends StatefulWidget {
     this.onSubmitShortcut,
     this.onUploadImage,
     this.localImageResolver,
+    this.mentionUsers = const <DevOpsUserMention>[],
+    this.enableMentions = true,
     this.textFieldKey,
     this.footer,
   });
@@ -171,6 +177,13 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   FocusNode? _ownedFocusNode;
   final GlobalKey _emojiBtnKey = GlobalKey();
   OverlayEntry? _emojiOverlayEntry;
+  final LayerLink _mentionLayerLink = LayerLink();
+  final Object _mentionTapGroupId = Object();
+  OverlayEntry? _mentionOverlayEntry;
+  int _mentionHighlightIndex = 0;
+  final Set<String> _insertedMentionTokens = <String>{};
+  late _MentionHighlightTextController _displayController;
+  bool _syncingControllers = false;
   FocusNode get _effectiveFocusNode =>
       widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
 
@@ -183,14 +196,30 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
   bool get _isProcessingImage => _readingClipboard || _uploadingImage;
 
+  List<String> _resolveMentionTokensForHighlight() {
+    if (!widget.enableMentions) return const <String>[];
+    return DevOpsUserMentionService.instance.knownMentionTokens(
+      extraUsers: widget.mentionUsers,
+      extraTokens: _insertedMentionTokens,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
+    _displayController = _MentionHighlightTextController(
+      initialValue: widget.controller.value,
+      mentionTokensProvider: _resolveMentionTokensForHighlight,
+    );
+    _displayController.addListener(_handleDisplayControllerChange);
     _previewMode =
         widget.startInPreviewWhenNotEmpty &&
         widget.controller.text.trim().isNotEmpty;
     _effectiveFocusNode.addListener(_handleFocusChange);
     widget.controller.addListener(_handleTextChange);
+    if (widget.enableMentions) {
+      unawaited(DevOpsUserMentionService.instance.ensureRecentLoaded());
+    }
   }
 
   @override
@@ -199,6 +228,9 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_handleTextChange);
       widget.controller.addListener(_handleTextChange);
+      _syncingControllers = true;
+      _displayController.value = widget.controller.value;
+      _syncingControllers = false;
     }
     if (oldWidget.focusNode != widget.focusNode) {
       (oldWidget.focusNode ?? _ownedFocusNode)?.removeListener(
@@ -208,23 +240,463 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     }
   }
 
+  void _handleDisplayControllerChange() {
+    if (_syncingControllers) return;
+    if (widget.controller.value != _displayController.value) {
+      _syncingControllers = true;
+      widget.controller.value = _displayController.value;
+      _syncingControllers = false;
+    }
+  }
+
   void _handleFocusChange() {
     if (!mounted) return;
     setState(() => _focused = _effectiveFocusNode.hasFocus);
+    if (!_effectiveFocusNode.hasFocus) {
+      _removeMentionOverlay();
+    } else {
+      _syncMentionOverlay();
+    }
   }
 
   void _handleTextChange() {
     if (!mounted) return;
+    if (!_syncingControllers &&
+        _displayController.value != widget.controller.value) {
+      _syncingControllers = true;
+      _displayController.value = widget.controller.value;
+      _syncingControllers = false;
+    }
     setState(() {});
+    if (_effectiveFocusNode.hasFocus && !_previewMode) {
+      _syncMentionOverlay();
+    }
   }
 
   @override
   void dispose() {
     _removeEmojiOverlay();
+    _removeMentionOverlay();
     _effectiveFocusNode.removeListener(_handleFocusChange);
     _ownedFocusNode?.dispose();
     widget.controller.removeListener(_handleTextChange);
+    _displayController.removeListener(_handleDisplayControllerChange);
+    _displayController.dispose();
     super.dispose();
+  }
+
+  // ── Autocompletado de menciones @usuario ─────────────────────────────────
+
+  ({int start, int end, String query})? _activeMentionSegment() {
+    if (!widget.enableMentions || _previewMode) return null;
+    final text = widget.controller.text;
+    final sel = widget.controller.selection;
+    final cursor =
+        sel.isValid && sel.baseOffset >= 0 && sel.baseOffset <= text.length
+        ? sel.baseOffset
+        : text.length;
+    final beforeCursor = text.substring(0, cursor);
+    final atIdx = beforeCursor.lastIndexOf('@');
+    if (atIdx < 0) return null;
+
+    // No disparar dentro de un correo electrónico (p. ej. user@dominio.com)
+    if (atIdx > 0) {
+      final prevChar = beforeCursor[atIdx - 1];
+      if (!RegExp(r'[\s\(\[\{\>\,\;\:\-\/]').hasMatch(prevChar)) {
+        return null;
+      }
+    }
+
+    final query = beforeCursor.substring(atIdx + 1);
+    if (query.contains('\n') ||
+        query.contains('\r') ||
+        query.length > 40 ||
+        query.endsWith(' ') ||
+        query.endsWith('\t')) {
+      return null;
+    }
+    // Permitir hasta un espacio interno mientras se escribe nombre + apellido
+    if (RegExp(r'\s{2,}').hasMatch(query)) return null;
+    return (start: atIdx, end: cursor, query: query);
+  }
+
+  List<DevOpsUserMention> _currentMentionSuggestions(String query) {
+    return DevOpsUserMentionService.instance.suggest(
+      query,
+      priorityUsers: widget.mentionUsers,
+      limit: 8,
+    );
+  }
+
+  void _removeMentionOverlay() {
+    _mentionOverlayEntry?.remove();
+    _mentionOverlayEntry = null;
+    _mentionHighlightIndex = 0;
+  }
+
+  void _syncMentionOverlay() {
+    if (!mounted || !widget.enableMentions || _previewMode) {
+      _removeMentionOverlay();
+      return;
+    }
+    final seg = _activeMentionSegment();
+    if (seg == null) {
+      _removeMentionOverlay();
+      return;
+    }
+    final suggestions = _currentMentionSuggestions(seg.query);
+    if (suggestions.isEmpty) {
+      _removeMentionOverlay();
+      return;
+    }
+    if (_mentionHighlightIndex >= suggestions.length) {
+      _mentionHighlightIndex = 0;
+    }
+    if (_mentionOverlayEntry != null) {
+      _mentionOverlayEntry!.markNeedsBuild();
+      return;
+    }
+
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+
+    _mentionOverlayEntry = OverlayEntry(
+      builder: (overlayContext) {
+        final activeSeg = _activeMentionSegment();
+        if (activeSeg == null) return const SizedBox.shrink();
+        final items = _currentMentionSuggestions(activeSeg.query);
+        if (items.isEmpty) return const SizedBox.shrink();
+
+        final cs = Theme.of(overlayContext).colorScheme;
+        final isDark = Theme.of(overlayContext).brightness == Brightness.dark;
+        final safeIdx = _mentionHighlightIndex.clamp(0, items.length - 1);
+
+        return Positioned(
+          width: 295,
+          child: CompositedTransformFollower(
+            link: _mentionLayerLink,
+            showWhenUnlinked: false,
+            targetAnchor: Alignment.bottomLeft,
+            followerAnchor: Alignment.topLeft,
+            offset: const Offset(10, 4),
+            child: TextFieldTapRegion(
+              child: TapRegion(
+                groupId: _mentionTapGroupId,
+                onTapOutside: (_) => _removeMentionOverlay(),
+                child: Material(
+                  key: const ValueKey('devops_md_mention_popover'),
+                  elevation: 8,
+                  color: isDark ? cs.surfaceContainerHigh : cs.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  clipBehavior: Clip.antiAlias,
+                  child: Container(
+                    constraints: const BoxConstraints(maxHeight: 230),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 6, 10, 5),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.alternate_email_rounded,
+                                size: 13,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  'Mencionar usuario (Enter o clic)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Divider(
+                          height: 1,
+                          color: cs.outlineVariant.withValues(alpha: 0.4),
+                        ),
+                        Flexible(
+                          child: ListView.builder(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            shrinkWrap: true,
+                            itemCount: items.length,
+                            itemBuilder: (_, idx) {
+                              final user = items[idx];
+                              final highlighted = idx == safeIdx;
+                              return InkWell(
+                                key: ValueKey(
+                                  'devops_md_mention_opt_${user.identityKey}',
+                                ),
+                                onTap: () => _applyMentionSuggestion(user),
+                                onHover: (hovered) {
+                                  if (hovered &&
+                                      _mentionHighlightIndex != idx) {
+                                    _mentionHighlightIndex = idx;
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                          if (mounted) {
+                                            _mentionOverlayEntry
+                                                ?.markNeedsBuild();
+                                          }
+                                        });
+                                  }
+                                },
+                                child: Container(
+                                  color: highlighted
+                                      ? cs.primary.withValues(
+                                          alpha: isDark ? 0.18 : 0.10,
+                                        )
+                                      : Colors.transparent,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      CircleAvatar(
+                                        radius: 11,
+                                        backgroundColor: cs.primary.withValues(
+                                          alpha: 0.16,
+                                        ),
+                                        child: Text(
+                                          user.displayName.isNotEmpty
+                                              ? user.displayName[0]
+                                                    .toUpperCase()
+                                              : '@',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: cs.primary,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    user.displayName,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: cs.onSurface,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (user.roleHint != null &&
+                                                    user
+                                                        .roleHint!
+                                                        .isNotEmpty) ...[
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    user.roleHint!,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 9.8,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: cs.primary,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            if (user.email != null &&
+                                                user.email != user.displayName)
+                                              Text(
+                                                user.email!,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 10.5,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    overlay.insert(_mentionOverlayEntry!);
+  }
+
+  void _applyMentionSuggestion(DevOpsUserMention user) {
+    final seg = _activeMentionSegment();
+    final text = widget.controller.text;
+    final insertion = '${user.insertText} ';
+    final String updated;
+    final int nextOffset;
+
+    if (seg != null) {
+      updated = text.replaceRange(seg.start, seg.end, insertion);
+      nextOffset = seg.start + insertion.length;
+    } else {
+      final sel = widget.controller.selection;
+      final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+      final end = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+      updated = text.replaceRange(start, end, insertion);
+      nextOffset = start + insertion.length;
+    }
+
+    _insertedMentionTokens.add(user.insertText);
+    _removeMentionOverlay();
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+    widget.onChanged?.call();
+    unawaited(DevOpsUserMentionService.instance.rememberMention(user));
+    _effectiveFocusNode.requestFocus();
+  }
+
+  /// Inserta al final del comentario a las personas participantes del ticket
+  /// (`widget.mentionUsers`) como referencias `@Nombre`, excluyendo al usuario
+  /// autenticado actual cuando hay otros participantes y evitando duplicados.
+  void _quickMentionTicketParticipants() {
+    if (widget.mentionUsers.isEmpty) return;
+    if (_previewMode) {
+      _enterEditMode();
+    }
+
+    final others = widget.mentionUsers
+        .where((u) => !DevOpsUserMentionService.isCurrentAuthUser(u))
+        .toList();
+    final candidates = others.isNotEmpty ? others : widget.mentionUsers;
+
+    final currentText = widget.controller.text;
+    final currentLower = currentText.toLowerCase();
+    final toAppend = <String>[];
+    final seen = <String>{};
+
+    for (final user in candidates) {
+      final token = user.insertText;
+      final tokenLower = token.toLowerCase();
+      if (!seen.add(tokenLower)) continue;
+      if (currentLower.contains(tokenLower)) continue;
+      toAppend.add(token);
+      _insertedMentionTokens.add(token);
+      unawaited(DevOpsUserMentionService.instance.rememberMention(user));
+    }
+
+    if (toAppend.isEmpty) {
+      AppToast.info(
+        'Todas las personas del ticket ya están mencionadas en el comentario.',
+      );
+      _effectiveFocusNode.requestFocus();
+      return;
+    }
+
+    final suffix = '${toAppend.join(' ')} ';
+    final trimmedEnd = currentText.trimRight();
+    final updated = trimmedEnd.isEmpty ? suffix : '$trimmedEnd\n$suffix';
+
+    _removeMentionOverlay();
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: updated.length),
+    );
+    widget.onChanged?.call();
+    _effectiveFocusNode.requestFocus();
+  }
+
+  void _triggerMentionFromToolbar() {
+    if (_previewMode) {
+      _enterEditMode();
+    }
+    final text = widget.controller.text;
+    final sel = widget.controller.selection;
+    final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+    final end = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+    final needsSpace = start > 0 && !RegExp(r'\s').hasMatch(text[start - 1]);
+    final prefix = needsSpace ? ' @' : '@';
+    final updated = text.replaceRange(start, end, prefix);
+    final nextOffset = start + prefix.length;
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+    widget.onChanged?.call();
+    _effectiveFocusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncMentionOverlay();
+    });
+  }
+
+  KeyEventResult _handleMentionKeyEvent(FocusNode node, KeyEvent event) {
+    if (_mentionOverlayEntry == null || event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final seg = _activeMentionSegment();
+    final items = seg != null
+        ? _currentMentionSuggestions(seg.query)
+        : const <DevOpsUserMention>[];
+
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      _removeMentionOverlay();
+      return KeyEventResult.handled;
+    }
+    if (items.isEmpty) return KeyEventResult.ignored;
+
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      _mentionHighlightIndex = (_mentionHighlightIndex + 1) % items.length;
+      _mentionOverlayEntry?.markNeedsBuild();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      _mentionHighlightIndex =
+          (_mentionHighlightIndex - 1 + items.length) % items.length;
+      _mentionOverlayEntry?.markNeedsBuild();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.tab) {
+      final idx = _mentionHighlightIndex.clamp(0, items.length - 1);
+      _applyMentionSuggestion(items[idx]);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _enterEditMode() {
@@ -461,10 +933,11 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
       _removeEmojiOverlay();
       return;
     }
+    Tooltip.dismissAllToolTips();
 
     final btnContext = _emojiBtnKey.currentContext;
     if (btnContext == null) return;
-    final overlayState = Overlay.maybeOf(context);
+    final overlayState = Overlay.maybeOf(context, rootOverlay: true);
     final overlayBox = overlayState?.context.findRenderObject() as RenderBox?;
     final btnBox = btnContext.findRenderObject() as RenderBox?;
     if (overlayState == null || overlayBox == null || btnBox == null) return;
@@ -669,7 +1142,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
       Widget editorField = TextField(
         key: widget.textFieldKey,
-        controller: widget.controller,
+        controller: _displayController,
         focusNode: _effectiveFocusNode,
         minLines: widget.fillAvailableHeight ? null : widget.minLines,
         maxLines: widget.fillAvailableHeight ? null : widget.maxLines,
@@ -709,8 +1182,26 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
         );
       }
 
-      if (shortcuts.isEmpty) return editorField;
-      return CallbackShortcuts(bindings: shortcuts, child: editorField);
+      if (shortcuts.isEmpty) {
+        // continuar
+      } else {
+        editorField = CallbackShortcuts(
+          bindings: shortcuts,
+          child: editorField,
+        );
+      }
+
+      if (widget.enableMentions) {
+        editorField = Focus(
+          skipTraversal: true,
+          onKeyEvent: _handleMentionKeyEvent,
+          child: CompositedTransformTarget(
+            link: _mentionLayerLink,
+            child: TapRegion(groupId: _mentionTapGroupId, child: editorField),
+          ),
+        );
+      }
+      return editorField;
     }
 
     final editorCard = AnimatedContainer(
@@ -1062,6 +1553,24 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                                     ? null
                                     : _pickAndInsertImage,
                               ),
+                              if (widget.enableMentions)
+                                _MarkdownToolbarBtn(
+                                  key: const ValueKey('devops_md_mention_btn'),
+                                  icon: Icons.alternate_email_rounded,
+                                  tooltip: 'Mencionar usuario (@usuario)',
+                                  onTap: _triggerMentionFromToolbar,
+                                ),
+                              if (widget.enableMentions &&
+                                  widget.mentionUsers.isNotEmpty)
+                                _MarkdownToolbarBtn(
+                                  key: const ValueKey(
+                                    'devops_md_quick_mention_all_btn',
+                                  ),
+                                  icon: Icons.group_add_outlined,
+                                  tooltip:
+                                      'Mención rápida: agregar personas del ticket al final',
+                                  onTap: _quickMentionTicketParticipants,
+                                ),
                               _buildEmojiPickerButton(context, isDark),
                             ],
                           ),
@@ -1267,6 +1776,7 @@ class _MarkdownToolbarBtn extends StatelessWidget {
   final VoidCallback? onTap;
 
   const _MarkdownToolbarBtn({
+    super.key,
     required this.icon,
     required this.tooltip,
     required this.onTap,
@@ -1292,5 +1802,71 @@ class _MarkdownToolbarBtn extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Controlador de texto interno que resalta las menciones `@usuario` dentro del
+/// `TextField` con el mismo estilo azul de referencia de Azure DevOps.
+class _MentionHighlightTextController extends TextEditingController {
+  final List<String> Function() mentionTokensProvider;
+
+  _MentionHighlightTextController({
+    required TextEditingValue initialValue,
+    required this.mentionTokensProvider,
+  }) : super.fromValue(initialValue);
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final text = value.text;
+    if (!text.contains('@')) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+
+    final tokens = mentionTokensProvider();
+    final regex = DevOpsUserMentionService.buildMentionHighlightRegex(tokens);
+    final matches = regex.allMatches(text).toList();
+    if (matches.isEmpty) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final mentionStyle = (style ?? const TextStyle()).copyWith(
+      color: isDark ? const Color(0xFF6CB8F6) : const Color(0xFF005A9E),
+      fontWeight: FontWeight.w600,
+      backgroundColor: isDark
+          ? const Color(0xFF0078D4).withValues(alpha: 0.24)
+          : const Color(0xFFE5F1FB),
+    );
+
+    final children = <InlineSpan>[];
+    var last = 0;
+    for (final m in matches) {
+      if (m.start > last) {
+        children.add(
+          TextSpan(text: text.substring(last, m.start), style: style),
+        );
+      }
+      children.add(
+        TextSpan(text: text.substring(m.start, m.end), style: mentionStyle),
+      );
+      last = m.end;
+    }
+    if (last < text.length) {
+      children.add(TextSpan(text: text.substring(last), style: style));
+    }
+
+    return TextSpan(style: style, children: children);
   }
 }

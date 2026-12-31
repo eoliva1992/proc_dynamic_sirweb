@@ -52,10 +52,12 @@ Reglas para `copilot-ask-question`:
   /// que viajan directamente dentro del flag `-p` (ya que Copilot CLI ignora
   /// `stdin` cuando se pasa `-p`).
   static const String compactSlashAskQuestionHint =
-      'Nota UI: si el skill requiere preguntar o confirmar con el usuario '
-      '(en lugar de ask_user, nunca menciones que ask_user no esta disponible), '
-      'emite al final un bloque cercado ```copilot-ask-question con JSON '
-      '{"questions":[{"header":"...","question":"...","multiSelect":false,'
+      'Nota UI: si el skill, agente u orquestador requiere preguntar o confirmar '
+      'con el usuario (en lugar de ask_user, nunca menciones que ask_user no '
+      'esta disponible), emite al final un bloque cercado ```copilot-ask-question '
+      'respetando fielmente TODAS las preguntas, textos y opciones definidas en '
+      'el archivo del skill/agente (sin omitir ni reemplazar ninguna opcion) con '
+      'JSON {"questions":[{"header":"...","question":"...","multiSelect":false,'
       '"allowFreeformInput":true,"options":[{"label":"...","description":"...",'
       '"recommended":true}]}]}.';
 
@@ -84,10 +86,11 @@ Reglas para `copilot-ask-question`:
   }
 
   /// Envuelve un comando slash (por ejemplo `/find -az:wi 123`) conservando el
-  /// comando al inicio y adjuntando el ambiente DB preseleccionado (si existe),
+  /// comando al inicio y adjuntando la preferencia de ambiente BD (si existe),
   /// la prioridad de motor MCP (`Sirweb-MCP-Server`), el aprendizaje previo
   /// recuperado de `.copilot-memory/` y la instrucción compacta del protocolo
-  /// `copilot-ask-question`.
+  /// `copilot-ask-question`, sin hardcodear preguntas ni opciones de ningún
+  /// skill, agente u orquestador.
   static String buildSlashCommandPrompt(
     String slashCommand, {
     String? memorySection,
@@ -98,32 +101,14 @@ Reglas para `copilot-ask-question`:
     final cmd = slashCommand.trim();
     final parts = <String>[cmd];
     final db = databaseEnv?.trim() ?? '';
-    final isFindCommand = RegExp(
-      r'^/find(?:\s|$)',
-      caseSensitive: false,
-    ).hasMatch(cmd);
 
-    if (isFindCommand) {
-      final recommendedDb = db.isNotEmpty ? db : 'QA';
+    if (db.isNotEmpty) {
       parts.add(
-        'FORMULARIO INTERACTIVO OBLIGATORIO DE /find: justo despues del resumen '
-        'tecnico del Work Item, emite UN UNICO bloque cercado '
-        '```copilot-ask-question con DOS preguntas juntas en "questions" '
-        '(nunca en texto plano y NUNCA omitas el Campo 2):\n'
-        '- Campo 1 (header "Confirmacion de analisis"): '
-        '"¿Deseas que proceda a buscar la causa raiz y la solucion de este ticket?" '
-        'con opciones "Si, buscar causa raiz y solucion" (recommended: true) y '
-        '"No, solo el resumen".\n'
-        '- Campo 2 (header "Base de datos del analisis"): '
-        '"¿En que base de datos deseas realizar el analisis?" con opciones '
-        '"QA", "DESA" y "Replica", marcando "$recommendedDb" con '
-        '"recommended": true.',
-      );
-    } else if (db.isNotEmpty) {
-      parts.add(
-        'Ambiente BD preseleccionado: $db (solo lectura). '
-        'Usa $db directamente sin volver a preguntar el ambiente de BD y '
-        'optimiza consultas MCP para responder rapido en pocos pasos.',
+        'Preferencia de ambiente BD del usuario: $db (solo lectura). '
+        'Si el skill/agente define una pregunta de seleccion de base de datos, '
+        'conserva TODAS las opciones declaradas en el archivo del skill y marca '
+        '"$db" con "recommended": true. Si el skill/agente no pide elegir base '
+        'de datos, usa $db directamente.',
       );
     }
     if (prioritizeSirwebMcp) {

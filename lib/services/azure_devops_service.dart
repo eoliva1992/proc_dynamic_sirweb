@@ -47,6 +47,10 @@ class AzureDevOpsService {
   final Map<String, Future<List<AzureDevOpsWorkItemTypeOption>>>
   _inFlightTypesRequests = {};
 
+  /// Caché en memoria de identidades de Azure DevOps (GUID + nombre + correo)
+  /// por `(project, query)` para menciones reales `data-vss-mention`.
+  final Map<String, List<Map<String, String?>>> _identitiesCache = {};
+
   /// Permite inyectar un cliente HTTP en pruebas unitarias.
   static void setHttpClientForTesting(http.Client? client) {
     _overrideClient = client;
@@ -62,6 +66,7 @@ class AzureDevOpsService {
     _inFlightStatesRequests.clear();
     _workItemTypesByProjectCache.clear();
     _inFlightTypesRequests.clear();
+    _identitiesCache.clear();
   }
 
   static String _normalizeWorkItemTypeKey(String? workItemType) =>
@@ -77,6 +82,21 @@ class AzureDevOpsService {
     final key = _normalizeWorkItemTypeKey(workItemType);
     if (key.isEmpty) return null;
     return _metadataByTypeCache[key];
+  }
+
+  /// Retorna los metadatos cacheados estrictamente para la pareja
+  /// `(project, workItemType)`, sin cruzar proyectos distintos.
+  AzureDevOpsWorkItemTypeMetadata? getCachedMetadataForProjectAndType({
+    required String? project,
+    required String? workItemType,
+  }) {
+    final cleanProject = project?.trim() ?? '';
+    final cleanType = workItemType?.trim() ?? '';
+    if (cleanProject.isEmpty || cleanType.isEmpty) return null;
+    return _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
+      cleanProject,
+      cleanType,
+    )];
   }
 
   /// Precarga en paralelo los metadatos de cada `workItemType` distinto que
@@ -369,6 +389,27 @@ class AzureDevOpsService {
           : <String, dynamic>{};
       return AzureDevOpsWorkItemDetail.fromJson(map);
     }, contexto: 'obtener detalle Work Item #$workItemId');
+  }
+
+  /// `GET /tools/azure-devops/workitems/{workItemId}/historial?top=100`
+  Future<AzureDevOpsWorkItemHistoryResult> getWorkItemHistory(
+    int workItemId, {
+    int top = 100,
+  }) async {
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final uri = Uri.parse(
+        '$base/workitems/$workItemId/historial',
+      ).replace(queryParameters: {'top': top.toString()});
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: true);
+
+      return AzureDevOpsWorkItemHistoryResult.fromJson(
+        data,
+        workItemId: workItemId,
+      );
+    }, contexto: 'obtener historial Work Item #$workItemId');
   }
 
   // ── 3.4. Listar Work Items candidatos a pase (WIQL) ──────────────────────
@@ -770,8 +811,9 @@ class AzureDevOpsService {
 
   /// `GET /tools/azure-devops/workitems/{workItemId}/metadata`
   Future<AzureDevOpsWorkItemTypeMetadata> getWorkItemMetadata(
-    int workItemId,
-  ) async {
+    int workItemId, {
+    String? fallbackProject,
+  }) async {
     return SirwebService.guardRequest(() async {
       final base = await getBaseUrl();
       final uri = Uri.parse('$base/workitems/$workItemId/metadata');
@@ -786,11 +828,16 @@ class AzureDevOpsService {
       final typeKey = _normalizeWorkItemTypeKey(metadata.workItemType);
       if (typeKey.isNotEmpty) {
         _metadataByTypeCache[typeKey] = metadata;
-        _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
-              metadata.project,
-              metadata.workItemType,
-            )] =
-            metadata;
+        final resolvedProject = metadata.project.trim().isNotEmpty
+            ? metadata.project
+            : (fallbackProject?.trim() ?? '');
+        if (resolvedProject.isNotEmpty) {
+          _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
+                resolvedProject,
+                metadata.workItemType,
+              )] =
+              metadata;
+        }
       }
       return metadata;
     }, contexto: 'obtener metadatos Work Item #$workItemId');
@@ -1221,6 +1268,115 @@ class AzureDevOpsService {
     }
     return merged.values.toList();
   }
+
+  /// `GET /tools/azure-devops/identidades?query=...&project=...&top=...`
+  ///
+  /// Busca usuarios/identidades de Azure DevOps devolviendo `id` (GUID),
+  /// `displayName` y `email`/`uniqueName` para construir menciones reales
+  /// (`data-vss-mention="version:2.0,{id}"`).
+  Future<List<Map<String, String?>>> searchIdentities({
+    String? query,
+    String? project,
+    int top = 10,
+    bool forceRefresh = false,
+  }) async {
+    final cleanQuery = query?.trim() ?? '';
+    final cleanProject = project?.trim() ?? '';
+    final cacheKey =
+        '${cleanProject.toLowerCase()}::${cleanQuery.toLowerCase()}::$top';
+    if (!forceRefresh && _identitiesCache.containsKey(cacheKey)) {
+      return _identitiesCache[cacheKey]!;
+    }
+
+    return SirwebService.guardRequest(() async {
+      final base = await getBaseUrl();
+      final params = <String, String>{'top': top.clamp(1, 25).toString()};
+      if (cleanQuery.isNotEmpty) {
+        params['query'] = cleanQuery;
+      }
+      if (cleanProject.isNotEmpty) {
+        params['project'] = cleanProject;
+      }
+      final uri = Uri.parse(
+        '$base/identidades',
+      ).replace(queryParameters: params);
+      final headers = await _buildHeaders();
+      final response = await _client.get(uri, headers: headers);
+      final data = _parseToolResult(response, markAuthOnFailure: false);
+
+      List<dynamic> rawItems = const [];
+      if (data is List) {
+        rawItems = data;
+      } else if (data is Map) {
+        final m = Map<String, dynamic>.from(data);
+        final nested =
+            m['items'] ??
+            m['Items'] ??
+            m['identidades'] ??
+            m['Identidades'] ??
+            m['identities'] ??
+            m['Identities'] ??
+            m['value'] ??
+            m['Value'];
+        if (nested is List) {
+          rawItems = nested;
+        }
+      }
+
+      String? pick(Map<String, dynamic> map, List<String> keys) {
+        for (final k in keys) {
+          final v = map[k]?.toString().trim();
+          if (v != null && v.isNotEmpty) return v;
+        }
+        return null;
+      }
+
+      final result = <Map<String, String?>>[];
+      for (final item in rawItems) {
+        if (item is! Map) continue;
+        final m = Map<String, dynamic>.from(item);
+        final id = pick(m, [
+          'id',
+          'Id',
+          'identityId',
+          'IdentityId',
+          'guid',
+          'Guid',
+        ]);
+        final displayName = pick(m, [
+          'displayName',
+          'DisplayName',
+          'name',
+          'Name',
+          'providerDisplayName',
+          'ProviderDisplayName',
+        ]);
+        final email = pick(m, [
+          'email',
+          'Email',
+          'uniqueName',
+          'UniqueName',
+          'mail',
+          'Mail',
+          'upn',
+          'Upn',
+        ]);
+        if ((displayName == null || displayName.isEmpty) &&
+            (email == null || email.isEmpty)) {
+          continue;
+        }
+        result.add(<String, String?>{
+          'id': id,
+          'displayName': displayName ?? email,
+          'email': email,
+        });
+      }
+
+      _identitiesCache[cacheKey] = result;
+      return result;
+    }, contexto: 'buscar identidades de Azure DevOps');
+  }
+
   // ── 3.11. Adjuntar archivo a un Work Item ────────────────────────────────
 
   /// `POST /tools/azure-devops/adjuntos/subir`

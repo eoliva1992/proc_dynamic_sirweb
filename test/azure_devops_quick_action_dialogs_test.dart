@@ -295,6 +295,8 @@ void main() {
       await tester.enterText(commentField, 'Listo para producción ');
       await tester.pumpAndSettle();
 
+      await tester.ensureVisible(find.byTooltip('Insertar emoji'));
+      await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Insertar emoji'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('✅'));
@@ -397,17 +399,18 @@ void main() {
 
       // Editar texto de certificación
       final certField = find.descendant(
-        of: find.byType(DevOpsMarkdownEditor),
+        of: find.byType(DevOpsMarkdownEditor).first,
         matching: find.byType(TextField),
       );
       await tester.enterText(certField, '**QA Certificado** sin observaciones');
       await tester.pumpAndSettle();
 
-      // Agregar comentario de auditoría
-      await tester.enterText(
-        find.widgetWithText(TextField, 'Comentario de auditoría (opcional)'),
-        'Evidencia cargada desde consulta',
+      // Agregar comentario de auditoría (ahora también DevOpsMarkdownEditor)
+      final auditField = find.descendant(
+        of: find.byType(DevOpsMarkdownEditor).last,
+        matching: find.byType(TextField),
       );
+      await tester.enterText(auditField, 'Evidencia cargada desde consulta');
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Guardar certificación'));
@@ -420,7 +423,10 @@ void main() {
         extra['Custom.Certificacion'],
         contains('<strong>QA Certificado</strong>'),
       );
-      expect(sentPatchBody!['comentario'], 'Evidencia cargada desde consulta');
+      expect(
+        sentPatchBody!['comentario'],
+        '<p>Evidencia cargada desde consulta</p>',
+      );
       expect(sentPatchBody!['expectedRev'], 7);
       expect(mutatedCalled, isTrue);
       expect(dialogResult?.id, 302);
@@ -527,7 +533,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final editor = tester.widget<DevOpsMarkdownEditor>(
-        find.byType(DevOpsMarkdownEditor),
+        find.byType(DevOpsMarkdownEditor).first,
       );
       expect(editor.onUploadImage, isNotNull);
 
@@ -547,7 +553,7 @@ void main() {
       expect(uploadBody, contains('303'));
 
       final certField = find.descendant(
-        of: find.byType(DevOpsMarkdownEditor),
+        of: find.byType(DevOpsMarkdownEditor).first,
         matching: find.byType(TextField),
       );
       await tester.enterText(
@@ -672,7 +678,7 @@ void main() {
       const imgUrl =
           'https://dev.azure.com/humanoseguros/SirWeb/_apis/wit/attachments/att-309?fileName=captura.png';
       final certField = find.descendant(
-        of: find.byType(DevOpsMarkdownEditor),
+        of: find.byType(DevOpsMarkdownEditor).first,
         matching: find.byType(TextField),
       );
       await tester.enterText(certField, '![captura.png]($imgUrl)');
@@ -1155,17 +1161,35 @@ void main() {
       expect(sentPatchBody, isNull);
       expect(sentStateBody, isNull);
 
+      final causaEditor = find.byWidgetPredicate(
+        (w) =>
+            w is DevOpsMarkdownEditor && w.title == 'Causa técnica (opcional)',
+      );
+      final solucionEditor = find.byWidgetPredicate(
+        (w) =>
+            w is DevOpsMarkdownEditor &&
+            w.title == 'Solución técnica (opcional)',
+      );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Causa técnica (opcional)'),
+        find.descendant(of: causaEditor, matching: find.byType(TextField)),
         'Índice faltante en tabla',
       );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Solución técnica (opcional)'),
+        find.descendant(of: solucionEditor, matching: find.byType(TextField)),
         'Se creó índice compuesto',
       );
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Definitivo'));
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Sí').first);
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Sí').last);
+      final defChip = find.widgetWithText(ChoiceChip, 'Definitivo');
+      await tester.ensureVisible(defChip);
+      await tester.pumpAndSettle();
+      await tester.tap(defChip);
+      final siFirst = find.widgetWithText(ChoiceChip, 'Sí').first;
+      await tester.ensureVisible(siFirst);
+      await tester.pumpAndSettle();
+      await tester.tap(siFirst);
+      final siLast = find.widgetWithText(ChoiceChip, 'Sí').last;
+      await tester.ensureVisible(siLast);
+      await tester.pumpAndSettle();
+      await tester.tap(siLast);
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Guardar y continuar'));
@@ -1272,6 +1296,309 @@ void main() {
       // Tras omitir, el diálogo se cierra y queda el banner con botón manual
       expect(find.text('Cierre técnico · Mesa de Ayuda'), findsNothing);
       expect(find.text('Completar'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsStateChangeDialog no mezcla knownStates de otros proyectos ni reutiliza caché entre proyectos distintos',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/501')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 501,
+                    'rev': 1,
+                    'project': 'SirWeb',
+                    'workItemType': 'Bug',
+                    'title': 'Bug SirWeb',
+                    'state': 'Nuevo',
+                    'areaPath': r'SirWeb\Backend',
+                  },
+                  'description': '',
+                  'extraFields': {},
+                  'relations': [],
+                  'comments': [],
+                  'attachments': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/501/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Bug',
+                  'project': 'SirWeb',
+                  'states': [
+                    {
+                      'name': 'Nuevo',
+                      'color': 'b2b2b2',
+                      'category': 'Proposed',
+                    },
+                    {
+                      'name': 'Desarrollo',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                    {
+                      'name': 'Prueba',
+                      'color': 'ff9d00',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/502')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 502,
+                    'rev': 1,
+                    'project': 'App_Intermediarios',
+                    'workItemType': 'Bug',
+                    'title': 'Bug Intermediarios',
+                    'state': 'New',
+                    'areaPath': r'App_Intermediarios\Mobile',
+                  },
+                  'description': '',
+                  'extraFields': {},
+                  'relations': [],
+                  'comments': [],
+                  'attachments': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/502/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'Bug',
+                  'project': 'App_Intermediarios',
+                  'states': [
+                    {'name': 'New', 'color': 'b2b2b2', 'category': 'Proposed'},
+                    {
+                      'name': 'Active',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                    {
+                      'name': 'Resolved',
+                      'color': '339933',
+                      'category': 'Resolved',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ElevatedButton(
+                    onPressed: () {
+                      showAzureDevOpsStateChangeDialog(
+                        ctx,
+                        workItemId: 501,
+                        project: 'SirWeb',
+                        initialState: 'Nuevo',
+                        workItemTitle: 'Bug SirWeb',
+                        workItemType: 'Bug',
+                        // Simular knownStates contaminados de otro proyecto
+                        knownStates: const ['Active', 'Resolved'],
+                      );
+                    },
+                    child: const Text('Abrir Bug SirWeb'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () {
+                      showAzureDevOpsStateChangeDialog(
+                        ctx,
+                        workItemId: 502,
+                        project: 'App_Intermediarios',
+                        initialState: 'New',
+                        workItemTitle: 'Bug Intermediarios',
+                        workItemType: 'Bug',
+                        knownStates: const ['Nuevo', 'Desarrollo'],
+                      );
+                    },
+                    child: const Text('Abrir Bug Intermediarios'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 1) Abrir Bug de SirWeb: debe mostrar solo Nuevo, Desarrollo, Prueba (NO Active/Resolved)
+      await tester.tap(find.text('Abrir Bug SirWeb'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Nuevo').first);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Desarrollo'), findsOneWidget);
+      expect(find.text('Prueba'), findsOneWidget);
+      expect(find.text('Active'), findsNothing);
+      expect(find.text('Resolved'), findsNothing);
+
+      // Cerrar diálogo de SirWeb
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+
+      // 2) Abrir Bug de App_Intermediarios: NO debe reusar caché de SirWeb
+      await tester.tap(find.text('Abrir Bug Intermediarios'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New').first);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Active'), findsOneWidget);
+      expect(find.text('Resolved'), findsOneWidget);
+      expect(find.text('Desarrollo'), findsNothing);
+      expect(find.text('Prueba'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsStateChangeDialog usa fallback /workitem-types/metadata con proyecto resuelto cuando /workitems/{id}/metadata falla',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Uri? capturedTypeMetaUri;
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/503')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'summary': {
+                    'id': 503,
+                    'rev': 1,
+                    'workItemType': 'User Story',
+                    'title': 'Historia Intermediarios',
+                    'state': 'New',
+                    'areaPath': r'App_Intermediarios\Web',
+                  },
+                  'description': '',
+                  'extraFields': {},
+                  'relations': [],
+                  'comments': [],
+                  'attachments': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' &&
+              req.url.path == '/tools/azure-devops/workitem-types/metadata') {
+            capturedTypeMetaUri = req.url;
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'workItemType': 'User Story',
+                  'project': 'App_Intermediarios',
+                  'states': [
+                    {'name': 'New', 'color': 'b2b2b2', 'category': 'Proposed'},
+                    {
+                      'name': 'In Progress',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"Not found"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 503,
+                      initialState: 'New',
+                      workItemTitle: 'Historia Intermediarios',
+                      workItemType: 'User Story',
+                      knownStates: const ['Nuevo', 'Prueba'],
+                    );
+                  },
+                  child: const Text('Abrir 503'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir 503'));
+      await tester.pumpAndSettle();
+
+      expect(capturedTypeMetaUri, isNotNull);
+      expect(
+        capturedTypeMetaUri!.queryParameters['project'],
+        'App_Intermediarios',
+      );
+      expect(
+        capturedTypeMetaUri!.queryParameters['workItemType'],
+        'User Story',
+      );
+
+      await tester.tap(find.text('New').first);
+      await tester.pumpAndSettle();
+      expect(find.text('In Progress'), findsOneWidget);
+      expect(find.text('Nuevo'), findsNothing);
+      expect(find.text('Prueba'), findsNothing);
     },
   );
 }

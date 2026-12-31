@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/mesa_ayuda_closure_info.dart';
+import '../../services/azure_devops_service.dart';
 import '../app_toast.dart';
 import '../floating_window.dart' show showFloatingWindowResult;
 import 'azure_devops_quick_action_dialogs.dart'
     show QuickActionFloatingWindowShell;
+import 'devops_markdown_editor.dart';
 import 'devops_markdown_view.dart';
 
 /// Acción seleccionada por el usuario en el diálogo opcional de cierre técnico
@@ -139,39 +142,20 @@ class _MesaAyudaClosureDialogState extends State<_MesaAyudaClosureDialog> {
     widget.onClose(const MesaAyudaClosureDialogResult.cancel());
   }
 
-  InputDecoration _fieldDecoration(
-    BuildContext context, {
-    required String label,
-    required String hint,
-  }) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    return InputDecoration(
-      labelText: label,
-      hintText: hint,
-      alignLabelWithHint: true,
-      isDense: true,
-      filled: true,
-      fillColor: isDark
-          ? cs.surfaceContainerHighest.withValues(alpha: 0.4)
-          : cs.surfaceContainerLowest,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: cs.outlineVariant),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(
-          color: cs.outlineVariant.withValues(alpha: isDark ? 0.45 : 0.7),
-        ),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: cs.primary, width: 1.6),
-      ),
-    );
+  Future<String?> _uploadInlineImage(String fileName, Uint8List bytes) async {
+    try {
+      final uploaded = await AzureDevOpsService.instance.uploadInlineAttachment(
+        fileName: fileName,
+        bytes: bytes,
+        workItemId: widget.workItemId,
+      );
+      return uploaded.url;
+    } catch (e) {
+      AppToast.error(
+        'Error subiendo imagen: ${e.toString().replaceFirst('Exception: ', '')}',
+      );
+      return null;
+    }
   }
 
   Widget _buildOptionSelector(
@@ -349,29 +333,30 @@ class _MesaAyudaClosureDialogState extends State<_MesaAyudaClosureDialog> {
                     ),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
+                  DevOpsMarkdownEditor(
+                    title: 'Causa técnica (opcional)',
+                    icon: Icons.bug_report_outlined,
                     controller: _causaCtrl,
-                    maxLines: 3,
+                    hintText:
+                        'Describe el detalle de la causa técnica encontrada (usa @ para mencionar o pega imágenes)...',
+                    startInPreviewWhenNotEmpty: false,
                     minLines: 2,
-                    onChanged: (_) => setState(() {}),
-                    decoration: _fieldDecoration(
-                      context,
-                      label: 'Causa técnica (opcional)',
-                      hint:
-                          'Describe el detalle de la causa técnica encontrada...',
-                    ),
+                    maxLines: 6,
+                    onUploadImage: _uploadInlineImage,
+                    onChanged: () => setState(() {}),
                   ),
                   const SizedBox(height: 12),
-                  TextField(
+                  DevOpsMarkdownEditor(
+                    title: 'Solución técnica (opcional)',
+                    icon: Icons.build_circle_outlined,
                     controller: _solucionCtrl,
-                    maxLines: 3,
+                    hintText:
+                        'Describe el detalle de la solución aplicada (usa @ para mencionar o pega imágenes)...',
+                    startInPreviewWhenNotEmpty: false,
                     minLines: 2,
-                    onChanged: (_) => setState(() {}),
-                    decoration: _fieldDecoration(
-                      context,
-                      label: 'Solución técnica (opcional)',
-                      hint: 'Describe el detalle de la solución aplicada...',
-                    ),
+                    maxLines: 6,
+                    onUploadImage: _uploadInlineImage,
+                    onChanged: () => setState(() {}),
                   ),
                   const SizedBox(height: 12),
                   _buildOptionSelector(

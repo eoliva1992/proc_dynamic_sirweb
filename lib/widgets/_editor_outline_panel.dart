@@ -16,10 +16,12 @@ class _OutlineItem {
   final _OutlineItemType type;
   final String name;
   final int line;
+  final String? dataType;
   const _OutlineItem({
     required this.type,
     required this.name,
     required this.line,
+    this.dataType,
   });
 }
 
@@ -230,6 +232,7 @@ List<_OutlineItem> _parseOutlineItems(String code) {
                 type: _OutlineItemType.variable,
                 name: name,
                 line: lineNum,
+                dataType: extractPlSqlVariableDataType(t),
               ),
             );
           }
@@ -629,27 +632,68 @@ class _OutlineItemTile extends StatelessWidget {
                   alpha: 0.35,
                 ) // unknown call — muted
               : _color(item.type));
+    final isVarWithType =
+        item.type == _OutlineItemType.variable &&
+        item.dataType != null &&
+        item.dataType!.isNotEmpty;
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 3, 4, 3),
+        padding: EdgeInsets.fromLTRB(
+          20,
+          isVarWithType ? 4 : 3,
+          4,
+          isVarWithType ? 4 : 3,
+        ),
         child: Row(
           children: [
             Icon(_icon(item.type), size: 12, color: color),
             const SizedBox(width: 6),
             Expanded(
-              child: Text(
-                item.name,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'Consolas',
-                  overflow: TextOverflow.ellipsis,
-                  color: item.type == _OutlineItemType.call && !isVerifiedCall
-                      ? cs.onSurfaceVariant.withValues(alpha: 0.45)
-                      : null,
-                ),
-                maxLines: 1,
-              ),
+              child: isVarWithType
+                  ? Tooltip(
+                      message: '${item.name} : ${item.dataType}',
+                      waitDuration: const Duration(milliseconds: 500),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            item.name,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'Consolas',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            maxLines: 1,
+                          ),
+                          Text(
+                            item.dataType!,
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontFamily: 'Consolas',
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            maxLines: 1,
+                          ),
+                        ],
+                      ),
+                    )
+                  : Text(
+                      item.name,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'Consolas',
+                        overflow: TextOverflow.ellipsis,
+                        color:
+                            item.type == _OutlineItemType.call &&
+                                !isVerifiedCall
+                            ? cs.onSurfaceVariant.withValues(alpha: 0.45)
+                            : null,
+                      ),
+                      maxLines: 1,
+                    ),
             ),
             // Schema type badge for verified calls
             if (isVerifiedCall) ...[
