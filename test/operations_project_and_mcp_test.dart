@@ -151,6 +151,40 @@ void main() {
         );
       },
     );
+
+    test(
+      'computeAssetsSignature coincide con snapshot.assetsSignature y cambia al editar un skill',
+      () async {
+        final skillDir = Directory('${tempDir.path}/.github/skills/mi-skill');
+        await skillDir.create(recursive: true);
+        final skillFile = File('${skillDir.path}/SKILL.md');
+        await skillFile.writeAsString('---\nname: Mi Skill\n---\nRegla v1.');
+
+        final snap1 = await OperationsProjectService.instance.loadProject(
+          tempDir.path,
+          updateSharedState: false,
+        );
+        final sig1 = await OperationsProjectService.instance
+            .computeAssetsSignature(tempDir.path);
+        expect(sig1, snap1.assetsSignature);
+        expect(sig1, isNotEmpty);
+
+        // Simular edición posterior (avanzar lastModified explícitamente)
+        final futureTime = DateTime.now().add(const Duration(seconds: 5));
+        await skillFile.writeAsString('---\nname: Mi Skill\n---\nRegla v2.');
+        await skillFile.setLastModified(futureTime);
+
+        final sig2 = await OperationsProjectService.instance
+            .computeAssetsSignature(tempDir.path);
+        expect(sig2, isNot(equals(sig1)));
+
+        final snap2 = await OperationsProjectService.instance.loadProject(
+          tempDir.path,
+          updateSharedState: false,
+        );
+        expect(sig2, snap2.assetsSignature);
+      },
+    );
   });
 
   group('McpDiagnosticsService', () {

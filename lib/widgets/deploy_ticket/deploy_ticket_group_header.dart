@@ -64,6 +64,7 @@ class DeployTicketGroupHeader extends StatelessWidget {
   final double bottomSpacing;
   final bool rounded;
   final EdgeInsetsGeometry? horizontalMargin;
+  final String? trailingHint;
 
   const DeployTicketGroupHeader({
     super.key,
@@ -80,6 +81,7 @@ class DeployTicketGroupHeader extends StatelessWidget {
     this.bottomSpacing = 0,
     this.rounded = true,
     this.horizontalMargin,
+    this.trailingHint,
   });
 
   @override
@@ -173,6 +175,32 @@ class DeployTicketGroupHeader extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    if (trailingHint != null &&
+                        trailingHint!.trim().isNotEmpty &&
+                        !collapsed) ...[
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.drag_indicator_rounded,
+                            size: 13,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            trailingHint!,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                              color: cs.onSurfaceVariant.withValues(
+                                alpha: 0.78,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,

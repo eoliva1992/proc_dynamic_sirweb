@@ -1139,6 +1139,122 @@ class AzureDevOpsProjectOption {
   }
 }
 
+/// Identidad / usuario de Azure DevOps devuelto por
+/// `GET /tools/azure-devops/identities` o inferido localmente desde los
+/// participantes de un Work Item.
+class AzureDevOpsIdentity {
+  /// GUID de identidad en Azure DevOps (LocalId / IdentityId). Puede estar
+  /// vacío cuando la sugerencia se infiere localmente sin consultar el
+  /// endpoint de identidades.
+  final String id;
+  final String displayName;
+  final String? uniqueName;
+  final String? descriptor;
+  final String? imageUrl;
+
+  const AzureDevOpsIdentity({
+    this.id = '',
+    required this.displayName,
+    this.uniqueName,
+    this.descriptor,
+    this.imageUrl,
+  });
+
+  bool get hasIdentityId => id.trim().isNotEmpty;
+
+  /// Etiqueta visible al insertar la mención en el editor (`@Nombre`).
+  String get mentionLabel => '@${displayName.trim()}';
+
+  /// Etiqueta HTML nativa de mención de Azure DevOps (`data-vss-mention`) si
+  /// existe [id]; en caso contrario devuelve `@Nombre`.
+  String toDevOpsMentionHtml() {
+    final cleanLabel = displayName.trim();
+    if (cleanLabel.isEmpty) return '';
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return '@$cleanLabel';
+    final escapedLabel = cleanLabel
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    return '<a href="#" data-vss-mention="version:2.0,$cleanId">@$escapedLabel</a>';
+  }
+
+  /// Clave estable para deduplicar sugerencias (prioriza `id`, luego
+  /// `uniqueName` y finalmente `displayName`).
+  String get dedupeKey {
+    final cleanId = id.trim().toLowerCase();
+    if (cleanId.isNotEmpty) return 'id:$cleanId';
+    final cleanEmail = (uniqueName ?? '').trim().toLowerCase();
+    if (cleanEmail.isNotEmpty) return 'mail:$cleanEmail';
+    return 'name:${displayName.trim().toLowerCase()}';
+  }
+
+  /// Indica si la identidad coincide con el texto buscado tras `@`.
+  bool matchesQuery(String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    if (displayName.toLowerCase().contains(q)) return true;
+    final mail = (uniqueName ?? '').toLowerCase();
+    if (mail.contains(q)) return true;
+    return false;
+  }
+
+  factory AzureDevOpsIdentity.fromJson(Map<String, dynamic> json) {
+    final rawDisplay =
+        _readString(json, [
+          'displayName',
+          'DisplayName',
+          'name',
+          'Name',
+          'providerDisplayName',
+          'ProviderDisplayName',
+        ]) ??
+        '';
+    final rawUnique = _readNullableString(json, [
+      'uniqueName',
+      'UniqueName',
+      'email',
+      'Email',
+      'mail',
+      'Mail',
+      'signInAddress',
+      'SignInAddress',
+    ]);
+    final resolvedDisplay = rawDisplay.trim().isNotEmpty
+        ? rawDisplay.trim()
+        : (rawUnique?.trim() ?? '');
+    return AzureDevOpsIdentity(
+      id:
+          _readString(json, [
+            'id',
+            'Id',
+            'localId',
+            'LocalId',
+            'identityId',
+            'IdentityId',
+          ]) ??
+          '',
+      displayName: resolvedDisplay,
+      uniqueName: rawUnique,
+      descriptor: _readNullableString(json, [
+        'descriptor',
+        'Descriptor',
+        'subjectDescriptor',
+        'SubjectDescriptor',
+      ]),
+      imageUrl: _readNullableString(json, ['imageUrl', 'ImageUrl']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'displayName': displayName,
+    if (uniqueName != null && uniqueName!.isNotEmpty) 'uniqueName': uniqueName,
+    if (descriptor != null && descriptor!.isNotEmpty) 'descriptor': descriptor,
+    if (imageUrl != null && imageUrl!.isNotEmpty) 'imageUrl': imageUrl,
+  };
+}
+
 /// Solicitud para crear un nuevo Work Item en Azure DevOps vía
 /// `POST /tools/azure-devops/workitems`.
 class AzureDevOpsCreateWorkItemRequest {

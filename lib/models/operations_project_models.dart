@@ -80,6 +80,24 @@ class OperationsProjectSnapshot {
       instructions.length +
       skills.length;
 
+  /// Firma determinista basada en las rutas relativas y fechas de modificación
+  /// (`lastModified`) de los activos cargados (orquestador, agentes,
+  /// instrucciones y skills). Permite detectar ediciones en disco sin releer
+  /// el contenido completo y propagar el cambio a `CopilotAcpLaunchSpec`.
+  String get assetsSignature {
+    if (!exists) return 'missing';
+    final entries = <String>[
+      if (orchestrator != null) _assetSigEntry(orchestrator!),
+      ...agents.map(_assetSigEntry),
+      ...instructions.map(_assetSigEntry),
+      ...skills.map(_assetSigEntry),
+    ]..sort();
+    return entries.join('|');
+  }
+
+  static String _assetSigEntry(OperationsAsset a) =>
+      '${a.relativePath.toLowerCase()}:${a.lastModified?.millisecondsSinceEpoch ?? 0}';
+
   OperationsAsset? findAgentById(String? id) {
     final trimmed = id?.trim() ?? '';
     if (trimmed.isEmpty) return orchestrator;

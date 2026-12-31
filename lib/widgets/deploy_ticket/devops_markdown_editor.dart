@@ -5,14 +5,84 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html_parser;
 
+import '../../models/azure_devops_models.dart';
 import '../../services/clipboard_image_service.dart';
 import '../../services/devops_user_mention_service.dart';
 import '../app_toast.dart';
 import 'devops_markdown_view.dart';
+import 'devops_mention_utils.dart';
 
 typedef DevOpsImageUploader =
     Future<String?> Function(String fileName, Uint8List bytes);
+
+typedef DevOpsMentionSearcher =
+    Future<List<AzureDevOpsIdentity>> Function(String query);
+
+/// Formats Markdown while retaining explicitly selected identity mentions.
+Future<String> formatTrackedDevOpsCommentToHtml(
+  String markdown, {
+  required DevOpsMentionTracker tracker,
+  String? project,
+  List<DevOpsUserMention> mentionUsers = const <DevOpsUserMention>[],
+}) async {
+  final html = await formatDevOpsCommentToHtml(
+    markdown,
+    project: project,
+    mentionUsers: mentionUsers,
+  );
+  if (tracker.isEmpty || !html.contains('@')) return html;
+  final fragment = html_parser.parseFragment(html);
+  final anchorPattern = RegExp(
+    r'<a href="#" data-vss-mention="version:2\.0,[^"]*">.*?</a>',
+    dotAll: true,
+  );
+  var changed = false;
+
+  void walk(dom.Node parent) {
+    for (final child in List<dom.Node>.from(parent.nodes)) {
+      if (child is dom.Element) {
+        final tag = child.localName?.toLowerCase();
+        if (tag == 'a') {
+          if (child.attributes.containsKey('data-vss-mention')) {
+            final selected = tracker.applyToOutgoingText(child.text);
+            if (anchorPattern.hasMatch(selected)) {
+              final index = parent.nodes.indexOf(child);
+              final replacement = html_parser.parseFragment(selected);
+              parent.nodes.removeAt(index);
+              parent.nodes.insertAll(index, replacement.nodes.toList());
+              changed = true;
+            }
+          }
+          continue;
+        }
+        if (tag == 'code' || tag == 'pre') continue;
+        walk(child);
+      } else if (child is dom.Text && child.text.contains('@')) {
+        final text = tracker.applyToOutgoingText(child.text);
+        if (text == child.text) continue;
+        final replacements = <dom.Node>[];
+        var offset = 0;
+        for (final match in anchorPattern.allMatches(text)) {
+          replacements.add(dom.Text(text.substring(offset, match.start)));
+          replacements.addAll(html_parser.parseFragment(match.group(0)!).nodes);
+          offset = match.end;
+        }
+        if (offset == 0) continue;
+        replacements.add(dom.Text(text.substring(offset)));
+        final index = parent.nodes.indexOf(child);
+        parent.nodes.removeAt(index);
+        parent.nodes.insertAll(index, replacements);
+        changed = true;
+      }
+    }
+  }
+
+  walk(fragment);
+  return changed ? fragment.outerHtml.trim() : html;
+}
 
 /// Editor Markdown reutilizable para campos de contenido y comentarios de
 /// Azure DevOps (Descripción, Criterios de Aceptación, Resolución,
@@ -25,6 +95,8 @@ typedef DevOpsImageUploader =
 ///   numerada, Cita, Enlace, Imagen), pegado de imágenes con `Ctrl+V` y
 ///   arrastre nativo (drag & drop) desde el Explorador de Windows cuando se
 ///   provee [onUploadImage].
+/// - Cuando se provee [onSearchMentions] o [suggestedMentions], escribir `@`
+///   abre un selector flotante de usuarios para insertar menciones.
 class DevOpsMarkdownEditor extends StatefulWidget {
   final String title;
   final String? referenceName;
@@ -48,6 +120,10 @@ class DevOpsMarkdownEditor extends StatefulWidget {
   final DevOpsLocalImageResolver? localImageResolver;
   final List<DevOpsUserMention> mentionUsers;
   final bool enableMentions;
+  final DevOpsMentionSearcher? onSearchMentions;
+  final List<AzureDevOpsIdentity> suggestedMentions;
+  final DevOpsMentionTracker? mentionTracker;
+  final ValueChanged<AzureDevOpsIdentity>? onMentionSelected;
   final Key? textFieldKey;
   final Widget? footer;
 
@@ -76,6 +152,10 @@ class DevOpsMarkdownEditor extends StatefulWidget {
     this.localImageResolver,
     this.mentionUsers = const <DevOpsUserMention>[],
     this.enableMentions = true,
+    this.onSearchMentions,
+    this.suggestedMentions = const [],
+    this.mentionTracker,
+    this.onMentionSelected,
     this.textFieldKey,
     this.footer,
   });
@@ -176,6 +256,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
   FocusNode? _ownedFocusNode;
   final GlobalKey _emojiBtnKey = GlobalKey();
+  final GlobalKey _editorBodyKey = GlobalKey();
   OverlayEntry? _emojiOverlayEntry;
   final LayerLink _mentionLayerLink = LayerLink();
   final Object _mentionTapGroupId = Object();
@@ -194,7 +275,21 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   bool _uploadingImage = false;
   String? _imageStatusLabel;
 
+  // Estado del autocompletado de menciones `@usuario`
+  DevOpsMentionTrigger? _activeMentionTrigger;
+  List<AzureDevOpsIdentity> _remoteMentionResults = const [];
+  List<AzureDevOpsIdentity> _visibleMentionSuggestions = const [];
+  int _selectedMentionIndex = 0;
+  bool _loadingMentions = false;
+  int? _dismissedMentionAtOffset;
+  int _mentionSearchGeneration = 0;
+  Timer? _mentionDebounce;
+
   bool get _isProcessingImage => _readingClipboard || _uploadingImage;
+  bool get _mentionsEnabled =>
+      widget.enableMentions &&
+      (widget.onSearchMentions != null || widget.suggestedMentions.isNotEmpty);
+  bool get _isMentionOverlayOpen => _mentionOverlayEntry != null;
 
   List<String> _resolveMentionTokensForHighlight() {
     if (!widget.enableMentions) return const <String>[];
@@ -215,11 +310,30 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     _previewMode =
         widget.startInPreviewWhenNotEmpty &&
         widget.controller.text.trim().isNotEmpty;
-    _effectiveFocusNode.addListener(_handleFocusChange);
+    _attachFocusNode(_effectiveFocusNode);
     widget.controller.addListener(_handleTextChange);
     if (widget.enableMentions) {
       unawaited(DevOpsUserMentionService.instance.ensureRecentLoaded());
     }
+  }
+
+  FocusOnKeyEventCallback? _chainedOnKeyEvent;
+
+  void _attachFocusNode(FocusNode node) {
+    node.addListener(_handleFocusChange);
+    _chainedOnKeyEvent = node.onKeyEvent;
+    node.onKeyEvent = (focusNode, event) {
+      final mentionResult = _handleMentionKeyEvent(focusNode, event);
+      if (mentionResult == KeyEventResult.handled) return mentionResult;
+      return _chainedOnKeyEvent?.call(focusNode, event) ??
+          KeyEventResult.ignored;
+    };
+  }
+
+  void _detachFocusNode(FocusNode node) {
+    node.removeListener(_handleFocusChange);
+    node.onKeyEvent = _chainedOnKeyEvent;
+    _chainedOnKeyEvent = null;
   }
 
   @override
@@ -233,10 +347,17 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
       _syncingControllers = false;
     }
     if (oldWidget.focusNode != widget.focusNode) {
-      (oldWidget.focusNode ?? _ownedFocusNode)?.removeListener(
-        _handleFocusChange,
-      );
-      _effectiveFocusNode.addListener(_handleFocusChange);
+      final prevNode = oldWidget.focusNode ?? _ownedFocusNode;
+      if (prevNode != null) {
+        _detachFocusNode(prevNode);
+      }
+      _attachFocusNode(_effectiveFocusNode);
+    }
+    if (_activeMentionTrigger != null &&
+        oldWidget.suggestedMentions != widget.suggestedMentions) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _refreshMergedMentions();
+      });
     }
   }
 
@@ -253,10 +374,45 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     if (!mounted) return;
     setState(() => _focused = _effectiveFocusNode.hasFocus);
     if (!_effectiveFocusNode.hasFocus) {
-      _removeMentionOverlay();
+      if (_mentionsEnabled) {
+        Future.delayed(const Duration(milliseconds: 140), () {
+          if (mounted && !_effectiveFocusNode.hasFocus) _closeMentionOverlay();
+        });
+      } else {
+        _removeMentionOverlay();
+      }
     } else {
-      _syncMentionOverlay();
+      if (_mentionsEnabled) {
+        _evaluateMentionTrigger();
+      } else {
+        _syncMentionOverlay();
+      }
     }
+  }
+
+  KeyEventResult _handleTrackedMentionKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isMentionOverlayOpen ||
+        (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowUp) {
+      _moveMentionSelection(key == LogicalKeyboardKey.arrowDown ? 1 : -1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      _closeMentionOverlay(rememberDismissed: true);
+      return KeyEventResult.handled;
+    }
+    if ((key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.tab) &&
+        _visibleMentionSuggestions.isNotEmpty) {
+      _selectMention(_visibleMentionSuggestions[_selectedMentionIndex]);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _handleTextChange() {
@@ -269,15 +425,20 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     }
     setState(() {});
     if (_effectiveFocusNode.hasFocus && !_previewMode) {
-      _syncMentionOverlay();
+      if (_mentionsEnabled) {
+        _evaluateMentionTrigger();
+      } else {
+        _syncMentionOverlay();
+      }
     }
   }
 
   @override
   void dispose() {
-    _removeEmojiOverlay();
+    _mentionDebounce?.cancel();
     _removeMentionOverlay();
-    _effectiveFocusNode.removeListener(_handleFocusChange);
+    _removeEmojiOverlay();
+    _detachFocusNode(_effectiveFocusNode);
     _ownedFocusNode?.dispose();
     widget.controller.removeListener(_handleTextChange);
     _displayController.removeListener(_handleDisplayControllerChange);
@@ -660,11 +821,18 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     widget.onChanged?.call();
     _effectiveFocusNode.requestFocus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _syncMentionOverlay();
+      if (mounted) {
+        if (_mentionsEnabled) {
+          _evaluateMentionTrigger();
+        } else {
+          _syncMentionOverlay();
+        }
+      }
     });
   }
 
   KeyEventResult _handleMentionKeyEvent(FocusNode node, KeyEvent event) {
+    if (_mentionsEnabled) return _handleTrackedMentionKeyEvent(node, event);
     if (_mentionOverlayEntry == null || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
@@ -727,8 +895,10 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   void _insertTextAtCursor(String snippet) {
     final text = widget.controller.text;
     final sel = widget.controller.selection;
-    final start = sel.isValid && sel.start >= 0 ? sel.start : text.length;
-    final end = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+    final rawStart = sel.isValid && sel.start >= 0 ? sel.start : text.length;
+    final rawEnd = sel.isValid && sel.end >= 0 ? sel.end : text.length;
+    final start = rawStart.clamp(0, text.length);
+    final end = rawEnd.clamp(start, text.length);
     final updated = text.replaceRange(start, end, snippet);
     widget.controller.value = TextEditingValue(
       text: updated,
@@ -763,6 +933,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
     try {
       final insertedSnippets = <String>[];
+      var failedCount = 0;
       for (var i = 0; i < images.length; i++) {
         final img = images[i];
         if (img.bytes.isEmpty) continue;
@@ -772,9 +943,20 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
                 'Subiendo imagen ${i + 1} de ${images.length}...',
           );
         }
-        final url = await uploader(img.fileName, img.bytes);
-        if (url != null && url.trim().isNotEmpty) {
-          insertedSnippets.add('![${img.fileName}](${url.trim()})');
+        try {
+          final url = await uploader(img.fileName, img.bytes);
+          if (url != null && url.trim().isNotEmpty) {
+            insertedSnippets.add('![${img.fileName}](${url.trim()})');
+          } else {
+            failedCount++;
+          }
+        } catch (e) {
+          failedCount++;
+          if (mounted) {
+            AppToast.error(
+              'No se pudo subir ${img.fileName}: ${e.toString().replaceFirst('Exception: ', '')}',
+            );
+          }
         }
       }
       if (!mounted) return;
@@ -784,6 +966,10 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
             !widget.controller.text.endsWith('\n');
         final prefix = needsLeadingBreak ? '\n' : '';
         _insertTextAtCursor('$prefix${insertedSnippets.join('\n')}\n');
+      } else if (failedCount > 0) {
+        AppToast.warning(
+          'No se pudo insertar la imagen. Verifica la conexión con Azure DevOps.',
+        );
       }
     } finally {
       if (mounted) {
@@ -833,48 +1019,122 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
   }
 
   Future<void> _handlePasteShortcut() async {
-    if (_isProcessingImage) {
-      AppToast.info('Ya hay una imagen procesándose. Espera un momento...');
-      return;
-    }
+    var hadImageCandidate = false;
+    String? channelUnavailableWarning;
 
     if (widget.onUploadImage != null) {
-      // Si el portapapeles ya tiene texto plano, evitar demorar el pegado
-      // esperando a PowerShell salvo que no haya texto.
-      // Nota: algunos navegadores ponen imagen + URL/HTML; en esos casos
-      // `Clipboard.getData(kTextPlain)` puede venir vacío cuando es una captura
-      // de pantalla pura (Win+Shift+S / Snipping Tool / copiar imagen).
-      setState(() {
-        _readingClipboard = true;
-        _imageStatusLabel = 'Leyendo imagen del portapapeles...';
-      });
-      ClipboardImagePayload? clipImg;
+      // Inspección nativa instantánea: distingue si el portapapeles contiene
+      // una imagen real sin mostrar el indicador de lectura cuando es texto.
+      bool hasImage = false;
       try {
-        clipImg = await ClipboardImageService.readImage();
-      } finally {
-        if (mounted) {
-          setState(() {
-            _readingClipboard = false;
-            if (!_uploadingImage) {
-              _imageStatusLabel = null;
-            }
-          });
+        hasImage = await ClipboardImageService.hasImage();
+      } on ClipboardImageException catch (e) {
+        if (!mounted) return;
+        if (e.code == 'CHANNEL_UNAVAILABLE') {
+          // Permitir fallback a texto plano; avisar solo si tampoco hay texto.
+          channelUnavailableWarning = e.message;
+        } else {
+          AppToast.warning(e.message);
+          return;
         }
       }
       if (!mounted) return;
-      if (clipImg != null && clipImg.bytes.isNotEmpty) {
-        await _uploadAndInsertImages([
-          (fileName: clipImg.fileName, bytes: clipImg.bytes),
-        ]);
-        return;
+
+      if (hasImage) {
+        hadImageCandidate = true;
+        if (_isProcessingImage) {
+          AppToast.info('Ya hay una imagen procesándose. Espera un momento...');
+          return;
+        }
+        setState(() {
+          _readingClipboard = true;
+          _imageStatusLabel = 'Leyendo imagen del portapapeles...';
+        });
+        ClipboardImagePayload? clipImg;
+        var blockedByImageError = false;
+        try {
+          clipImg = await ClipboardImageService.readImage();
+        } on ClipboardImageException catch (e) {
+          blockedByImageError = true;
+          if (mounted) {
+            AppToast.warning(e.message);
+          }
+        } finally {
+          if (mounted) {
+            setState(() {
+              _readingClipboard = false;
+              if (!_uploadingImage) {
+                _imageStatusLabel = null;
+              }
+            });
+          }
+        }
+        if (!mounted) return;
+        if (clipImg != null && clipImg.bytes.isNotEmpty) {
+          await _uploadAndInsertImages([
+            (fileName: clipImg.fileName, bytes: clipImg.bytes),
+          ]);
+          return;
+        }
+        if (blockedByImageError) return;
       }
     }
-    // Si no hay imagen en el portapapeles, pegar texto plano normalmente.
+    // Si no hay imagen en el portapapeles (o no se pudo extraer), pegar texto
+    // plano inmediatamente sin mostrar el indicador de imagen.
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
-    if (text != null && text.isNotEmpty && mounted) {
+    if (!mounted) return;
+    if (text != null && text.isNotEmpty) {
       _insertTextAtCursor(text);
+      return;
     }
+    if (channelUnavailableWarning != null) {
+      AppToast.warning(channelUnavailableWarning);
+    } else if (hadImageCandidate) {
+      AppToast.warning(
+        'No se pudo leer la imagen del portapapeles. Intenta copiarla nuevamente o usar el botón de imagen.',
+      );
+    }
+  }
+
+  Widget _buildImageAwareContextMenu(
+    BuildContext context,
+    EditableTextState editableTextState,
+  ) {
+    final items = List<ContextMenuButtonItem>.from(
+      editableTextState.contextMenuButtonItems,
+    );
+
+    void onPastePressed() {
+      ContextMenuController.removeAny();
+      _handlePasteShortcut();
+    }
+
+    final pasteIndex = items.indexWhere(
+      (item) => item.type == ContextMenuButtonType.paste,
+    );
+    final pasteItem = ContextMenuButtonItem(
+      type: ContextMenuButtonType.paste,
+      onPressed: onPastePressed,
+    );
+
+    if (pasteIndex >= 0) {
+      items[pasteIndex] = pasteItem;
+    } else {
+      // Flutter oculta "Pegar" cuando el portapapeles solo tiene una imagen
+      // porque Clipboard.hasStrings() devuelve false. Insertarlo igualmente
+      // para permitir clic derecho -> Pegar imágenes y texto.
+      final copyIndex = items.indexWhere(
+        (item) => item.type == ContextMenuButtonType.copy,
+      );
+      final insertAt = copyIndex >= 0 ? copyIndex + 1 : 0;
+      items.insert(insertAt, pasteItem);
+    }
+
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: editableTextState.contextMenuAnchors,
+      buttonItems: items,
+    );
   }
 
   Future<void> _handleDropFiles(DropDoneDetails details) async {
@@ -1073,6 +1333,490 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
     );
   }
 
+  // ── Autocompletado de menciones `@usuario` ──────────────────────────────
+
+  void _closeMentionOverlay({bool rememberDismissed = false}) {
+    _mentionDebounce?.cancel();
+    _mentionSearchGeneration++;
+    if (rememberDismissed && _activeMentionTrigger != null) {
+      _dismissedMentionAtOffset = _activeMentionTrigger!.startOffset;
+    }
+    _activeMentionTrigger = null;
+    _loadingMentions = false;
+    _remoteMentionResults = const [];
+    _visibleMentionSuggestions = const [];
+    _selectedMentionIndex = 0;
+    _removeMentionOverlay();
+  }
+
+  void _evaluateMentionTrigger() {
+    if (!_mentionsEnabled || _previewMode) {
+      if (_isMentionOverlayOpen) _closeMentionOverlay();
+      return;
+    }
+
+    final value = widget.controller.value;
+    final sel = value.selection;
+    if (!sel.isValid || !sel.isCollapsed || sel.baseOffset <= 0) {
+      _dismissedMentionAtOffset = null;
+      if (_isMentionOverlayOpen || _activeMentionTrigger != null) {
+        _closeMentionOverlay();
+      }
+      return;
+    }
+
+    final trigger = detectDevOpsMentionTrigger(value.text, sel.baseOffset);
+    if (trigger == null) {
+      _dismissedMentionAtOffset = null;
+      if (_isMentionOverlayOpen || _activeMentionTrigger != null) {
+        _closeMentionOverlay();
+      }
+      return;
+    }
+
+    if (_dismissedMentionAtOffset == trigger.startOffset) {
+      return;
+    }
+    _dismissedMentionAtOffset = null;
+
+    final prevQuery = _activeMentionTrigger?.query;
+    final prevStart = _activeMentionTrigger?.startOffset;
+    _activeMentionTrigger = trigger;
+
+    if (prevStart != trigger.startOffset || prevQuery != trigger.query) {
+      _selectedMentionIndex = 0;
+    }
+
+    _refreshMergedMentions();
+
+    if (widget.onSearchMentions != null &&
+        (prevQuery != trigger.query || prevStart != trigger.startOffset)) {
+      _scheduleRemoteMentionSearch(trigger.query);
+    }
+  }
+
+  void _scheduleRemoteMentionSearch(String query) {
+    _mentionDebounce?.cancel();
+    final gen = ++_mentionSearchGeneration;
+    _loadingMentions = true;
+    _showOrRebuildMentionOverlay();
+
+    _mentionDebounce = Timer(const Duration(milliseconds: 200), () async {
+      if (!mounted || gen != _mentionSearchGeneration) return;
+      final searcher = widget.onSearchMentions;
+      if (searcher == null) return;
+      try {
+        final results = await searcher(query);
+        if (!mounted || gen != _mentionSearchGeneration) return;
+        _remoteMentionResults = results;
+        _loadingMentions = false;
+        _refreshMergedMentions();
+      } catch (_) {
+        if (!mounted || gen != _mentionSearchGeneration) return;
+        _loadingMentions = false;
+        _refreshMergedMentions();
+      }
+    });
+  }
+
+  void _refreshMergedMentions() {
+    final trigger = _activeMentionTrigger;
+    if (trigger == null) {
+      _removeMentionOverlay();
+      return;
+    }
+
+    final merged = mergeMentionSuggestions(
+      query: trigger.query,
+      localSuggestions: [
+        ...widget.suggestedMentions,
+        ..._currentMentionSuggestions(trigger.query).map(
+          (user) => AzureDevOpsIdentity(
+            id: user.identityId ?? '',
+            displayName: user.displayName,
+            uniqueName: user.email,
+          ),
+        ),
+      ],
+      remoteSuggestions: _remoteMentionResults,
+      maxResults: 8,
+    );
+
+    _visibleMentionSuggestions = merged;
+    if (_selectedMentionIndex >= merged.length) {
+      _selectedMentionIndex = merged.isEmpty ? 0 : merged.length - 1;
+    }
+
+    if (merged.isEmpty && !_loadingMentions) {
+      _removeMentionOverlay();
+      return;
+    }
+    _showOrRebuildMentionOverlay();
+  }
+
+  void _selectMention(AzureDevOpsIdentity identity) {
+    final trigger = _activeMentionTrigger;
+    if (trigger == null) {
+      _closeMentionOverlay();
+      return;
+    }
+    final text = widget.controller.text;
+    final start = trigger.startOffset.clamp(0, text.length);
+    final end = trigger.endOffset.clamp(start, text.length);
+    final inserted = '${identity.mentionLabel} ';
+    final updated = text.replaceRange(start, end, inserted);
+
+    widget.mentionTracker?.register(identity);
+    widget.onMentionSelected?.call(identity);
+    _insertedMentionTokens.add(identity.mentionLabel);
+    unawaited(
+      DevOpsUserMentionService.instance.rememberMention(
+        DevOpsUserMention(
+          displayName: identity.displayName,
+          email: identity.uniqueName,
+          identityId: identity.id,
+        ),
+      ),
+    );
+
+    // Si la sugerencia elegida provenía de la lista local (sin GUID de Azure
+    // DevOps), intentar resolver su GUID en segundo plano contra el servidor
+    // para que al enviar el comentario se genere la mención nativa
+    // `data-vss-mention` en lugar de texto plano.
+    if (!identity.hasIdentityId &&
+        widget.mentionTracker != null &&
+        widget.onSearchMentions != null) {
+      _resolveIdentityGuidInBackground(identity);
+    }
+
+    // Recordar el offset de este `@` ya completado para que al asignar
+    // `@Nombre Completo ` el listener de texto no vuelva a abrir el popup.
+    _closeMentionOverlay();
+    _dismissedMentionAtOffset = start;
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: start + inserted.length),
+    );
+    _effectiveFocusNode.requestFocus();
+    widget.onChanged?.call();
+  }
+
+  Future<void> _resolveIdentityGuidInBackground(
+    AzureDevOpsIdentity localIdentity,
+  ) async {
+    final searcher = widget.onSearchMentions;
+    final tracker = widget.mentionTracker;
+    if (searcher == null || tracker == null) return;
+
+    final query = (localIdentity.uniqueName?.trim().isNotEmpty == true)
+        ? localIdentity.uniqueName!.trim()
+        : localIdentity.displayName.trim();
+    if (query.isEmpty) return;
+
+    try {
+      final results = await searcher(query);
+      if (!mounted) return;
+      final targetMail = (localIdentity.uniqueName ?? '').trim().toLowerCase();
+      final targetName = localIdentity.displayName.trim().toLowerCase();
+      AzureDevOpsIdentity? match;
+      for (final item in results) {
+        if (!item.hasIdentityId) continue;
+        final itemMail = (item.uniqueName ?? '').trim().toLowerCase();
+        final itemName = item.displayName.trim().toLowerCase();
+        if (targetMail.isNotEmpty && itemMail == targetMail) {
+          match = item;
+          break;
+        }
+        if (itemName == targetName) {
+          match ??= item;
+        }
+      }
+      if (match != null) {
+        // Registrar bajo el displayName real insertado en el editor para que
+        // `applyToOutgoingText` reemplace `@DisplayName` por el tag HTML.
+        tracker.register(
+          AzureDevOpsIdentity(
+            id: match.id,
+            displayName: localIdentity.displayName,
+            uniqueName: match.uniqueName ?? localIdentity.uniqueName,
+            descriptor: match.descriptor,
+            imageUrl: match.imageUrl,
+          ),
+        );
+      }
+    } catch (_) {
+      // Silencioso: si falla la resolución, queda como `@Nombre` plano.
+    }
+  }
+
+  void _moveMentionSelection(int delta) {
+    if (_visibleMentionSuggestions.isEmpty) return;
+    final count = _visibleMentionSuggestions.length;
+    _selectedMentionIndex = (_selectedMentionIndex + delta) % count;
+    if (_selectedMentionIndex < 0) _selectedMentionIndex += count;
+    _mentionOverlayEntry?.markNeedsBuild();
+  }
+
+  void _showOrRebuildMentionOverlay() {
+    if (!mounted) return;
+    if (_mentionOverlayEntry != null) {
+      _mentionOverlayEntry!.markNeedsBuild();
+      return;
+    }
+
+    final overlayState = Overlay.maybeOf(context);
+    if (overlayState == null) return;
+
+    final entry = OverlayEntry(
+      builder: (overlayCtx) {
+        final box =
+            _editorBodyKey.currentContext?.findRenderObject() as RenderBox?;
+        if (box == null || !box.hasSize) return const SizedBox.shrink();
+
+        final overlayBox =
+            overlayState.context.findRenderObject() as RenderBox?;
+        final screenSize = overlayBox?.size ?? MediaQuery.sizeOf(overlayCtx);
+        final editorOrigin = box.localToGlobal(
+          Offset.zero,
+          ancestor: overlayBox,
+        );
+        final editorSize = box.size;
+
+        const popupWidth = 310.0;
+        const maxPopupHeight = 250.0;
+        final spaceBelow =
+            screenSize.height - (editorOrigin.dy + editorSize.height);
+        final showAbove = spaceBelow < 190 && editorOrigin.dy > 200;
+
+        final top = showAbove
+            ? (editorOrigin.dy - maxPopupHeight - 4).clamp(
+                8.0,
+                screenSize.height - 120.0,
+              )
+            : (editorOrigin.dy + 34.0).clamp(
+                8.0,
+                screenSize.height - maxPopupHeight - 8.0,
+              );
+        final left = (editorOrigin.dx + 12.0).clamp(
+          8.0,
+          (screenSize.width - popupWidth - 8.0).clamp(8.0, screenSize.width),
+        );
+
+        final theme = Theme.of(overlayCtx);
+        final cs = theme.colorScheme;
+        final isDark = theme.brightness == Brightness.dark;
+        final suggestions = _visibleMentionSuggestions;
+        final query = _activeMentionTrigger?.query ?? '';
+
+        return Positioned(
+          left: left,
+          top: top,
+          width: popupWidth,
+          child: Material(
+            key: const ValueKey('devops_mention_popup'),
+            elevation: 8,
+            color: isDark ? cs.surfaceContainerHigh : cs.surface,
+            shadowColor: Colors.black.withValues(alpha: 0.24),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: isDark ? 0.5 : 0.8),
+              ),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: maxPopupHeight),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isDark
+                          ? cs.surfaceContainerHighest.withValues(alpha: 0.45)
+                          : cs.surfaceContainerLow,
+                      border: Border(
+                        bottom: BorderSide(
+                          color: cs.outlineVariant.withValues(alpha: 0.35),
+                        ),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.alternate_email_rounded,
+                          size: 13,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            query.isEmpty
+                                ? 'Mencionar usuario'
+                                : 'Usuarios para "@$query"',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (_loadingMentions)
+                          SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              color: cs.primary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (suggestions.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
+                      ),
+                      child: Text(
+                        _loadingMentions
+                            ? 'Buscando usuarios en Azure DevOps...'
+                            : 'Sin coincidencias',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.builder(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        shrinkWrap: true,
+                        itemCount: suggestions.length,
+                        itemBuilder: (ctx, index) {
+                          final item = suggestions[index];
+                          final isSelected = index == _selectedMentionIndex;
+                          final initials = _initialsFor(item.displayName);
+                          return InkWell(
+                            key: ValueKey(
+                              'devops_mention_item_${item.dedupeKey}',
+                            ),
+                            onTap: () => _selectMention(item),
+                            onHover: (hovered) {
+                              if (hovered && _selectedMentionIndex != index) {
+                                _selectedMentionIndex = index;
+                                _mentionOverlayEntry?.markNeedsBuild();
+                              }
+                            },
+                            child: Container(
+                              color: isSelected
+                                  ? cs.primary.withValues(
+                                      alpha: isDark ? 0.22 : 0.11,
+                                    )
+                                  : Colors.transparent,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                children: [
+                                  CircleAvatar(
+                                    radius: 12,
+                                    backgroundColor: cs.primary.withValues(
+                                      alpha: isDark ? 0.28 : 0.16,
+                                    ),
+                                    child: Text(
+                                      initials,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: cs.primary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          item.displayName,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: isSelected
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: cs.onSurface,
+                                          ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        if (item.uniqueName != null &&
+                                            item.uniqueName!.trim().isNotEmpty)
+                                          Text(
+                                            item.uniqueName!,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (item.hasIdentityId)
+                                    Tooltip(
+                                      message:
+                                          'Mención nativa de Azure DevOps (notifica al usuario)',
+                                      child: Icon(
+                                        Icons.verified_user_outlined,
+                                        size: 13,
+                                        color: cs.primary.withValues(
+                                          alpha: 0.78,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    _mentionOverlayEntry = entry;
+    overlayState.insert(entry);
+  }
+
+  static String _initialsFor(String name) {
+    final parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return '@';
+    if (parts.length == 1) return parts.first[0].toUpperCase();
+    return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -1093,6 +1837,9 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
 
     Widget buildBody() {
       if (_previewMode) {
+        final previewData = widget.mentionTracker != null
+            ? widget.mentionTracker!.applyToOutgoingText(widget.controller.text)
+            : widget.controller.text;
         final previewContent = InkWell(
           onDoubleTap: _enterEditMode,
           borderRadius: widget.footer == null
@@ -1102,7 +1849,7 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
             child: hasText
                 ? DevOpsMarkdownView(
-                    data: widget.controller.text,
+                    data: previewData,
                     fontSize: 12.6,
                     lineHeight: 1.52,
                     localImageResolver: widget.localImageResolver,
@@ -1140,29 +1887,35 @@ class _DevOpsMarkdownEditorState extends State<DevOpsMarkdownEditor> {
               widget.onSubmitShortcut!,
       };
 
-      Widget editorField = TextField(
-        key: widget.textFieldKey,
-        controller: _displayController,
-        focusNode: _effectiveFocusNode,
-        minLines: widget.fillAvailableHeight ? null : widget.minLines,
-        maxLines: widget.fillAvailableHeight ? null : widget.maxLines,
-        expands: widget.fillAvailableHeight,
-        textAlignVertical: widget.fillAvailableHeight
-            ? TextAlignVertical.top
-            : null,
-        onChanged: (_) => widget.onChanged?.call(),
-        style: const TextStyle(fontSize: 12.6, height: 1.5),
-        decoration: InputDecoration(
-          hintText: widget.hintText,
-          hintStyle: TextStyle(
-            fontSize: 12.2,
-            color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+      Widget editorField = KeyedSubtree(
+        key: _editorBodyKey,
+        child: TextField(
+          key: widget.textFieldKey,
+          controller: _displayController,
+          focusNode: _effectiveFocusNode,
+          minLines: widget.fillAvailableHeight ? null : widget.minLines,
+          maxLines: widget.fillAvailableHeight ? null : widget.maxLines,
+          expands: widget.fillAvailableHeight,
+          textAlignVertical: widget.fillAvailableHeight
+              ? TextAlignVertical.top
+              : null,
+          contextMenuBuilder: acceptsImages
+              ? _buildImageAwareContextMenu
+              : null,
+          onChanged: (_) => widget.onChanged?.call(),
+          style: const TextStyle(fontSize: 12.6, height: 1.5),
+          decoration: InputDecoration(
+            hintText: widget.hintText,
+            hintStyle: TextStyle(
+              fontSize: 12.2,
+              color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+            ),
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            contentPadding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+            isDense: true,
           ),
-          border: InputBorder.none,
-          enabledBorder: InputBorder.none,
-          focusedBorder: InputBorder.none,
-          contentPadding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-          isDense: true,
         ),
       );
 

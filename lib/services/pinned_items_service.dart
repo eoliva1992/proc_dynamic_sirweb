@@ -271,6 +271,41 @@ abstract final class PinnedItemsService {
     await _persistTickets();
   }
 
+  /// Reordena un ticket anclado siguiendo la convención de `ReorderableListView`
+  /// (`oldIndex` → `newIndex`, ajustando `newIndex -= 1` cuando `oldIndex < newIndex`).
+  static Future<bool> reorderPinnedTickets(int oldIndex, int newIndex) async {
+    final current = _ticketIdsNotifier.value;
+    if (oldIndex < 0 ||
+        oldIndex >= current.length ||
+        newIndex < 0 ||
+        newIndex > current.length) {
+      return false;
+    }
+    var targetIndex = newIndex;
+    if (oldIndex < targetIndex) {
+      targetIndex -= 1;
+    }
+    return movePinnedTicket(oldIndex, targetIndex);
+  }
+
+  /// Mueve un ticket anclado desde `fromIndex` hasta la posición final `toIndex`.
+  static Future<bool> movePinnedTicket(int fromIndex, int toIndex) async {
+    final current = _ticketIdsNotifier.value;
+    if (fromIndex < 0 ||
+        fromIndex >= current.length ||
+        toIndex < 0 ||
+        toIndex >= current.length ||
+        fromIndex == toIndex) {
+      return false;
+    }
+    final next = List<String>.from(current);
+    final moved = next.removeAt(fromIndex);
+    next.insert(toIndex, moved);
+    _ticketIdsNotifier.value = List.unmodifiable(next);
+    await _persistTickets();
+    return true;
+  }
+
   /// Ancla o desancla un Work Item. Devuelve `true` si quedó anclado.
   static Future<bool> toggleWorkItemPin(AzureDevOpsWorkItemSummary wi) async {
     if (wi.id <= 0) return false;
@@ -306,6 +341,40 @@ abstract final class PinnedItemsService {
     if (wi.id <= 0 || !isWorkItemPinned(wi.id)) return;
     _workItemSnapshots[wi.id] = wi;
     await _persistWorkItems();
+  }
+
+  /// Reordena un Work Item anclado siguiendo la convención de `ReorderableListView`.
+  static Future<bool> reorderPinnedWorkItems(int oldIndex, int newIndex) async {
+    final current = _workItemIdsNotifier.value;
+    if (oldIndex < 0 ||
+        oldIndex >= current.length ||
+        newIndex < 0 ||
+        newIndex > current.length) {
+      return false;
+    }
+    var targetIndex = newIndex;
+    if (oldIndex < targetIndex) {
+      targetIndex -= 1;
+    }
+    return movePinnedWorkItem(oldIndex, targetIndex);
+  }
+
+  /// Mueve un Work Item anclado desde `fromIndex` hasta la posición final `toIndex`.
+  static Future<bool> movePinnedWorkItem(int fromIndex, int toIndex) async {
+    final current = _workItemIdsNotifier.value;
+    if (fromIndex < 0 ||
+        fromIndex >= current.length ||
+        toIndex < 0 ||
+        toIndex >= current.length ||
+        fromIndex == toIndex) {
+      return false;
+    }
+    final next = List<int>.from(current);
+    final moved = next.removeAt(fromIndex);
+    next.insert(toIndex, moved);
+    _workItemIdsNotifier.value = List.unmodifiable(next);
+    await _persistWorkItems();
+    return true;
   }
 
   /// Limpia estado en memoria para pruebas unitarias y de widgets.

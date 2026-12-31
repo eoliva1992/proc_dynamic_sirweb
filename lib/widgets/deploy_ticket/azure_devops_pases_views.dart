@@ -238,6 +238,9 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   Set<int> _filteredWorkItemIds = const {};
   bool _pinnedSectionCollapsed = false;
   int _pinnedResolveEpoch = 0;
+  bool _skipNextPinnedHydration = false;
+  final Map<int, DateTime> _pinnedHydratedAt = {};
+  static const Duration _pinnedHydrationTtl = Duration(seconds: 60);
   List<AzureDevOpsProjectOption> _availableProjects = const [];
   List<AzureDevOpsWorkItemStateOption> _availableStates = const [];
   List<AzureDevOpsWorkItemTypeOption> _availableTypes = const [];
@@ -254,7 +257,13 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   String? _error;
   bool _showAdvancedFilters = false;
   DateTime? _lastUpdatedAt;
-  int? _hoveredWorkItemId;
+  final ValueNotifier<int?> _hoveredWorkItemIdNotifier = ValueNotifier<int?>(
+    null,
+  );
+
+  // Caché de opciones de estados rápidos para evitar recomputar O(n+m*k) en cada build
+  List<AzureDevOpsWorkItemStateOption> _cachedQuickStateOptions = const [];
+  String _cachedQuickStateOptionsSig = '';
 
   int get _activeAdvancedFiltersCount {
     var count = 0;
@@ -266,6 +275,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
   Future<void> _refreshAll() async {
     if (_loading) return;
+    _pinnedHydratedAt.clear();
     if (_inspectorOpen && _selected != null) {
       setState(() {
         _inspectorRefreshTick++;
@@ -275,9 +285,8 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       _loadAvailableProjects(),
       _loadAvailableTypes(forceRefresh: true),
       _loadAvailableStates(forceRefresh: true),
+      _fetch(),
     ]);
-    if (!mounted) return;
-    await _fetch();
   }
 
   void _refreshInspector() {
@@ -389,6 +398,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
   Future<void> _initAsync() async {
     await PinnedItemsService.load();
     if (!mounted) return;
+    // Mostrar inmediatamente anclados desde snapshot local mientras carga la red
+    if (PinnedItemsService.pinnedWorkItemIds.isNotEmpty &&
+        _pinnedItems.isEmpty) {
+      final cached = <AzureDevOpsWorkItemSummary>[];
+      for (final id in PinnedItemsService.pinnedWorkItemIds) {
+        final snap = PinnedItemsService.getWorkItemSnapshot(id);
+        if (snap != null) cached.add(snap);
+      }
+      if (cached.isNotEmpty && mounted) {
+        setState(() => _pinnedItems = cached);
+      }
+    }
     if (AzureDevOpsAuthService.instance.authContext.value == null) {
       final creds = await AzureDevOpsAuthService.instance.loadCredentials();
       if (creds != null && creds.isConfigured) {
@@ -402,6 +423,21 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     if (!mounted) return;
     final hasSavedEstados = await _loadPreferences();
     if (!mounted) return;
+
+    if (hasSavedEstados || !_isSingleDefaultSirWeb) {
+      // Ya tenemos los filtros definidos: lanzar la consulta principal en paralelo
+      // con el catálogo de proyectos/tipos/estados para evitar waterfall secuencial.
+      final metadataFuture =
+          Future.wait([_loadAvailableProjects(), _loadAvailableTypes()]).then((
+            _,
+          ) {
+            if (mounted) return _loadAvailableStates();
+            return Future<void>.value();
+          });
+      await Future.wait([_fetch(), metadataFuture]);
+      return;
+    }
+
     await Future.wait([_loadAvailableProjects(), _loadAvailableTypes()]);
     if (!mounted) return;
     await _loadAvailableStates();
@@ -950,7 +986,21 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
+  Future<void> _onMovePinnedWorkItem(int fromIndex, int toIndex) async {
+    if (_pinnedItems.length < 2 || fromIndex == toIndex) return;
+    _skipNextPinnedHydration = true;
+    final moved = await PinnedItemsService.movePinnedWorkItem(
+      fromIndex,
+      toIndex,
+    );
+    if (!moved) {
+      _skipNextPinnedHydration = false;
+    }
+  }
+
   Future<void> _resolvePinnedWorkItems() async {
+    final skipHydration = _skipNextPinnedHydration;
+    _skipNextPinnedHydration = false;
     final epoch = ++_pinnedResolveEpoch;
     final pinnedIds = PinnedItemsService.pinnedWorkItemIds;
     if (pinnedIds.isEmpty) {
@@ -970,7 +1020,33 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       for (final wi in _pinnedItems) wi.id: wi,
     };
 
+    // Si proviene de un reordenamiento local (drag & drop) con todos los IDs
+    // ya resueltos en memoria, actualizar el orden inmediatamente sin refetch HTTP.
+    final isPureReorder =
+        skipHydration &&
+        _pinnedItems.length == pinnedIds.length &&
+        pinnedIds.every(
+          (id) => currentById.containsKey(id) || prevPinnedById.containsKey(id),
+        );
+    if (isPureReorder) {
+      final reordered = <AzureDevOpsWorkItemSummary>[];
+      for (final id in pinnedIds) {
+        final wi = currentById[id] ?? prevPinnedById[id];
+        if (wi != null) {
+          reordered.add(wi);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _pinnedItems = reordered;
+          _syncSelectedAfterListChange();
+        });
+      }
+      return;
+    }
+
     // 1) Mostrar inmediatamente desde _items, estado previo o snapshot en caché.
+    final now = DateTime.now();
     final immediate = <AzureDevOpsWorkItemSummary>[];
     final missingIds = <int>[];
     for (final id in pinnedIds) {
@@ -979,11 +1055,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         immediate.add(fromFiltered);
         unawaited(PinnedItemsService.updateWorkItemSnapshot(fromFiltered));
       } else {
-        missingIds.add(id);
         final fallback =
             prevPinnedById[id] ?? PinnedItemsService.getWorkItemSnapshot(id);
         if (fallback != null) {
           immediate.add(fallback);
+        }
+        final hydratedAt = _pinnedHydratedAt[id];
+        final isFresh =
+            hydratedAt != null &&
+            now.difference(hydratedAt) < _pinnedHydrationTtl &&
+            fallback != null;
+        if (!isFresh) {
+          missingIds.add(id);
         }
       }
     }
@@ -997,7 +1080,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
     if (missingIds.isEmpty) return;
 
-    // 2) Hidratar en paralelo por ID los Work Items anclados fuera de filtro.
+    // 2) Hidratar en paralelo por ID solo los Work Items sin hidratación reciente.
     final fetchedById = <int, AzureDevOpsWorkItemSummary>{};
     await Future.wait(
       missingIds.map((id) async {
@@ -1007,6 +1090,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
             incluirComentarios: false,
           );
           fetchedById[id] = detail.summary;
+          _pinnedHydratedAt[id] = DateTime.now();
           unawaited(PinnedItemsService.updateWorkItemSnapshot(detail.summary));
         } catch (_) {
           // Conservar snapshot local si la consulta individual falla.
@@ -1093,6 +1177,7 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     _removeMentionOverlay();
     _assignedToFocusNode.removeListener(_onAssignedToFocusChanged);
     _assignedToFocusNode.dispose();
+    _hoveredWorkItemIdNotifier.dispose();
     _searchDebounce?.cancel();
     _listFocusNode.dispose();
     _inspectorAnimCtrl.dispose();
@@ -3117,9 +3202,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     final pinned = _pinnedItems;
     final unpinned = _unpinnedItems;
     final pinnedAccent = isDark ? Colors.amber.shade400 : Colors.amber.shade700;
+    final canReorderPinned = pinned.length > 1;
 
     if (pinned.isEmpty && _groupBy == AzureDevOpsCandidatesGroupBy.none) {
       return ListView.separated(
+        cacheExtent: 500,
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
         itemCount: unpinned.length,
         separatorBuilder: (_, _) => SizedBox(height: _compactMode ? 5 : 8),
@@ -3132,26 +3219,18 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       );
     }
 
-    final entries = <Object>[];
-    var focusIndexCounter = 0;
-
-    if (pinned.isNotEmpty) {
-      entries.add(('__pinned__', pinned.length));
-      if (!_pinnedSectionCollapsed) {
-        for (final wi in pinned) {
-          entries.add((focusIndexCounter++, wi));
-        }
-      }
-    }
+    final pinnedOffset = _pinnedSectionCollapsed ? 0 : pinned.length;
+    var focusIndexCounter = pinnedOffset;
+    final unpinnedEntries = <Object>[];
 
     if (unpinned.isEmpty && pinned.isNotEmpty && _items.isEmpty) {
-      entries.add('__empty_filtered__');
+      unpinnedEntries.add('__empty_filtered__');
     } else if (_groupBy == AzureDevOpsCandidatesGroupBy.none) {
       if (pinned.isNotEmpty && unpinned.isNotEmpty) {
-        entries.add('__results_header__');
+        unpinnedEntries.add('__results_header__');
       }
       for (final wi in unpinned) {
-        entries.add((focusIndexCounter++, wi));
+        unpinnedEntries.add((focusIndexCounter++, wi));
       }
     } else {
       final grouped = <String, List<(int, AzureDevOpsWorkItemSummary)>>{};
@@ -3160,12 +3239,22 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         grouped.putIfAbsent(label, () => []).add((focusIndexCounter++, wi));
       }
 
-      for (final entry in grouped.entries) {
+      final sortedEntries = grouped.entries.toList();
+      if (_groupBy == AzureDevOpsCandidatesGroupBy.project) {
+        sortedEntries.sort((a, b) {
+          final aSin = a.key.trim().toLowerCase() == 'sin proyecto';
+          final bSin = b.key.trim().toLowerCase() == 'sin proyecto';
+          if (aSin != bSin) return aSin ? 1 : -1;
+          return a.key.toLowerCase().compareTo(b.key.toLowerCase());
+        });
+      }
+
+      for (final entry in sortedEntries) {
         final collapseKey = '${_groupBy.name}:${entry.key}';
         final isCollapsed = _collapsedGroups.contains(collapseKey);
-        entries.add((entry.key, entry.value.length));
+        unpinnedEntries.add((entry.key, entry.value.length));
         if (!isCollapsed) {
-          entries.addAll(entry.value);
+          unpinnedEntries.addAll(entry.value);
         }
       }
     }
@@ -3174,106 +3263,167 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
         ? Icons.folder_rounded
         : Icons.flag_rounded;
 
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-      itemCount: entries.length,
-      itemBuilder: (context, idx) {
-        final item = entries[idx];
-        if (item == '__empty_filtered__') {
-          return _buildPinnedCandidatesEmptyFilterBanner(
-            cs: cs,
-            isDark: isDark,
-          );
-        }
-        if (item == '__results_header__') {
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
-            child: Row(
-              children: [
-                Text(
-                  'Resultados (${unpinned.length})',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.3,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Divider(
-                    height: 1,
-                    thickness: 0.8,
-                    color: cs.outlineVariant.withValues(alpha: 0.45),
-                  ),
-                ),
-              ],
+    return CustomScrollView(
+      cacheExtent: 500,
+      slivers: [
+        if (pinned.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+            sliver: SliverToBoxAdapter(
+              child: DeployTicketGroupHeader(
+                headerKey: const ValueKey('pinned_candidates_section_header'),
+                label: 'Anclados',
+                count: pinned.length,
+                singularUnit: 'work item',
+                pluralUnit: 'work items',
+                accent: pinnedAccent,
+                categoryIcon: Icons.push_pin_rounded,
+                collapsed: _pinnedSectionCollapsed,
+                isFirst: true,
+                bottomSpacing: _pinnedSectionCollapsed
+                    ? 0
+                    : (_compactMode ? 6 : 8),
+                rounded: true,
+                trailingHint: canReorderPinned ? 'Arrastra para ordenar' : null,
+                onToggleCollapsed: () {
+                  setState(() {
+                    _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
+                  });
+                },
+              ),
             ),
-          );
-        }
-        if (item is (String, int)) {
-          final (label, count) = item;
-          if (label == '__pinned__') {
-            return DeployTicketGroupHeader(
-              headerKey: const ValueKey('pinned_candidates_section_header'),
-              label: 'Anclados',
-              count: count,
-              singularUnit: 'work item',
-              pluralUnit: 'work items',
-              accent: pinnedAccent,
-              categoryIcon: Icons.push_pin_rounded,
-              collapsed: _pinnedSectionCollapsed,
-              isFirst: idx == 0,
-              bottomSpacing: _pinnedSectionCollapsed
-                  ? 0
-                  : (_compactMode ? 6 : 8),
-              rounded: true,
-              onToggleCollapsed: () {
-                setState(() {
-                  _pinnedSectionCollapsed = !_pinnedSectionCollapsed;
-                });
-              },
-            );
-          }
-          final accent = _accentColorForGroup(label, cs, isDark);
-          final collapseKey = '${_groupBy.name}:$label';
-          final isCollapsed = _collapsedGroups.contains(collapseKey);
-          return DeployTicketGroupHeader(
-            headerKey: ValueKey('candidates_group_header_$label'),
-            label: label,
-            count: count,
-            singularUnit: 'candidato',
-            pluralUnit: 'candidatos',
-            accent: accent,
-            categoryIcon: categoryIcon,
-            collapsed: isCollapsed,
-            isFirst: idx == 0,
-            bottomSpacing: isCollapsed ? 0 : (_compactMode ? 6 : 8),
-            rounded: true,
-            onToggleCollapsed: () {
-              setState(() {
-                if (isCollapsed) {
-                  _collapsedGroups.remove(collapseKey);
-                } else {
-                  _collapsedGroups.add(collapseKey);
-                }
-              });
-              unawaited(_saveCollapsedGroups());
-            },
-          );
-        }
-
-        final (originalIndex, wi) = item as (int, AzureDevOpsWorkItemSummary);
-        return Padding(
-          padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
-          child: _buildCandidateCard(
-            wi: wi,
-            index: originalIndex,
-            cs: cs,
-            isDark: isDark,
           ),
-        );
-      },
+        if (pinned.isNotEmpty && !_pinnedSectionCollapsed)
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            sliver: SliverReorderableList(
+              itemCount: pinned.length,
+              onReorderItem: _onMovePinnedWorkItem,
+              proxyDecorator: (child, index, animation) {
+                return AnimatedBuilder(
+                  animation: animation,
+                  builder: (context, child) {
+                    final t = Curves.easeOutCubic.transform(animation.value);
+                    return Material(
+                      elevation: 6 * t + 2,
+                      color: Colors.transparent,
+                      shadowColor: Colors.black.withValues(
+                        alpha: isDark ? 0.55 : 0.22,
+                      ),
+                      borderRadius: BorderRadius.circular(
+                        _compactMode ? 10 : 12,
+                      ),
+                      child: child,
+                    );
+                  },
+                  child: child,
+                );
+              },
+              itemBuilder: (context, index) {
+                final wi = pinned[index];
+                return Padding(
+                  key: ValueKey('pinned_candidate_row_${wi.id}'),
+                  padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
+                  child: _buildCandidateCard(
+                    wi: wi,
+                    index: index,
+                    cs: cs,
+                    isDark: isDark,
+                    pinnedIndex: canReorderPinned ? index : null,
+                  ),
+                );
+              },
+            ),
+          ),
+        if (unpinnedEntries.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(14, pinned.isEmpty ? 12 : 4, 14, 14),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate((context, idx) {
+                final item = unpinnedEntries[idx];
+                if (item == '__empty_filtered__') {
+                  return _buildPinnedCandidatesEmptyFilterBanner(
+                    cs: cs,
+                    isDark: isDark,
+                  );
+                }
+                if (item == '__results_header__') {
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.list_alt_rounded,
+                          size: 13,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Resultados (${unpinned.length})',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.35,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Divider(
+                            height: 1,
+                            thickness: 0.8,
+                            color: cs.outlineVariant.withValues(alpha: 0.45),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+                if (item is (String, int)) {
+                  final (label, count) = item;
+                  final accent = _accentColorForGroup(label, cs, isDark);
+                  final collapseKey = '${_groupBy.name}:$label';
+                  final isCollapsed = _collapsedGroups.contains(collapseKey);
+                  return DeployTicketGroupHeader(
+                    headerKey: ValueKey('candidates_group_header_$label'),
+                    label: label,
+                    count: count,
+                    singularUnit: 'candidato',
+                    pluralUnit: 'candidatos',
+                    accent: accent,
+                    categoryIcon: categoryIcon,
+                    collapsed: isCollapsed,
+                    isFirst: pinned.isEmpty && idx == 0,
+                    bottomSpacing: isCollapsed ? 0 : (_compactMode ? 6 : 8),
+                    rounded: true,
+                    onToggleCollapsed: () {
+                      setState(() {
+                        if (isCollapsed) {
+                          _collapsedGroups.remove(collapseKey);
+                        } else {
+                          _collapsedGroups.add(collapseKey);
+                        }
+                      });
+                      unawaited(_saveCollapsedGroups());
+                    },
+                  );
+                }
+
+                final (originalIndex, wi) =
+                    item as (int, AzureDevOpsWorkItemSummary);
+                return Padding(
+                  padding: EdgeInsets.only(bottom: _compactMode ? 5 : 8),
+                  child: _buildCandidateCard(
+                    wi: wi,
+                    index: originalIndex,
+                    cs: cs,
+                    isDark: isDark,
+                  ),
+                );
+              }, childCount: unpinnedEntries.length),
+            ),
+          ),
+      ],
     );
   }
 
@@ -3590,17 +3740,20 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     required int index,
     required ColorScheme cs,
     required bool isDark,
+    int? pinnedIndex,
   }) {
     final isSelected = _inspectorOpen && _selected?.id == wi.id;
     final isFocused = _focusedIndex == index;
-    final isHovered = _hoveredWorkItemId == wi.id;
+    final isHovered = _hoveredWorkItemIdNotifier.value == wi.id;
     final isPinned = PinnedItemsService.isWorkItemPinned(wi.id);
     final isOutOfFilter = isPinned && _isPinnedOutOfFilter(wi);
-    final projectName = resolveAzureDevOpsProjectName(
-      project: wi.project,
-      areaPath: wi.areaPath,
-      url: wi.webUrl,
-    );
+    final projectName =
+        resolveAzureDevOpsProjectName(
+          project: wi.project,
+          areaPath: wi.areaPath,
+          url: wi.webUrl,
+        ) ??
+        'Sin proyecto';
     final pinColor = isPinned
         ? (isDark ? Colors.amber.shade400 : Colors.amber.shade700)
         : cs.onSurfaceVariant;
@@ -3847,10 +4000,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     if (_compactMode) {
       return MouseRegion(
         cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hoveredWorkItemId = wi.id),
+        onEnter: (_) =>
+            setState(() => _hoveredWorkItemIdNotifier.value = wi.id),
         onExit: (_) {
-          if (_hoveredWorkItemId == wi.id) {
-            setState(() => _hoveredWorkItemId = null);
+          if (_hoveredWorkItemIdNotifier.value == wi.id) {
+            setState(() => _hoveredWorkItemIdNotifier.value = null);
           }
         },
         child: Material(
@@ -3893,13 +4047,24 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                         ),
                         child: Row(
                           children: [
+                            if (pinnedIndex != null)
+                              ReorderableDragStartListener(
+                                key: ValueKey(
+                                  'candidate_pin_drag_handle_${wi.id}',
+                                ),
+                                index: pinnedIndex,
+                                child: const Icon(
+                                  Icons.drag_indicator,
+                                  size: 18,
+                                ),
+                              ),
                             _buildCopyableWorkItemIdBadge(
                               wi.id,
                               cs,
                               isDark,
                               fontSize: 11.5,
                             ),
-                            if (projectName != null) ...[
+                            ...[
                               const SizedBox(width: 6),
                               _buildProjectChip(
                                 wi.id,
@@ -3983,10 +4148,10 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hoveredWorkItemId = wi.id),
+      onEnter: (_) => setState(() => _hoveredWorkItemIdNotifier.value = wi.id),
       onExit: (_) {
-        if (_hoveredWorkItemId == wi.id) {
-          setState(() => _hoveredWorkItemId = null);
+        if (_hoveredWorkItemIdNotifier.value == wi.id) {
+          setState(() => _hoveredWorkItemIdNotifier.value = null);
         }
       },
       child: Material(
@@ -4049,6 +4214,17 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                   runSpacing: 4,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
+                                    if (pinnedIndex != null)
+                                      ReorderableDragStartListener(
+                                        key: ValueKey(
+                                          'candidate_pin_drag_handle_${wi.id}',
+                                        ),
+                                        index: pinnedIndex,
+                                        child: const Icon(
+                                          Icons.drag_indicator,
+                                          size: 18,
+                                        ),
+                                      ),
                                     _buildCopyableWorkItemIdBadge(
                                       wi.id,
                                       cs,
@@ -4057,12 +4233,11 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
                                       horizontalPadding: 7,
                                       borderRadius: 6,
                                     ),
-                                    if (projectName != null)
-                                      _buildProjectChip(
-                                        wi.id,
-                                        projectName,
-                                        isDark,
-                                      ),
+                                    _buildProjectChip(
+                                      wi.id,
+                                      projectName,
+                                      isDark,
+                                    ),
                                     DevOpsStateBadge(state: wi.state),
                                     if (isOutOfFilter)
                                       _buildOutOfFilterBadge(isDark),
@@ -4253,16 +4428,12 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isDefaultSirWeb = _isSingleDefaultSirWeb;
-    final observedStates = _items
-        .map((e) => e.state)
-        .where((s) => s.trim().isNotEmpty)
-        .toSet()
-        .toList();
+  List<AzureDevOpsWorkItemStateOption> _resolveQuickStateOptions() {
+    final sig =
+        '${identityHashCode(_items)}|${_items.length}|${identityHashCode(_availableStates)}|${_availableStates.length}|${identityHashCode(_availableTypes)}|${_availableTypes.length}|${_workItemTypesCtrl.text}|$_loadingStates';
+    if (_cachedQuickStateOptionsSig == sig) {
+      return _cachedQuickStateOptions;
+    }
     final seenStates = <String>{};
     final quickStateOptions = <AzureDevOpsWorkItemStateOption>[];
     for (final opt in _availableStates) {
@@ -4289,13 +4460,24 @@ class _AzureDevOpsCandidatesViewState extends State<AzureDevOpsCandidatesView>
       }
     }
     if (!_loadingStates && quickStateOptions.isEmpty) {
-      for (final s in observedStates) {
-        final trimmed = s.trim();
+      for (final item in _items) {
+        final trimmed = item.state.trim();
         if (trimmed.isNotEmpty && seenStates.add(trimmed.toLowerCase())) {
           quickStateOptions.add(AzureDevOpsWorkItemStateOption(name: trimmed));
         }
       }
     }
+    _cachedQuickStateOptionsSig = sig;
+    _cachedQuickStateOptions = quickStateOptions;
+    return quickStateOptions;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isDefaultSirWeb = _isSingleDefaultSirWeb;
+    final quickStateOptions = _resolveQuickStateOptions();
     final observedTypes = _items
         .map((e) => e.workItemType.trim())
         .where((t) => t.isNotEmpty)

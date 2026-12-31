@@ -208,6 +208,7 @@ class CopilotConfigService {
       mcpDiagnostics: diag,
       agentName: agentName,
       extraDisabledMcpServers: extraDisabled,
+      assetsSignature: projectSnap?.assetsSignature ?? '',
     );
     await CopilotAcpSession.instance.ensureProcessReady(spec);
     final current = status.value;

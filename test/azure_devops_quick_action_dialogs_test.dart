@@ -12,10 +12,12 @@ import 'package:proc_dynamic_sirweb/models/deploy_ticket.dart';
 import 'package:proc_dynamic_sirweb/services/azure_devops_auth_service.dart';
 import 'package:proc_dynamic_sirweb/services/azure_devops_service.dart';
 import 'package:proc_dynamic_sirweb/services/connection_status_service.dart';
+import 'package:proc_dynamic_sirweb/services/devops_user_mention_service.dart';
 import 'package:proc_dynamic_sirweb/services/note_service.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/azure_devops_quick_action_dialogs.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/deploy_ticket_card_menu.dart';
 import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/devops_markdown_editor.dart';
+import 'package:proc_dynamic_sirweb/widgets/deploy_ticket/devops_mention_utils.dart';
 
 Map<String, dynamic> _detailPayload({
   int id = 301,
@@ -104,6 +106,77 @@ void main() {
     NoteService.setHttpClientForTesting(null);
     ConnectionStatusService.instance.stopHeartbeatForTesting();
   });
+
+  test(
+    'local and tracked identity searches retain their separate contracts',
+    () async {
+      final paths = <String>[];
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          paths.add(req.url.path);
+          final item = {
+            'id': 'id-1',
+            'displayName': 'Elena',
+            'uniqueName': 'elena@example.com',
+          };
+          return http.Response(
+            jsonEncode({
+              'success': true,
+              'data': [item, item],
+            }),
+            200,
+          );
+        }),
+      );
+      final local = await AzureDevOpsService.instance.searchIdentities(
+        query: 'elena',
+      );
+      final tracked = await AzureDevOpsService.instance.searchMentionIdentities(
+        query: 'elena',
+      );
+      expect(local.first['id'], 'id-1');
+      expect(local.length, 2);
+      expect(tracked.single.id, 'id-1');
+      expect(paths, [
+        '/tools/azure-devops/identidades',
+        '/tools/azure-devops/identities',
+      ]);
+    },
+  );
+
+  test(
+    'tracked mentions retain identity without changing code spans',
+    () async {
+      DevOpsUserMentionService.instance.resetForTesting();
+      addTearDown(DevOpsUserMentionService.instance.resetForTesting);
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient(
+          (_) async => http.Response('{"success":true,"data":[]}', 200),
+        ),
+      );
+      final tracker = DevOpsMentionTracker()
+        ..register(
+          const AzureDevOpsIdentity(id: 'selected-id', displayName: 'Elena'),
+        );
+      final html = await formatTrackedDevOpsCommentToHtml(
+        'Hola @Elena y `@Elena`',
+        tracker: tracker,
+      );
+      expect(html, contains('data-vss-mention="version:2.0,selected-id"'));
+      expect(html, contains('<code>@Elena</code>'));
+      expect('data-vss-mention'.allMatches(html).length, 1);
+      DevOpsUserMentionService.instance.registerUser(
+        displayName: 'Elena',
+        identityId: 'other-id',
+      );
+      final existing = await formatTrackedDevOpsCommentToHtml(
+        'Hola @Elena',
+        tracker: tracker,
+      );
+      expect(existing, contains('data-vss-mention="version:2.0,selected-id"'));
+      expect(existing, isNot(contains('other-id')));
+    },
+  );
 
   test(
     'prefetchMetadataForTypes cachea 1 request por tipo y distingue hasCertificationCommentBox',
@@ -1599,6 +1672,250 @@ void main() {
       expect(find.text('In Progress'), findsOneWidget);
       expect(find.text('Nuevo'), findsNothing);
       expect(find.text('Prueba'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsStateChangeDialog muestra solo estados del proyecto y no mezcla knownStates de otros proyectos',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/501/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'project': 'SirWeb',
+                  'workItemType': 'Bug',
+                  'states': [
+                    {
+                      'name': 'Nuevo',
+                      'color': 'b2b2b2',
+                      'category': 'Proposed',
+                    },
+                    {
+                      'name': 'En QA SirWeb',
+                      'color': '007acc',
+                      'category': 'InProgress',
+                    },
+                    {
+                      'name': 'Hecho',
+                      'color': '107c10',
+                      'category': 'Completed',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/501')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _detailPayload(
+                  id: 501,
+                  project: 'SirWeb',
+                  workItemType: 'Bug',
+                  state: 'Nuevo',
+                ),
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 501,
+                      project: 'SirWeb',
+                      initialState: 'Nuevo',
+                      workItemTitle: 'Bug de SirWeb',
+                      workItemType: 'Bug',
+                      knownStates: const [
+                        'EstadoOtroProyecto',
+                        'AprobadoExterno',
+                      ],
+                    );
+                  },
+                  child: const Text('Abrir estado proyecto'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir estado proyecto'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(MenuAnchor));
+      await tester.pumpAndSettle();
+
+      expect(find.text('En QA SirWeb'), findsOneWidget);
+      expect(find.text('Hecho'), findsOneWidget);
+      expect(find.text('EstadoOtroProyecto'), findsNothing);
+      expect(find.text('AprobadoExterno'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'showAzureDevOpsStateChangeDialog no reutiliza caché de otro proyecto con el mismo workItemType y hace fallback por proyecto',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      String? requestedTypeMetaProject;
+
+      AzureDevOpsService.setHttpClientForTesting(
+        MockClient((req) async {
+          // 1) Precarga de caché con un Bug del ProyectoA
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/601/metadata')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'project': 'ProyectoA',
+                  'workItemType': 'Bug',
+                  'states': [
+                    {
+                      'name': 'EstadoSoloA',
+                      'color': 'b2b2b2',
+                      'category': 'Proposed',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          // 2) Para el Bug #602 de ProyectoB simulamos fallo de /workitems/602/metadata
+          //    para validar también el fallback a /workitem-types/metadata?project=ProyectoB
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitems/602/metadata')) {
+            return http.Response('{"success":false,"error":"not found"}', 404);
+          }
+          if (req.method == 'GET' &&
+              req.url.path.endsWith('/workitem-types/metadata')) {
+            requestedTypeMetaProject = req.url.queryParameters['project'];
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': {
+                  'project': 'ProyectoB',
+                  'workItemType': 'Bug',
+                  'states': [
+                    {
+                      'name': 'AbiertoB',
+                      'color': 'b2b2b2',
+                      'category': 'Proposed',
+                    },
+                    {
+                      'name': 'ValidadoB',
+                      'color': '107c10',
+                      'category': 'Completed',
+                    },
+                  ],
+                  'fields': [],
+                },
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.method == 'GET' && req.url.path.endsWith('/workitems/602')) {
+            return http.Response(
+              jsonEncode({
+                'success': true,
+                'data': _detailPayload(
+                  id: 602,
+                  project: 'ProyectoB',
+                  workItemType: 'Bug',
+                  state: 'AbiertoB',
+                ),
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{"success":false,"error":"unexpected"}', 404);
+        }),
+      );
+
+      // Poblar caché con ProyectoA / Bug
+      await AzureDevOpsService.instance.getWorkItemMetadata(601);
+      expect(
+        AzureDevOpsService.instance
+            .getCachedMetadataForType('Bug', project: 'ProyectoA')
+            ?.states
+            .map((e) => e.name),
+        contains('EstadoSoloA'),
+      );
+      expect(
+        AzureDevOpsService.instance.getCachedMetadataForType(
+          'Bug',
+          project: 'ProyectoB',
+        ),
+        isNull,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    showAzureDevOpsStateChangeDialog(
+                      ctx,
+                      workItemId: 602,
+                      project: 'ProyectoB',
+                      initialState: 'AbiertoB',
+                      workItemTitle: 'Bug en ProyectoB',
+                      workItemType: 'Bug',
+                      knownStates: const ['EstadoSoloA'],
+                    );
+                  },
+                  child: const Text('Abrir ProyectoB'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir ProyectoB'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(MenuAnchor));
+      await tester.pumpAndSettle();
+
+      expect(requestedTypeMetaProject, 'ProyectoB');
+      expect(find.text('ValidadoB'), findsOneWidget);
+      expect(find.text('EstadoSoloA'), findsNothing);
     },
   );
 }

@@ -8,6 +8,11 @@ import 'azure_devops_auth_service.dart';
 import 'server_config_service.dart';
 import 'sirweb_service.dart';
 
+/// Compatibility accessor for identity rows returned by [AzureDevOpsService.searchIdentities].
+extension AzureDevOpsIdentityRow on Map<String, String?> {
+  String get id => this['id'] ?? '';
+}
+
 /// Cliente REST para la integración de Azure DevOps vía MCPSirweb.
 ///
 /// Todos los endpoints retornan el contrato universal `ToolResult`:
@@ -47,8 +52,13 @@ class AzureDevOpsService {
   final Map<String, Future<List<AzureDevOpsWorkItemTypeOption>>>
   _inFlightTypesRequests = {};
 
-  /// Caché en memoria de identidades de Azure DevOps (GUID + nombre + correo)
-  /// por `(project, query)` para menciones reales `data-vss-mention`.
+  /// Caché en memoria con TTL corto de búsquedas de identidades (`@menciones`).
+  static const Duration _identitiesCacheTtl = Duration(minutes: 3);
+  final Map<String, ({DateTime fetchedAt, List<AzureDevOpsIdentity> items})>
+  _identitiesSearchCache = {};
+  final Map<String, Future<List<AzureDevOpsIdentity>>>
+  _inFlightIdentityRequests = {};
+  bool _identitiesEndpointUnavailable = false;
   final Map<String, List<Map<String, String?>>> _identitiesCache = {};
 
   /// Permite inyectar un cliente HTTP en pruebas unitarias.
@@ -66,6 +76,9 @@ class AzureDevOpsService {
     _inFlightStatesRequests.clear();
     _workItemTypesByProjectCache.clear();
     _inFlightTypesRequests.clear();
+    _identitiesSearchCache.clear();
+    _inFlightIdentityRequests.clear();
+    _identitiesEndpointUnavailable = false;
     _identitiesCache.clear();
   }
 
@@ -75,12 +88,26 @@ class AzureDevOpsService {
   static String _projectAndTypeCacheKey(String? project, String workItemType) =>
       '${(project ?? '').trim().toLowerCase()}::${_normalizeWorkItemTypeKey(workItemType)}';
 
-  /// Retorna los metadatos cacheados para un `workItemType`, o `null` si aún no se han consultado.
+  /// Retorna los metadatos cacheados para un `workItemType` (y opcionalmente
+  /// para un `project` específico), o `null` si aún no se han consultado.
+  ///
+  /// Cuando se especifica [project], busca exclusivamente en la caché segmentada
+  /// por `(project, workItemType)` para evitar devolver estados/campos de otro
+  /// proyecto con el mismo nombre de tipo (p. ej. `Bug` o `Task` con distinto
+  /// flujo de estados entre proyectos).
   AzureDevOpsWorkItemTypeMetadata? getCachedMetadataForType(
-    String? workItemType,
-  ) {
+    String? workItemType, {
+    String? project,
+  }) {
     final key = _normalizeWorkItemTypeKey(workItemType);
     if (key.isEmpty) return null;
+    final cleanProject = (project ?? '').trim();
+    if (cleanProject.isNotEmpty) {
+      return _metadataByProjectAndTypeCache[_projectAndTypeCacheKey(
+        cleanProject,
+        key,
+      )];
+    }
     return _metadataByTypeCache[key];
   }
 
@@ -1551,6 +1578,114 @@ class AzureDevOpsService {
           : <String, dynamic>{};
       return AzureDevOpsWorkItemSummary.fromJson(map);
     }, contexto: 'eliminar adjunto de Work Item #$workItemId');
+  }
+
+  // ── 3.14. Buscar identidades / usuarios para menciones `@` ───────────────
+
+  /// `GET /tools/azure-devops/identities?query=...&project=...&top=...`
+  ///
+  /// Busca usuarios/identidades de Azure DevOps para sugerencias de menciones
+  /// con `@`. Si el servidor aún no expone el endpoint (`404` o `501`),
+  /// degrada silenciosamente devolviendo lista vacía para que la UI continúe
+  /// mostrando los participantes conocidos del Work Item.
+  Future<List<AzureDevOpsIdentity>> searchMentionIdentities({
+    required String query,
+    String? project,
+    int top = 10,
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh && _identitiesEndpointUnavailable) {
+      return const [];
+    }
+
+    final cleanQuery = query.trim();
+    final cleanProject = (project ?? '').trim();
+    final clampedTop = top.clamp(1, 25);
+    final cacheKey =
+        '${cleanProject.toLowerCase()}::${cleanQuery.toLowerCase()}::$clampedTop';
+
+    if (!forceRefresh) {
+      final cached = _identitiesSearchCache[cacheKey];
+      if (cached != null &&
+          DateTime.now().difference(cached.fetchedAt) < _identitiesCacheTtl) {
+        return cached.items;
+      }
+      final inFlight = _inFlightIdentityRequests[cacheKey];
+      if (inFlight != null) return inFlight;
+    }
+
+    final future = _fetchIdentities(
+      cleanQuery: cleanQuery,
+      cleanProject: cleanProject,
+      top: clampedTop,
+      cacheKey: cacheKey,
+    );
+    _inFlightIdentityRequests[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightIdentityRequests[cacheKey], future)) {
+        _inFlightIdentityRequests.remove(cacheKey);
+      }
+    }
+  }
+
+  Future<List<AzureDevOpsIdentity>> _fetchIdentities({
+    required String cleanQuery,
+    required String cleanProject,
+    required int top,
+    required String cacheKey,
+  }) async {
+    try {
+      return await SirwebService.guardRequest(() async {
+        final base = await getBaseUrl();
+        final params = <String, String>{'top': top.toString()};
+        if (cleanQuery.isNotEmpty) {
+          params['query'] = cleanQuery;
+        }
+        if (cleanProject.isNotEmpty) {
+          params['project'] = cleanProject;
+        }
+        final uri = Uri.parse(
+          '$base/identities',
+        ).replace(queryParameters: params);
+        final headers = await _buildHeaders();
+        final response = await _client.get(uri, headers: headers);
+
+        if (response.statusCode == 404 || response.statusCode == 501) {
+          _identitiesEndpointUnavailable = true;
+          return const <AzureDevOpsIdentity>[];
+        }
+
+        final data = _parseToolResult(response, markAuthOnFailure: true);
+        final list = <AzureDevOpsIdentity>[];
+        final seen = <String>{};
+        if (data is List) {
+          for (final item in data) {
+            if (item is Map) {
+              final idObj = AzureDevOpsIdentity.fromJson(
+                Map<String, dynamic>.from(item),
+              );
+              if (idObj.displayName.trim().isNotEmpty &&
+                  seen.add(idObj.dedupeKey)) {
+                list.add(idObj);
+              }
+            }
+          }
+        }
+        _identitiesSearchCache[cacheKey] = (
+          fetchedAt: DateTime.now(),
+          items: list,
+        );
+        return list;
+      }, contexto: 'buscar identidades Azure DevOps');
+    } on AzureDevOpsApiException catch (e) {
+      if (e.isNotFound || e.statusCode == 404 || e.statusCode == 501) {
+        _identitiesEndpointUnavailable = true;
+        return const <AzureDevOpsIdentity>[];
+      }
+      rethrow;
+    }
   }
 
   String _extractErrorMessage(String body, String fallback) {
